@@ -8,8 +8,10 @@ const MAX_POSITIONS_PER_GRAM: usize = 16;
 const INITIAL_EMA_BPS: u32 = 5_000;
 const INITIAL_HORIZON: u32 = MAX_DRAFT_TOKENS;
 const MIN_PLD_MATCH_TOKENS: usize = 2;
-const DFLASH_MIN_EMA_BPS: u32 = 3_600;
-const DFLASH_COOLDOWN_STEPS: u32 = 16;
+const DFLASH_BREAKEVEN_ACCEPTED: u32 = 4;
+const DFLASH_COOLDOWN_BASE_STEPS: u32 = 16;
+const DFLASH_COOLDOWN_MID_STEPS: u32 = 64;
+const DFLASH_COOLDOWN_MAX_STEPS: u32 = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuffixCache {
@@ -201,6 +203,7 @@ pub struct SpecLaneState {
     pub ema_accept_bps: u32,
     pub current_horizon: u32,
     pub cooldown_steps: u32,
+    pub low_accept_streak: u32,
     pub total_drafted: u64,
     pub total_accepted: u64,
     pub pld_hits: u64,
@@ -236,6 +239,7 @@ impl SpecController {
             ema_accept_bps: INITIAL_EMA_BPS,
             current_horizon: INITIAL_HORIZON,
             cooldown_steps: 0,
+            low_accept_streak: 0,
             total_drafted: 0,
             total_accepted: 0,
             pld_hits: 0,
@@ -377,10 +381,28 @@ impl SpecController {
             lane.total_accepted = lane.total_accepted.saturating_add(u64::from(accepted));
             lane.ema_accept_bps = (lane.ema_accept_bps.saturating_mul(3) + sample_bps) / 4;
             lane.current_horizon = Self::horizon_for_bps(lane.ema_accept_bps);
-            if lane.ema_accept_bps < DFLASH_MIN_EMA_BPS && sample_bps < DFLASH_MIN_EMA_BPS {
-                lane.cooldown_steps = DFLASH_COOLDOWN_STEPS;
+            if draft_len == MAX_DRAFT_TOKENS {
+                if accepted >= DFLASH_BREAKEVEN_ACCEPTED {
+                    lane.low_accept_streak = 0;
+                    lane.cooldown_steps = 0;
+                } else {
+                    lane.low_accept_streak = lane.low_accept_streak.saturating_add(1).min(3);
+                    lane.cooldown_steps = Self::cooldown_for_streak(lane.low_accept_streak);
+                }
             }
         }
+    }
+
+    fn cooldown_for_streak(streak: u32) -> u32 {
+        assert!(streak >= 1);
+        let steps = match streak {
+            1 => DFLASH_COOLDOWN_BASE_STEPS,
+            2 => DFLASH_COOLDOWN_MID_STEPS,
+            _ => DFLASH_COOLDOWN_MAX_STEPS,
+        };
+        assert!(steps >= DFLASH_COOLDOWN_BASE_STEPS);
+        assert!(steps <= DFLASH_COOLDOWN_MAX_STEPS);
+        steps
     }
 
     fn horizon_for_bps(ema_bps: u32) -> u32 {

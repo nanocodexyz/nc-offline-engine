@@ -701,13 +701,92 @@ fn speculator_dflash_cooldown_is_sixteen_steps() -> Result<(), CoreError> {
     let req_id = RequestId(9);
     ctrl.register_lane(req_id);
     let _ = ctrl.verify_and_update(req_id, 6, 7, 0, 1)?;
-    let _ = ctrl.verify_and_update(req_id, 7, 7, 0, 1)?;
     for _ in 0..16 {
         let plan = ctrl.plan_draft(req_id, &cache, &history, 32);
         assert_eq!(plan.strategy, DraftStrategy::None);
     }
     let probe = ctrl.plan_draft(req_id, &cache, &history, 32);
     assert_eq!(probe.strategy, DraftStrategy::DFlash2 { horizon: 7 });
+    Ok(())
+}
+
+fn assert_dflash_cooldown(
+    ctrl: &mut SpecController,
+    req_id: RequestId,
+    cache: &SuffixCache,
+    history: &[u32],
+    expected_steps: u32,
+) {
+    assert!(expected_steps > 0);
+    for _ in 0..expected_steps {
+        let plan = ctrl.plan_draft(req_id, cache, history, 32);
+        assert_eq!(plan.strategy, DraftStrategy::None);
+    }
+    let probe = ctrl.plan_draft(req_id, cache, history, 32);
+    assert_eq!(probe.strategy, DraftStrategy::DFlash2 { horizon: 7 });
+}
+
+#[test]
+fn speculator_dflash_exponential_backoff_and_reset() -> Result<(), CoreError> {
+    let cache = SuffixCache::new(64);
+    let history = vec![1, 2, 3, 4, 5, 6];
+    let mut ctrl = SpecController::new(true, CanaryFlags::none());
+    let req_id = RequestId(10);
+    ctrl.register_lane(req_id);
+
+    let first_probe = ctrl.plan_draft(req_id, &cache, &history, 32);
+    assert_eq!(first_probe.strategy, DraftStrategy::DFlash2 { horizon: 7 });
+
+    let _ = ctrl.verify_and_update(req_id, 6, 7, 1, 2)?;
+    let state1 = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
+    assert_eq!(state1.low_accept_streak, 1);
+    assert_eq!(state1.cooldown_steps, 16);
+    assert_dflash_cooldown(&mut ctrl, req_id, &cache, &history, 16);
+
+    let _ = ctrl.verify_and_update(req_id, 24, 7, 2, 3)?;
+    let state2 = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
+    assert_eq!(state2.low_accept_streak, 2);
+    assert_eq!(state2.cooldown_steps, 64);
+    assert_dflash_cooldown(&mut ctrl, req_id, &cache, &history, 64);
+
+    let _ = ctrl.verify_and_update(req_id, 91, 7, 0, 1)?;
+    let state3 = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
+    assert_eq!(state3.low_accept_streak, 3);
+    assert_eq!(state3.cooldown_steps, 256);
+    assert_dflash_cooldown(&mut ctrl, req_id, &cache, &history, 256);
+
+    let _ = ctrl.verify_and_update(req_id, 348, 7, 2, 3)?;
+    let state4 = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
+    assert_eq!(state4.low_accept_streak, 3);
+    assert_eq!(state4.cooldown_steps, 256);
+    assert_dflash_cooldown(&mut ctrl, req_id, &cache, &history, 256);
+
+    let _ = ctrl.verify_and_update(req_id, 607, 7, 4, 5)?;
+    let reset = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
+    assert_eq!(reset.low_accept_streak, 0);
+    assert_eq!(reset.cooldown_steps, 0);
+    let immediate = ctrl.plan_draft(req_id, &cache, &history, 32);
+    assert_eq!(immediate.strategy, DraftStrategy::DFlash2 { horizon: 7 });
+    Ok(())
+}
+
+#[test]
+fn speculator_pld_unaffected_by_dflash_backoff() -> Result<(), CoreError> {
+    let mut cache = SuffixCache::new(64);
+    let prompt = vec![10, 20, 30, 40, 50, 60, 10, 20, 30, 40];
+    cache.ingest(&prompt);
+    let mut ctrl = SpecController::new(true, CanaryFlags::none());
+    let req_id = RequestId(11);
+    ctrl.register_lane(req_id);
+    let _ = ctrl.verify_and_update(req_id, 10, 7, 0, 1)?;
+    let state = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
+    assert_eq!(state.cooldown_steps, 16);
+    let plan = ctrl.plan_draft(req_id, &cache, &prompt, 32);
+    assert_eq!(plan.strategy, DraftStrategy::Pld);
+    let _ = ctrl.verify_and_update(req_id, 12, 2, 2, 3)?;
+    let after = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
+    assert_eq!(after.low_accept_streak, 1);
+    assert_eq!(after.cooldown_steps, 16);
     Ok(())
 }
 
