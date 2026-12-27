@@ -1,0 +1,542 @@
+#include "qwen4_common.h"
+
+// ============================================================================
+// Qwen4 GDN (Gated DeltaNet) Metal Kernels (Apple7 M1 Max)
+// - 30 GDN layers (layer % 4 != 3)
+// - Native GGUF tiled head order: value head vh (0..31) pairs with kh = vh % 16!
+// - Causal depthwise conv1d (kernel=4, width=8192) + SiLU
+// - Register-resident 128x128 recurrent state (512 threads/TG = 32 floats/thread!)
+//   so prefill & multi-token verify load/store S[32,128,128] ONLY ONCE!
+// - Exact Qwen4 gating: RMSNorm(y, ssm_norm, eps=1e-6) * sigmoid(z)
+// - Clean speculative verify rollback via compact tape + gdn_commit_spec!
+// ============================================================================
+
+// Per-lane tape layout for speculative verify (when commit_direct == 0):
+//   tape_k:     [n_lanes, max_spec, 16, 128] FP32
+//   tape_v:     [n_lanes, max_spec, 32, 128] FP32
+//   tape_beta:  [n_lanes, max_spec, 32]      FP32
+//   tape_decay: [n_lanes, max_spec, 32]      FP32
+//   conv_state: [max_slots, 30, 3, 8192]     BF16 (ushort)
+//   ssm_state:  [max_slots, 30, 32, 128, 128] BF16 (ushort)
+
+// ----------------------------------------------------------------------------
+// 1. gdn_conv_silu: Causal depthwise conv1d (k=4, width=8192) + SiLU
+//    Grid: (32, n_lanes) TGs of 256 threads (32 * 256 = 8192 channels)
+// ----------------------------------------------------------------------------
+kernel void gdn_conv_silu(
+    device const float *qkv_gate [[buffer(0)]],   // [total_rows, 12288] (0..8191 = raw QKV, 8192..12287 = Z)
+    device const float *conv_w [[buffer(1)]],     // [8192, 4] F32
+    device ushort *conv_state [[buffer(2)]],      // [max_slots, 30, 3, 8192] BF16
+    device float *qkv_conv [[buffer(3)]],         // [total_rows, 8192] FP32
+    device const Q4LaneDesc *lanes [[buffer(4)]],
+    constant Q4GdnParams &p [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint c = tg_id.x * 256u + tid;
+    const uint lane_idx = tg_id.y;
+    if (lane_idx >= p.n_lanes || c >= Q4_GDN_CONV_DIM) return;
+
+    Q4LaneDesc ld = lanes[lane_idx];
+    if (ld.n_tokens == 0u) return;
+
+    const ulong state_off = (ulong(ld.slot_id) * Q4_GDN_LAYERS + p.layer_gdn_idx) * (3u * Q4_GDN_CONV_DIM);
+    device ushort *cs = conv_state + state_off;
+
+    float w0 = conv_w[ulong(c) * 4u + 0u];
+    float w1 = conv_w[ulong(c) * 4u + 1u];
+    float w2 = conv_w[ulong(c) * 4u + 2u];
+    float w3 = conv_w[ulong(c) * 4u + 3u];
+
+    // Load 3 carried taps into registers
+    float h0 = q4_bf16_to_f32(cs[0u * Q4_GDN_CONV_DIM + c]);
+    float h1 = q4_bf16_to_f32(cs[1u * Q4_GDN_CONV_DIM + c]);
+    float h2 = q4_bf16_to_f32(cs[2u * Q4_GDN_CONV_DIM + c]);
+
+    for (uint t = 0u; t < ld.n_tokens; ++t) {
+        uint row = ld.row_offset + t;
+        float x = qkv_gate[ulong(row) * 12288u + c];
+        float y = fma(w0, h0, fma(w1, h1, fma(w2, h2, w3 * x)));
+        qkv_conv[ulong(row) * Q4_GDN_CONV_DIM + c] = q4_silu(y);
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+    }
+
+    if (p.commit_direct) {
+        cs[0u * Q4_GDN_CONV_DIM + c] = q4_f32_to_bf16(h0);
+        cs[1u * Q4_GDN_CONV_DIM + c] = q4_f32_to_bf16(h1);
+        cs[2u * Q4_GDN_CONV_DIM + c] = q4_f32_to_bf16(h2);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. gdn_recurrence_gate:
+//    Register-resident 128x128 GDN recurrence + Q/K L2 norm + beta/decay +
+//    per-head RMSNorm(y, ssm_norm) * sigmoid(z)!
+//    Grid: (32, n_lanes) TGs of 512 threads (128 rows x 4 threads/row = 32 cols/thread)
+// ----------------------------------------------------------------------------
+kernel void gdn_recurrence_gate(
+    device const float *qkv_conv [[buffer(0)]],    // [total_rows, 8192]
+    device const float *qkv_gate [[buffer(1)]],    // [total_rows, 12288] (Z at offset 8192)
+    device const float *beta_alpha [[buffer(2)]],  // [total_rows, 64] (beta[0..31], alpha[32..63])
+    device const float *ssm_a [[buffer(3)]],       // [32] (-exp(A_log))
+    device const float *ssm_dt_bias [[buffer(4)]], // [32]
+    device const float *ssm_norm [[buffer(5)]],    // [128]
+    device ushort *ssm_state [[buffer(6)]],        // [max_slots, 30, 32, 128, 128] BF16
+    device float *out_hidden [[buffer(7)]],        // [total_rows, 4096]
+    device float *tape_kv_gates [[buffer(8)]],     // optional spec tape (when commit_direct == 0)
+    device const Q4LaneDesc *lanes [[buffer(9)]],
+    constant Q4GdnParams &p [[buffer(10)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    const uint vh = tg_id.x;       // 0..31 value head (native GGUF tiled order)
+    const uint lane_idx = tg_id.y; // 0..n_lanes-1
+    if (vh >= Q4_GDN_V_HEADS || lane_idx >= p.n_lanes) return;
+
+    Q4LaneDesc ld = lanes[lane_idx];
+    if (ld.n_tokens == 0u) return;
+
+    const uint kh = vh & 15u; // Native GGUF tiled order: kh = vh % 16!
+    const uint val_row = tid >> 2;          // 0..127
+    const uint col_grp = tid & 3u;          // 0..3
+    const uint j0 = col_grp * 32u;          // 0, 32, 64, 96
+
+    // Load S[vh, val_row, j0..j0+31] ONCE into 32 FP32 registers!
+    const ulong s_head_off = ((ulong(ld.slot_id) * Q4_GDN_LAYERS + p.layer_gdn_idx) * Q4_GDN_V_HEADS + vh)
+                             * (Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM);
+    device ushort *S_row = ssm_state + s_head_off + ulong(val_row) * Q4_GDN_HEAD_DIM + j0;
+
+    float s[32];
+    #pragma unroll
+    for (uint c = 0u; c < 32u; ++c) {
+        s[c] = q4_bf16_to_f32(S_row[c]);
+    }
+
+    threadgroup float tg_q[128];
+    threadgroup float tg_k[128];
+    threadgroup float tg_v[128];
+    threadgroup float tg_y[128];
+    threadgroup float tg_red[8]; // 4 simdgroups for tid < 128
+    threadgroup float tg_beta;
+    threadgroup float tg_decay;
+
+    // Tape per-head record stride: 128(k) + 128(v) + 2(beta, decay) = 258 floats
+    constexpr uint TAPE_REC = 258u;
+    const ulong tape_base = (ulong(lane_idx) * Q4_GDN_V_HEADS + vh) * p.max_spec_rows * TAPE_REC;
+
+    const float a_val = ssm_a[vh];
+    const float dt_b = ssm_dt_bias[vh];
+
+    for (uint t = 0u; t < ld.n_tokens; ++t) {
+        const uint row = ld.row_offset + t;
+        device const float *qkv_r = qkv_conv + ulong(row) * Q4_GDN_CONV_DIM;
+
+        // First 128 threads prepare Q, K (L2-normalized), V, and beta/decay
+        if (tid < 128u) {
+            float qv = qkv_r[kh * 128u + tid];
+            float kv = qkv_r[2048u + kh * 128u + tid];
+            float vv = qkv_r[4096u + vh * 128u + tid];
+
+            float qs_part = simd_sum(qv * qv);
+            float ks_part = simd_sum(kv * kv);
+            if (lane == 0u) {
+                tg_red[sg] = qs_part;
+                tg_red[4u + sg] = ks_part;
+            }
+            tg_q[tid] = qv;
+            tg_k[tid] = kv;
+            tg_v[tid] = vv;
+        }
+        if (tid == 0u) {
+            device const float *ba = beta_alpha + ulong(row) * 64u;
+            float b = ba[vh];
+            float a = ba[32u + vh];
+            tg_beta = q4_sigmoid(b);
+            tg_decay = fast::exp(a_val * q4_softplus(a + dt_b));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < 128u) {
+            float q_sum = tg_red[0] + tg_red[1] + tg_red[2] + tg_red[3];
+            float k_sum = tg_red[4] + tg_red[5] + tg_red[6] + tg_red[7];
+            // Exact Splash/Qwen4 L2 scaling: q scaled by 1/sqrt(128) after unit L2, k unit L2
+            // rsqrt(sum/128 + eps) * (1/128) = (1/sqrt(sum + 128*eps)) / sqrt(128)
+            float q_scale = rsqrt(q_sum * (1.0f / 128.0f) + p.rms_eps) * 0.0078125f;
+            float k_scale = rsqrt(k_sum * (1.0f / 128.0f) + p.rms_eps) * 0.08838834765f;
+            float qn = tg_q[tid] * q_scale;
+            float kn = tg_k[tid] * k_scale;
+            tg_q[tid] = qn;
+            tg_k[tid] = kn;
+
+            if (!p.commit_direct) {
+                device float *trec = tape_kv_gates + tape_base + ulong(t) * TAPE_REC;
+                trec[tid] = kn;
+                trec[128u + tid] = tg_v[tid];
+                if (tid == 0u) {
+                    trec[256u] = tg_beta;
+                    trec[257u] = tg_decay;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // ALL 512 threads advance state S in registers!
+        const float beta = tg_beta;
+        const float decay = tg_decay;
+
+        float pred = 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < 32u; ++c) {
+            pred = fma(s[c], tg_k[j0 + c], pred);
+        }
+        // 4 adjacent lanes share val_row -> 2 shuffles reduce across all 128 key cols!
+        pred += simd_shuffle_xor(pred, 1);
+        pred += simd_shuffle_xor(pred, 2);
+
+        float delta = fma(-decay, pred, tg_v[val_row]) * beta;
+
+        float y_part = 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < 32u; ++c) {
+            float ns = fma(s[c], decay, tg_k[j0 + c] * delta);
+            s[c] = ns;
+            y_part = fma(ns, tg_q[j0 + c], y_part);
+        }
+        y_part += simd_shuffle_xor(y_part, 1);
+        y_part += simd_shuffle_xor(y_part, 2);
+
+        if (col_grp == 0u) {
+            tg_y[val_row] = y_part;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Per-head RMSNorm(y, ssm_norm, eps=1e-6) * sigmoid(z) (Qwen4 uses sigmoid!)
+        if (tid < 128u) {
+            float yv = tg_y[tid];
+            float y_sq = simd_sum(yv * yv);
+            if (lane == 0u) tg_red[sg] = y_sq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < 128u) {
+            float y_sum = tg_red[0] + tg_red[1] + tg_red[2] + tg_red[3];
+            float y_inv = rsqrt(y_sum * (1.0f / 128.0f) + p.rms_eps);
+            float y_norm = tg_y[tid] * y_inv * ssm_norm[tid];
+            float zv = qkv_gate[ulong(row) * 12288u + 8192u + vh * 128u + tid];
+            out_hidden[ulong(row) * 4096u + vh * 128u + tid] = y_norm * q4_sigmoid(zv);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (p.commit_direct) {
+        #pragma unroll
+        for (uint c = 0u; c < 32u; ++c) {
+            S_row[c] = q4_f32_to_bf16(s[c]);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Speculative Verify Commit Kernels (called only for lanes with n_tokens > 1)
+//    Advances committed conv_state and ssm_state by EXACT lane.accepted tokens!
+// ----------------------------------------------------------------------------
+kernel void gdn_commit_conv_spec(
+    device const float *qkv_raw_tape [[buffer(0)]], // [n_lanes, max_spec, 8192] raw QKV inputs
+    device ushort *conv_state [[buffer(1)]],        // [max_slots, 30, 3, 8192] BF16
+    device const Q4LaneDesc *lanes [[buffer(2)]],
+    constant Q4GdnParams &p [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint c = tg_id.x * 256u + tid;
+    const uint lane_idx = tg_id.y;
+    if (lane_idx >= p.n_lanes || c >= Q4_GDN_CONV_DIM) return;
+
+    Q4LaneDesc ld = lanes[lane_idx];
+    if (ld.accepted == 0u || ld.n_tokens <= 1u) return;
+
+    const ulong state_off = (ulong(ld.slot_id) * Q4_GDN_LAYERS + p.layer_gdn_idx) * (3u * Q4_GDN_CONV_DIM);
+    device ushort *cs = conv_state + state_off;
+    device const float *seq = qkv_raw_tape + ulong(lane_idx) * p.max_spec_rows * Q4_GDN_CONV_DIM;
+
+    ushort h0 = cs[0u * Q4_GDN_CONV_DIM + c];
+    ushort h1 = cs[1u * Q4_GDN_CONV_DIM + c];
+    ushort h2 = cs[2u * Q4_GDN_CONV_DIM + c];
+
+    for (uint t = 0u; t < ld.accepted; ++t) {
+        h0 = h1;
+        h1 = h2;
+        h2 = q4_f32_to_bf16(seq[ulong(t) * Q4_GDN_CONV_DIM + c]);
+    }
+    cs[0u * Q4_GDN_CONV_DIM + c] = h0;
+    cs[1u * Q4_GDN_CONV_DIM + c] = h1;
+    cs[2u * Q4_GDN_CONV_DIM + c] = h2;
+}
+
+// Helper to snapshot raw QKV slice [0..8191] from qkv_gate into layer's spec tape
+kernel void gdn_save_conv_tape(
+    device const float *qkv_gate [[buffer(0)]],
+    device float *qkv_raw_tape [[buffer(1)]],
+    device const Q4LaneDesc *lanes [[buffer(2)]],
+    constant Q4GdnParams &p [[buffer(3)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint c = tg_id.x * 256u + tid;
+    const uint t = tg_id.y;
+    const uint lane_idx = tg_id.z;
+    if (lane_idx >= p.n_lanes || c >= Q4_GDN_CONV_DIM) return;
+    Q4LaneDesc ld = lanes[lane_idx];
+    if (t >= ld.n_tokens) return;
+    qkv_raw_tape[(ulong(lane_idx) * p.max_spec_rows + t) * Q4_GDN_CONV_DIM + c] =
+        qkv_gate[ulong(ld.row_offset + t) * 12288u + c];
+}
+
+kernel void gdn_commit_ssm_spec(
+    device const float *tape_kv_gates [[buffer(0)]],
+    device ushort *ssm_state [[buffer(1)]],
+    device const Q4LaneDesc *lanes [[buffer(2)]],
+    constant Q4GdnParams &p [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint vh = tg_id.x;
+    const uint lane_idx = tg_id.y;
+    if (vh >= Q4_GDN_V_HEADS || lane_idx >= p.n_lanes) return;
+
+    Q4LaneDesc ld = lanes[lane_idx];
+    if (ld.accepted == 0u || ld.n_tokens <= 1u) return;
+
+    const uint val_row = tid >> 2;
+    const uint col_grp = tid & 3u;
+    const uint j0 = col_grp * 32u;
+
+    const ulong s_head_off = ((ulong(ld.slot_id) * Q4_GDN_LAYERS + p.layer_gdn_idx) * Q4_GDN_V_HEADS + vh)
+                             * (Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM);
+    device ushort *S_row = ssm_state + s_head_off + ulong(val_row) * Q4_GDN_HEAD_DIM + j0;
+
+    float s[32];
+    #pragma unroll
+    for (uint c = 0u; c < 32u; ++c) s[c] = q4_bf16_to_f32(S_row[c]);
+
+    constexpr uint TAPE_REC = 258u;
+    const ulong tape_base = (ulong(lane_idx) * Q4_GDN_V_HEADS + vh) * p.max_spec_rows * TAPE_REC;
+
+    threadgroup float tg_k[128];
+    threadgroup float tg_v[128];
+    threadgroup float tg_beta;
+    threadgroup float tg_decay;
+
+    for (uint t = 0u; t < ld.accepted; ++t) {
+        device const float *trec = tape_kv_gates + tape_base + ulong(t) * TAPE_REC;
+        if (tid < 128u) {
+            tg_k[tid] = trec[tid];
+            tg_v[tid] = trec[128u + tid];
+            if (tid == 0u) {
+                tg_beta = trec[256u];
+                tg_decay = trec[257u];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float pred = 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < 32u; ++c) pred = fma(s[c], tg_k[j0 + c], pred);
+        pred += simd_shuffle_xor(pred, 1);
+        pred += simd_shuffle_xor(pred, 2);
+
+        float delta = fma(-tg_decay, pred, tg_v[val_row]) * tg_beta;
+        #pragma unroll
+        for (uint c = 0u; c < 32u; ++c) s[c] = fma(s[c], tg_decay, tg_k[j0 + c] * delta);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint c = 0u; c < 32u; ++c) S_row[c] = q4_f32_to_bf16(s[c]);
+}
+
+// ----------------------------------------------------------------------------
+// 4. Ultra-Fast 3-Stage Prefill GDN (M >= 16, commit_direct=1, n_lanes=1):
+//    Decouples token-independent Q/K L2-norm + beta/decay and post RMSNorm*sigmoid(z)
+//    from the recurrence so the recurrence splits across 128 TGs (4 row-chunks/head,
+//    perfect 24-core balance!), vectorizes float4 state, and stages 8 tokens/barrier
+//    (64 barriers instead of 1,280 -> 4-5x faster prefill GDN!).
+// ----------------------------------------------------------------------------
+kernel void gdn_prefill_prep(
+    device float *qkv_conv [[buffer(0)]],          // [M, 8192] in-place Q/K L2 norm
+    device float *beta_alpha [[buffer(1)]],        // [M, 64] in-place beta & decay
+    device const float *ssm_a [[buffer(2)]],       // [32]
+    device const float *ssm_dt_bias [[buffer(3)]], // [32]
+    constant Q4GdnParams &p [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    const uint kh = tg_id.x;  // 0..15
+    const uint row = tg_id.y; // 0..total_rows-1
+    if (kh >= Q4_GDN_K_HEADS || row >= p.total_rows) return;
+
+    device float *qkv_r = qkv_conv + ulong(row) * Q4_GDN_CONV_DIM;
+    float qv = qkv_r[kh * 128u + tid];
+    float kv = qkv_r[2048u + kh * 128u + tid];
+
+    threadgroup float red[8];
+    float qs = simd_sum(qv * qv);
+    float ks = simd_sum(kv * kv);
+    if (lane == 0u) {
+        red[sg] = qs;
+        red[4u + sg] = ks;
+    }
+    if (tid < 2u) {
+        uint vh = kh + tid * 16u;
+        device float *ba = beta_alpha + ulong(row) * 64u;
+        float b = ba[vh];
+        float a = ba[32u + vh];
+        ba[vh] = q4_sigmoid(b);
+        ba[32u + vh] = fast::exp(ssm_a[vh] * q4_softplus(a + ssm_dt_bias[vh]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float q_sum = red[0] + red[1] + red[2] + red[3];
+    float k_sum = red[4] + red[5] + red[6] + red[7];
+    float q_scale = rsqrt(q_sum * (1.0f / 128.0f) + p.rms_eps) * 0.0078125f;
+    float k_scale = rsqrt(k_sum * (1.0f / 128.0f) + p.rms_eps) * 0.08838834765f;
+    qkv_r[kh * 128u + tid]         = qv * q_scale;
+    qkv_r[2048u + kh * 128u + tid] = kv * k_scale;
+}
+
+// Grid: (32 heads, 4 row-chunks) = 128 TGs of 128 threads (32 val_rows x 4 col_grps)
+kernel void gdn_prefill_recurrence(
+    device const float *qkv_conv [[buffer(0)]],   // [M, 8192] (Q/K already L2-normalized!)
+    device const float *beta_alpha [[buffer(1)]], // [M, 64] (beta[0..31], decay[32..63])
+    device ushort *ssm_state [[buffer(2)]],       // [max_slots, 30, 32, 128, 128] BF16
+    device float *out_hidden [[buffer(3)]],       // [M, 4096] raw y (before post RMSNorm*sigmoid)
+    device const Q4LaneDesc *lanes [[buffer(4)]],
+    constant Q4GdnParams &p [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint vh = tg_id.x;       // 0..31
+    const uint rchunk = tg_id.y;   // 0..3 (32 val_rows each)
+    if (vh >= Q4_GDN_V_HEADS || rchunk >= 4u) return;
+
+    Q4LaneDesc ld = lanes[0];
+    if (ld.n_tokens == 0u) return;
+
+    const uint kh = vh & 15u;
+    const uint local_row = tid >> 2;             // 0..31
+    const uint val_row = rchunk * 32u + local_row; // 0..127
+    const uint col_grp = tid & 3u;               // 0..3
+    const uint j0 = col_grp * 32u;               // 0, 32, 64, 96
+
+    const ulong s_head_off = ((ulong(ld.slot_id) * Q4_GDN_LAYERS + p.layer_gdn_idx) * Q4_GDN_V_HEADS + vh)
+                             * (Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM);
+    device ushort *S_row = ssm_state + s_head_off + ulong(val_row) * Q4_GDN_HEAD_DIM + j0;
+
+    float4 s[8];
+    #pragma unroll
+    for (uint c = 0u; c < 8u; ++c) {
+        ushort4 u = *reinterpret_cast<device const ushort4 *>(S_row + c * 4u);
+        s[c] = float4(q4_bf16_to_f32(u.x), q4_bf16_to_f32(u.y),
+                      q4_bf16_to_f32(u.z), q4_bf16_to_f32(u.w));
+    }
+
+    // 9.3 KB SMEM: 8 tokens of Q[128], K[128], V[32], beta, decay (3 TGs/core!)
+    threadgroup float tg_q[8u * 128u];
+    threadgroup float tg_k[8u * 128u];
+    threadgroup float tg_v[8u * 32u];
+    threadgroup float tg_beta[8u];
+    threadgroup float tg_decay[8u];
+
+    for (uint t0 = 0u; t0 < ld.n_tokens; t0 += 8u) {
+        const uint cnt = min(8u, ld.n_tokens - t0);
+        for (uint dt = 0u; dt < cnt; ++dt) {
+            uint row = ld.row_offset + t0 + dt;
+            device const float *qr = qkv_conv + ulong(row) * Q4_GDN_CONV_DIM;
+            tg_q[dt * 128u + tid] = qr[kh * 128u + tid];
+            tg_k[dt * 128u + tid] = qr[2048u + kh * 128u + tid];
+            if (tid < 32u) {
+                tg_v[dt * 32u + tid] = qr[4096u + vh * 128u + rchunk * 32u + tid];
+            }
+        }
+        if (tid < cnt) {
+            device const float *ba = beta_alpha + ulong(ld.row_offset + t0 + tid) * 64u;
+            tg_beta[tid] = ba[vh];
+            tg_decay[tid] = ba[32u + vh];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // ZERO barriers across all 8 tokens! Pure float4 register FMA!
+        for (uint dt = 0u; dt < cnt; ++dt) {
+            const float beta = tg_beta[dt];
+            const float decay = tg_decay[dt];
+            threadgroup const float4 *kp4 = reinterpret_cast<threadgroup const float4 *>(tg_k + dt * 128u + j0);
+            threadgroup const float4 *qp4 = reinterpret_cast<threadgroup const float4 *>(tg_q + dt * 128u + j0);
+
+            float pred = 0.0f;
+            #pragma unroll
+            for (uint c = 0u; c < 8u; ++c) {
+                pred += dot(s[c], kp4[c]);
+            }
+            pred += simd_shuffle_xor(pred, 1);
+            pred += simd_shuffle_xor(pred, 2);
+
+            float delta = fma(-decay, pred, tg_v[dt * 32u + local_row]) * beta;
+
+            float y_part = 0.0f;
+            #pragma unroll
+            for (uint c = 0u; c < 8u; ++c) {
+                float4 ns = fma(s[c], decay, kp4[c] * delta);
+                s[c] = ns;
+                y_part += dot(ns, qp4[c]);
+            }
+            y_part += simd_shuffle_xor(y_part, 1);
+            y_part += simd_shuffle_xor(y_part, 2);
+
+            if (col_grp == 0u) {
+                out_hidden[ulong(ld.row_offset + t0 + dt) * 4096u + vh * 128u + val_row] = y_part;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint c = 0u; c < 8u; ++c) {
+        ushort4 u = ushort4(q4_f32_to_bf16(s[c].x), q4_f32_to_bf16(s[c].y),
+                            q4_f32_to_bf16(s[c].z), q4_f32_to_bf16(s[c].w));
+        *reinterpret_cast<device ushort4 *>(S_row + c * 4u) = u;
+    }
+}
+
+// Grid: (32 heads, M tokens) TGs of 128 threads
+kernel void gdn_prefill_post_gate(
+    device float *out_hidden [[buffer(0)]],      // [M, 4096] in-place RMSNorm * sigmoid(z)
+    device const float *qkv_gate [[buffer(1)]],  // [M, 12288] (Z at 8192)
+    device const float *ssm_norm [[buffer(2)]],  // [128]
+    constant Q4GdnParams &p [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    const uint vh = tg_id.x;
+    const uint row = tg_id.y;
+    if (vh >= Q4_GDN_V_HEADS || row >= p.total_rows) return;
+
+    const ulong out_idx = ulong(row) * 4096u + vh * 128u + tid;
+    float yv = out_hidden[out_idx];
+
+    threadgroup float red[4];
+    float sq = simd_sum(yv * yv);
+    if (lane == 0u) red[sg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float y_inv = rsqrt((red[0] + red[1] + red[2] + red[3]) * (1.0f / 128.0f) + p.rms_eps);
+    float zv = qkv_gate[ulong(row) * 12288u + 8192u + vh * 128u + tid];
+    out_hidden[out_idx] = (yv * y_inv * ssm_norm[tid]) * q4_sigmoid(zv);
+}

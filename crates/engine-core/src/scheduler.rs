@@ -1,0 +1,1673 @@
+use crate::CanaryFlags;
+use crate::ane_policy::{AnePolicy, AnePolicyConfig, AnePolicyStats};
+use crate::budget::{BudgetSnapshot, MemoryGovernor};
+use crate::gdn_bank::{GdnBank, GdnBankStats, SlotCopyOp};
+use crate::radix_kv::{KvPoolStats, RadixKvPool};
+use crate::speculator::{DEFAULT_SUFFIX_CAPACITY, DraftStrategy, SpecController, SuffixCache};
+use crate::types::{
+    CoreError, EngineConfig, FNV1A_OFFSET_BASIS, FinishReason, KV_PAGE_TOKENS, LaneId,
+    MAX_BATCH_LANES, MAX_QUEUE_DEPTH, PageId, RequestId, RequestPhase, SamplingParams, SlotId,
+    WeightPhase, fnv1a_u32_slice,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+
+pub const MIN_SSD_PREFIX_TOKENS: u32 = 256;
+const SHORT_SUFFIX_PREFILL_TOKENS: u32 = 64;
+const MIN_SPLIT_PREFILL_TOKENS: u32 = KV_PAGE_TOKENS * 2;
+const QUEUE_SHORT_SUFFIX_SCAN_LIMIT: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSsdSave {
+    pub prefix_hash: u64,
+    pub slot_id: SlotId,
+    pub kv_pages: Vec<PageId>,
+    pub token_len: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubmitRequest {
+    pub prompt_tokens: Vec<u32>,
+    pub max_tokens: u32,
+    pub sampling: SamplingParams,
+    pub stop_tokens: Vec<u32>,
+    #[serde(default)]
+    pub prefix_hints: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HalOp {
+    ResetSlot { slot_id: SlotId },
+    CopySlot { src_slot: SlotId, dst_slot: SlotId },
+    ReleaseWeights,
+    RestoreWeights,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrefillPlan {
+    pub request_id: RequestId,
+    pub lane_id: LaneId,
+    pub slot_id: SlotId,
+    pub start_pos: u32,
+    pub tokens: Vec<u32>,
+    pub kv_pages: Vec<PageId>,
+    pub use_ane: bool,
+    pub want_logits: bool,
+    pub prev_token_1: u32,
+    pub prev_token_2: u32,
+    pub sampling: SamplingParams,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecodeLanePlan {
+    pub request_id: RequestId,
+    pub lane_id: LaneId,
+    pub slot_id: SlotId,
+    pub pos: u32,
+    pub anchor_token: u32,
+    pub draft_strategy: DraftStrategy,
+    pub draft_tokens: Vec<u32>,
+    pub draft_horizon: u32,
+    pub prev_token_1: u32,
+    pub prev_token_2: u32,
+    pub kv_pages: Vec<PageId>,
+    pub sampling: SamplingParams,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecodeBatchPlan {
+    pub lanes: Vec<DecodeLanePlan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SchedulerAction {
+    Idle,
+    ReleaseWeights,
+    RestoreWeights,
+    CopyStateSlot { src_slot: SlotId, dst_slot: SlotId },
+    RunPrefill(PrefillPlan),
+    RunDecodeBatch(DecodeBatchPlan),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefillResult {
+    pub next_token: u32,
+    pub ane_used: bool,
+    pub ane_faulted: bool,
+    pub gpu_us: u64,
+    pub ane_us: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodeLaneResult {
+    pub request_id: RequestId,
+    pub draft_len: u32,
+    pub accepted_count: u32,
+    pub emitted_tokens: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodeBatchResult {
+    pub lanes: Vec<DecodeLaneResult>,
+    pub gpu_us: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RequestEvent {
+    Token {
+        request_id: RequestId,
+        token: u32,
+        generated_index: u32,
+    },
+    Completed {
+        request_id: RequestId,
+        finish_reason: FinishReason,
+        generated_tokens: u32,
+    },
+    Aborted {
+        request_id: RequestId,
+    },
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvariantSnapshot {
+    pub weight_phase: WeightPhase,
+    pub queued_requests: u32,
+    pub active_lanes: u32,
+    pub max_lanes: u32,
+    pub prefill_in_flight: bool,
+    pub decode_in_flight: bool,
+    pub pending_slot_copies: u32,
+    pub budget: BudgetSnapshot,
+    pub kv_stats: KvPoolStats,
+    pub gdn_stats: GdnBankStats,
+    pub ane_stats: AnePolicyStats,
+    pub expected_kv_refcount_sum: u64,
+    pub total_submitted: u64,
+    pub total_completed: u64,
+    pub total_aborted: u64,
+    pub total_prefill_tokens: u64,
+    pub total_decode_tokens: u64,
+    pub total_drafted_tokens: u64,
+    pub total_accepted_tokens: u64,
+    pub total_prefix_hit_tokens: u64,
+    pub total_prefix_prompt_tokens: u64,
+    pub spec_pos_consistent: bool,
+    pub prefix_match_valid: bool,
+    pub kv_budget_matches: bool,
+    pub state_budget_matches: bool,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedRequest {
+    id: RequestId,
+    req: SubmitRequest,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveLane {
+    request_id: RequestId,
+    lane_id: LaneId,
+    slot_id: SlotId,
+    phase: RequestPhase,
+    prompt_tokens: Vec<u32>,
+    history: Vec<u32>,
+    max_tokens: u32,
+    sampling: SamplingParams,
+    stop_tokens: Vec<u32>,
+    kv_pages: Vec<PageId>,
+    matched_prefix_pages: u32,
+    prefix_hints: Vec<u32>,
+    kv_pos: u32,
+    in_flight_chunk_len: u32,
+    suffix_cache: SuffixCache,
+}
+
+#[derive(Debug, Clone)]
+pub struct Scheduler {
+    config: EngineConfig,
+    canary: CanaryFlags,
+    governor: MemoryGovernor,
+    kv_pool: RadixKvPool,
+    gdn_bank: GdnBank,
+    ane_policy: AnePolicy,
+    speculator: SpecController,
+    queue: VecDeque<QueuedRequest>,
+    lanes: Vec<Option<ActiveLane>>,
+    phases: BTreeMap<RequestId, RequestPhase>,
+    pending_copies: VecDeque<SlotCopyOp>,
+    pending_ssd_save: Option<PendingSsdSave>,
+    weight_phase: WeightPhase,
+    last_active_ms: u64,
+    next_request_id: u64,
+    prefill_in_flight: Option<RequestId>,
+    decode_in_flight: bool,
+    prefer_decode_next: bool,
+    total_submitted: u64,
+    total_completed: u64,
+    total_aborted: u64,
+    total_prefill_tokens: u64,
+    total_decode_tokens: u64,
+    total_prefix_hit_tokens: u64,
+    total_prefix_prompt_tokens: u64,
+}
+
+impl Scheduler {
+    pub fn new(
+        config: EngineConfig,
+        ane_config: AnePolicyConfig,
+        dflash_enabled: bool,
+        canary: CanaryFlags,
+        now_ms: u64,
+    ) -> Result<Self, CoreError> {
+        config.validate()?;
+        let governor = MemoryGovernor::new(&config, canary)?;
+        let kv_pool = RadixKvPool::new(config.max_kv_pages, canary);
+        let gdn_bank = GdnBank::new(config.max_state_slots, canary);
+        let ane_policy = AnePolicy::new(ane_config, canary);
+        let speculator = SpecController::new(dflash_enabled, canary);
+        let Ok(lane_cap) = usize::try_from(config.max_lanes) else {
+            return Err(CoreError::InvalidConfig);
+        };
+        let sched = Self {
+            config,
+            canary,
+            governor,
+            kv_pool,
+            gdn_bank,
+            ane_policy,
+            speculator,
+            queue: VecDeque::new(),
+            lanes: vec![None; lane_cap],
+            phases: BTreeMap::new(),
+            pending_copies: VecDeque::new(),
+            pending_ssd_save: None,
+            weight_phase: WeightPhase::Loaded,
+            last_active_ms: now_ms,
+            next_request_id: 1,
+            prefill_in_flight: None,
+            decode_in_flight: false,
+            prefer_decode_next: false,
+            total_submitted: 0,
+            total_completed: 0,
+            total_aborted: 0,
+            total_prefill_tokens: 0,
+            total_decode_tokens: 0,
+            total_prefix_hit_tokens: 0,
+            total_prefix_prompt_tokens: 0,
+        };
+        assert!(sched.lanes.len() <= usize::try_from(MAX_BATCH_LANES).unwrap_or(8));
+        assert_eq!(sched.weight_phase, WeightPhase::Loaded);
+        Ok(sched)
+    }
+
+    pub fn submit_request(
+        &mut self,
+        req: SubmitRequest,
+        now_ms: u64,
+    ) -> Result<RequestId, CoreError> {
+        if req.prompt_tokens.is_empty() || req.max_tokens == 0 {
+            return Err(CoreError::InvalidConfig);
+        }
+        req.sampling.validate()?;
+        if u32::try_from(self.queue.len()).unwrap_or(u32::MAX) >= MAX_QUEUE_DEPTH {
+            return Err(CoreError::QueueFull);
+        }
+        let _ = now_ms;
+        let id = RequestId(self.next_request_id);
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        self.queue.push_back(QueuedRequest { id, req });
+        let _ = self.phases.insert(id, RequestPhase::Queued);
+        self.total_submitted = self.total_submitted.saturating_add(1);
+        assert!(id.0 > 0);
+        assert_eq!(self.phases.get(&id), Some(&RequestPhase::Queued));
+        Ok(id)
+    }
+
+    pub fn abort_request(&mut self, id: RequestId, now_ms: u64) -> Result<Vec<HalOp>, CoreError> {
+        if let Some(pos) = self.queue.iter().position(|item| item.id == id) {
+            let _ = self.queue.remove(pos);
+            let _ = self.phases.insert(id, RequestPhase::Aborted);
+            self.total_aborted = self.total_aborted.saturating_add(1);
+            assert_eq!(self.phases.get(&id), Some(&RequestPhase::Aborted));
+            assert!(self.total_aborted > 0);
+            return Ok(Vec::new());
+        }
+        let Some(lane_idx) = self.find_lane_index(id) else {
+            return Err(CoreError::UnknownRequest);
+        };
+        let Some(lane) = self.lanes[lane_idx].take() else {
+            return Err(CoreError::UnknownRequest);
+        };
+        let slot_id = lane.slot_id;
+        self.cancel_pending_copies_for_slot(slot_id, now_ms);
+        self.release_lane_resources(&lane, now_ms)?;
+        let _ = self.phases.insert(id, RequestPhase::Aborted);
+        self.total_aborted = self.total_aborted.saturating_add(1);
+        self.last_active_ms = now_ms;
+        assert!(self.lanes[lane_idx].is_none());
+        assert_eq!(self.phases.get(&id), Some(&RequestPhase::Aborted));
+        Ok(vec![HalOp::ResetSlot { slot_id }])
+    }
+
+    pub fn request_phase(&self, id: RequestId) -> Option<RequestPhase> {
+        assert!(self.next_request_id >= 1);
+        let phase = self.phases.get(&id).copied();
+        assert_eq!(phase.is_some(), self.phases.contains_key(&id));
+        phase
+    }
+
+    pub fn find_ram_prefix_match_len(&self, prompt_tokens: &[u32]) -> u32 {
+        assert!(self.config.max_kv_pages > 0);
+        if prompt_tokens.is_empty() {
+            return 0;
+        }
+        let matched = self.peek_matched_checkpoint_tokens(prompt_tokens);
+        assert!(usize::try_from(matched).unwrap_or(usize::MAX) < prompt_tokens.len());
+        matched
+    }
+
+    pub fn latest_saved_checkpoint(&self) -> Option<(u64, SlotId, Vec<PageId>, u32)> {
+        assert!(self.config.max_state_slots >= self.config.max_lanes);
+        let save = self.pending_ssd_save.as_ref()?;
+        assert!(save.token_len >= MIN_SSD_PREFIX_TOKENS);
+        Some((
+            save.prefix_hash,
+            save.slot_id,
+            save.kv_pages.clone(),
+            save.token_len,
+        ))
+    }
+
+    pub fn take_pending_ssd_save(&mut self) -> Option<PendingSsdSave> {
+        assert!(self.config.max_state_slots >= self.config.max_lanes);
+        let taken = self.pending_ssd_save.take();
+        if let Some(ref save) = taken {
+            assert!(save.token_len >= MIN_SSD_PREFIX_TOKENS);
+        }
+        taken
+    }
+
+    pub fn prepare_ssd_prefix_hydrate(
+        &mut self,
+        prefix_tokens: &[u32],
+        now_ms: u64,
+    ) -> Option<(SlotId, Vec<PageId>)> {
+        let page_tokens = usize::try_from(KV_PAGE_TOKENS).unwrap_or(32);
+        let min_tokens = usize::try_from(MIN_SSD_PREFIX_TOKENS).unwrap_or(256);
+        assert!(prefix_tokens.len() >= min_tokens);
+        assert!(prefix_tokens.len().is_multiple_of(page_tokens));
+        if self.weight_phase != WeightPhase::Loaded || !self.can_save_checkpoint() {
+            return None;
+        }
+        let token_len = u32::try_from(prefix_tokens.len()).ok()?;
+        let n_pages = token_len / KV_PAGE_TOKENS;
+        if n_pages == 0 || n_pages >= self.config.max_kv_pages {
+            return None;
+        }
+        let prefix_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, prefix_tokens);
+        let existing = self.kv_pool.match_prefix(prefix_tokens);
+        if existing.matched_tokens == token_len
+            && self
+                .gdn_bank
+                .find_checkpoint(prefix_hash, token_len)
+                .is_some()
+        {
+            return None;
+        }
+        let slot_id = self.alloc_state_slot_governed(now_ms).ok()?;
+        let n_pages_u = usize::try_from(n_pages).ok()?;
+        let mut kv_pages = Vec::with_capacity(n_pages_u);
+        let reuse_count = existing.page_ids.len().min(n_pages_u);
+        for &page_id in &existing.page_ids[..reuse_count] {
+            if self.kv_pool.retain_page(page_id).is_err() {
+                self.rollback_ssd_hydrate(slot_id, &kv_pages, now_ms);
+                return None;
+            }
+            kv_pages.push(page_id);
+        }
+        for _ in reuse_count..n_pages_u {
+            let Ok(page_id) = self.alloc_kv_page_governed(now_ms) else {
+                self.rollback_ssd_hydrate(slot_id, &kv_pages, now_ms);
+                return None;
+            };
+            kv_pages.push(page_id);
+        }
+        assert_eq!(kv_pages.len(), n_pages_u);
+        Some((slot_id, kv_pages))
+    }
+
+    pub fn commit_ssd_prefix_hydrate(
+        &mut self,
+        prefix_tokens: &[u32],
+        slot_id: SlotId,
+        kv_pages: &[PageId],
+        now_ms: u64,
+    ) {
+        let page_tokens = usize::try_from(KV_PAGE_TOKENS).unwrap_or(32);
+        let min_tokens = usize::try_from(MIN_SSD_PREFIX_TOKENS).unwrap_or(256);
+        assert!(prefix_tokens.len() >= min_tokens);
+        assert!(prefix_tokens.len().is_multiple_of(page_tokens));
+        assert_eq!(kv_pages.len(), prefix_tokens.len() / page_tokens);
+        let Ok(token_len) = u32::try_from(prefix_tokens.len()) else {
+            self.rollback_ssd_hydrate(slot_id, kv_pages, now_ms);
+            return;
+        };
+        if self
+            .kv_pool
+            .register_prefix(prefix_tokens, kv_pages, now_ms)
+            .is_err()
+        {
+            self.rollback_ssd_hydrate(slot_id, kv_pages, now_ms);
+            return;
+        }
+        for page_id in kv_pages.iter().rev() {
+            let _ = self.release_kv_page_governed(*page_id, now_ms);
+        }
+        let prefix_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, prefix_tokens);
+        let before_resident = self.state_resident_slots();
+        if self
+            .gdn_bank
+            .save_checkpoint(slot_id, prefix_hash, token_len, now_ms)
+            .is_err()
+        {
+            let _ = self.free_state_slot_governed(slot_id, now_ms);
+            return;
+        }
+        let after_resident = self.state_resident_slots();
+        if before_resident > after_resident {
+            let delta = u64::from(before_resident - after_resident)
+                .saturating_mul(self.config.state_slot_bytes);
+            let _ = self.governor.release_state(delta);
+        }
+        assert_eq!(
+            self.gdn_bank.find_checkpoint(prefix_hash, token_len),
+            Some(slot_id)
+        );
+        assert_eq!(
+            self.kv_pool.match_prefix(prefix_tokens).matched_tokens,
+            token_len
+        );
+    }
+
+    pub fn abort_ssd_prefix_hydrate(&mut self, slot_id: SlotId, kv_pages: &[PageId]) {
+        assert!(slot_id.0 < self.config.max_state_slots);
+        let now_ms = self.last_active_ms;
+        self.rollback_ssd_hydrate(slot_id, kv_pages, now_ms);
+    }
+
+    pub fn next_action(&mut self, now_ms: u64) -> SchedulerAction {
+        assert!(self.config.max_lanes <= MAX_BATCH_LANES);
+        if matches!(
+            self.weight_phase,
+            WeightPhase::Releasing | WeightPhase::Restoring
+        ) {
+            return SchedulerAction::Idle;
+        }
+        if self.prefill_in_flight.is_some() || self.decode_in_flight {
+            return SchedulerAction::Idle;
+        }
+        if self.weight_phase == WeightPhase::Released {
+            return self.next_action_while_released();
+        }
+        assert_eq!(self.weight_phase, WeightPhase::Loaded);
+        if let Some(copy_op) = self.pending_copies.pop_front() {
+            self.last_active_ms = now_ms;
+            return SchedulerAction::CopyStateSlot {
+                src_slot: copy_op.src_slot,
+                dst_slot: copy_op.dst_slot,
+            };
+        }
+        self.admit_queued(now_ms);
+        if let Some(action) = self.check_idle_weight_release(now_ms) {
+            return action;
+        }
+        if let Some(copy_op) = self.pending_copies.pop_front() {
+            self.last_active_ms = now_ms;
+            return SchedulerAction::CopyStateSlot {
+                src_slot: copy_op.src_slot,
+                dst_slot: copy_op.dst_slot,
+            };
+        }
+        self.select_compute_action(now_ms)
+    }
+
+    pub fn apply_weights_released(&mut self, now_ms: u64) -> Result<(), CoreError> {
+        if self.weight_phase != WeightPhase::Releasing {
+            return Err(CoreError::InvalidState);
+        }
+        self.governor
+            .release_weights(self.config.weights_bytes, self.config.ane_bytes)?;
+        self.weight_phase = WeightPhase::Released;
+        self.last_active_ms = now_ms;
+        assert_eq!(self.weight_phase, WeightPhase::Released);
+        assert_eq!(self.governor.snapshot().weights_bytes, 0);
+        Ok(())
+    }
+
+    pub fn apply_weights_restored(&mut self, now_ms: u64) -> Result<(), CoreError> {
+        if self.weight_phase != WeightPhase::Restoring {
+            return Err(CoreError::InvalidState);
+        }
+        self.governor
+            .restore_weights(self.config.weights_bytes, self.config.ane_bytes)?;
+        self.weight_phase = WeightPhase::Loaded;
+        self.last_active_ms = now_ms;
+        assert_eq!(self.weight_phase, WeightPhase::Loaded);
+        assert_eq!(
+            self.governor.snapshot().weights_bytes,
+            self.config.weights_bytes
+        );
+        Ok(())
+    }
+
+    pub fn apply_prefill_result(
+        &mut self,
+        req_id: RequestId,
+        result: PrefillResult,
+        now_ms: u64,
+    ) -> Result<Vec<RequestEvent>, CoreError> {
+        if self.prefill_in_flight != Some(req_id) {
+            return Err(CoreError::InvalidState);
+        }
+        self.prefill_in_flight = None;
+        self.record_ane_outcome(result, now_ms);
+        let Some(lane_idx) = self.find_lane_index(req_id) else {
+            return Ok(Vec::new());
+        };
+        let mut events = Vec::new();
+        let (new_cursor, prompt_len, finish_reason) =
+            self.advance_prefill_lane(lane_idx, result, now_ms, &mut events)?;
+        if let Some(reason) = finish_reason {
+            self.finish_lane(lane_idx, reason, now_ms, &mut events)?;
+        } else if new_cursor == prompt_len {
+            let _ = self
+                .phases
+                .insert(req_id, RequestPhase::Decoding { generated: 1 });
+        } else {
+            let _ = self.phases.insert(
+                req_id,
+                RequestPhase::Prefilling {
+                    prompt_cursor: new_cursor,
+                },
+            );
+        }
+        self.last_active_ms = now_ms;
+        assert!(self.prefill_in_flight.is_none());
+        assert!(new_cursor <= prompt_len);
+        Ok(events)
+    }
+
+    pub fn apply_decode_result(
+        &mut self,
+        result: DecodeBatchResult,
+        now_ms: u64,
+    ) -> Result<Vec<RequestEvent>, CoreError> {
+        if !self.decode_in_flight {
+            return Err(CoreError::InvalidState);
+        }
+        self.decode_in_flight = false;
+        let mut events = Vec::new();
+        for lane_res in result.lanes {
+            self.apply_single_decode_lane(&lane_res, now_ms, &mut events)?;
+        }
+        self.last_active_ms = now_ms;
+        assert!(!self.decode_in_flight);
+        assert_eq!(self.last_active_ms, now_ms);
+        Ok(events)
+    }
+
+    pub fn snapshot_invariants(&self) -> InvariantSnapshot {
+        let budget = self.governor.snapshot();
+        let kv_stats = self.kv_pool.stats();
+        let gdn_stats = self.gdn_bank.stats();
+        let ane_stats = self.ane_policy.stats();
+        let (total_drafted_tokens, total_accepted_tokens) = self.speculator.total_stats();
+        let active_lanes = self.active_lane_count();
+        let queued_requests = u32::try_from(self.queue.len()).unwrap_or(u32::MAX);
+        let pending_slot_copies = u32::try_from(self.pending_copies.len()).unwrap_or(u32::MAX);
+        let expected_kv_refcount_sum = self.compute_expected_kv_refcount_sum();
+        let spec_pos_consistent = self.check_spec_pos_consistent();
+        let prefix_match_valid = self.check_prefix_matches_valid();
+        let expected_kv_bytes = u64::from(kv_stats.pinned_pages + kv_stats.cached_pages)
+            .saturating_mul(self.config.kv_page_bytes);
+        let expected_state_bytes = u64::from(gdn_stats.active_slots + gdn_stats.checkpoint_slots)
+            .saturating_mul(self.config.state_slot_bytes);
+        assert!(active_lanes <= self.config.max_lanes);
+        assert!(self.config.max_lanes <= MAX_BATCH_LANES);
+        InvariantSnapshot {
+            weight_phase: self.weight_phase,
+            queued_requests,
+            active_lanes,
+            max_lanes: self.config.max_lanes,
+            prefill_in_flight: self.prefill_in_flight.is_some(),
+            decode_in_flight: self.decode_in_flight,
+            pending_slot_copies,
+            budget,
+            kv_stats,
+            gdn_stats,
+            ane_stats,
+            expected_kv_refcount_sum,
+            total_submitted: self.total_submitted,
+            total_completed: self.total_completed,
+            total_aborted: self.total_aborted,
+            total_prefill_tokens: self.total_prefill_tokens,
+            total_decode_tokens: self.total_decode_tokens,
+            total_drafted_tokens,
+            total_accepted_tokens,
+            total_prefix_hit_tokens: self.total_prefix_hit_tokens,
+            total_prefix_prompt_tokens: self.total_prefix_prompt_tokens,
+            spec_pos_consistent,
+            prefix_match_valid,
+            kv_budget_matches: budget.kv_bytes == expected_kv_bytes,
+            state_budget_matches: budget.state_bytes == expected_state_bytes,
+        }
+    }
+
+    fn next_action_while_released(&mut self) -> SchedulerAction {
+        assert_eq!(self.weight_phase, WeightPhase::Released);
+        if !self.queue.is_empty() || self.active_lane_count() > 0 {
+            self.weight_phase = WeightPhase::Restoring;
+            assert_eq!(self.weight_phase, WeightPhase::Restoring);
+            SchedulerAction::RestoreWeights
+        } else {
+            SchedulerAction::Idle
+        }
+    }
+
+    fn check_idle_weight_release(&mut self, now_ms: u64) -> Option<SchedulerAction> {
+        assert_eq!(self.weight_phase, WeightPhase::Loaded);
+        let idle_elapsed =
+            now_ms.saturating_sub(self.last_active_ms) >= self.config.idle_release_ms;
+        if !idle_elapsed {
+            return None;
+        }
+        let active = self.active_lane_count();
+        let should_release = if self.canary.release_while_active {
+            active > 0 || self.queue.is_empty()
+        } else {
+            active == 0 && self.queue.is_empty()
+        };
+        if !should_release {
+            return None;
+        }
+        self.weight_phase = WeightPhase::Releasing;
+        assert_eq!(self.weight_phase, WeightPhase::Releasing);
+        Some(SchedulerAction::ReleaseWeights)
+    }
+
+    fn select_compute_action(&mut self, now_ms: u64) -> SchedulerAction {
+        assert_eq!(self.weight_phase, WeightPhase::Loaded);
+        let has_prefill = self.find_prefilling_lane().is_some();
+        let has_decode = self.has_decoding_lane();
+        let prioritize_short_prefill = self.has_short_suffix_prefill();
+        assert!(self.active_lane_count() <= self.config.max_lanes);
+        if !prioritize_short_prefill
+            && self.prefer_decode_next
+            && has_decode
+            && let Some(plan) = self.build_decode_batch_plan(now_ms)
+        {
+            self.prefer_decode_next = false;
+            self.decode_in_flight = true;
+            self.last_active_ms = now_ms;
+            return SchedulerAction::RunDecodeBatch(plan);
+        }
+        if has_prefill && let Some(plan) = self.build_prefill_plan(now_ms) {
+            self.prefer_decode_next = true;
+            self.prefill_in_flight = Some(plan.request_id);
+            self.last_active_ms = now_ms;
+            return SchedulerAction::RunPrefill(plan);
+        }
+        if has_decode && let Some(plan) = self.build_decode_batch_plan(now_ms) {
+            self.prefer_decode_next = false;
+            self.decode_in_flight = true;
+            self.last_active_ms = now_ms;
+            return SchedulerAction::RunDecodeBatch(plan);
+        }
+        SchedulerAction::Idle
+    }
+
+    fn admit_queued(&mut self, now_ms: u64) {
+        assert_eq!(self.weight_phase, WeightPhase::Loaded);
+        while let Some(free_idx) = self.lanes.iter().position(Option::is_none) {
+            if self.queue.is_empty() {
+                break;
+            }
+            let free_lanes = self.lanes.iter().filter(|l| l.is_none()).count();
+            let queue_idx = if self.queue.len() > free_lanes {
+                self.select_short_suffix_queued_index().unwrap_or(0)
+            } else {
+                0
+            };
+            if !self.try_admit_queued(queue_idx, free_idx, now_ms) {
+                break;
+            }
+        }
+        assert!(self.active_lane_count() <= self.config.max_lanes);
+    }
+
+    fn select_short_suffix_queued_index(&self) -> Option<usize> {
+        assert!(!self.queue.is_empty());
+        let scan_len = self.queue.len().min(QUEUE_SHORT_SUFFIX_SCAN_LIMIT);
+        let mut best: Option<(u32, usize)> = None;
+        for idx in 0..scan_len {
+            let prompt = &self.queue[idx].req.prompt_tokens;
+            let prompt_len = u32::try_from(prompt.len()).unwrap_or(u32::MAX);
+            let matched = self.peek_matched_checkpoint_tokens(prompt);
+            let remaining = prompt_len.saturating_sub(matched);
+            if remaining <= SHORT_SUFFIX_PREFILL_TOKENS {
+                let is_better = match best {
+                    None => true,
+                    Some((best_rem, _)) => remaining < best_rem,
+                };
+                if is_better {
+                    best = Some((remaining, idx));
+                }
+            }
+        }
+        if let Some((_, idx)) = best {
+            assert!(idx < self.queue.len());
+        }
+        best.map(|(_, idx)| idx)
+    }
+
+    fn peek_matched_checkpoint_tokens(&self, prompt_tokens: &[u32]) -> u32 {
+        assert!(!prompt_tokens.is_empty());
+        let matched = self.kv_pool.match_prefix(prompt_tokens);
+        let prompt_len = u32::try_from(prompt_tokens.len()).unwrap_or(u32::MAX);
+        let mut candidate = if matched.matched_tokens == prompt_len {
+            matched.matched_tokens.saturating_sub(KV_PAGE_TOKENS)
+        } else {
+            matched.matched_tokens
+        };
+        while candidate >= KV_PAGE_TOKENS {
+            let Ok(cand_u) = usize::try_from(candidate) else {
+                break;
+            };
+            let prefix_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &prompt_tokens[..cand_u]);
+            if self
+                .gdn_bank
+                .find_checkpoint(prefix_hash, candidate)
+                .is_some()
+            {
+                assert!(candidate < prompt_len);
+                return candidate;
+            }
+            candidate = candidate.saturating_sub(KV_PAGE_TOKENS);
+        }
+        assert!(candidate < KV_PAGE_TOKENS);
+        0
+    }
+
+    fn try_admit_queued(&mut self, queue_idx: usize, lane_idx: usize, now_ms: u64) -> bool {
+        assert!(self.lanes[lane_idx].is_none());
+        let Ok(slot_id) = self.alloc_state_slot_governed(now_ms) else {
+            return false;
+        };
+        let Some(queued) = self.queue.remove(queue_idx) else {
+            let _ = self.free_state_slot_governed(slot_id, now_ms);
+            return false;
+        };
+        let (matched_pages, matched_tokens, cp_slot) =
+            self.match_prefix_and_checkpoint(&queued.req.prompt_tokens, now_ms);
+        let Ok(lane_id_raw) = u32::try_from(lane_idx) else {
+            let _ = self.free_state_slot_governed(slot_id, now_ms);
+            return false;
+        };
+        let prompt_len_u64 = u64::try_from(queued.req.prompt_tokens.len()).unwrap_or(0);
+        self.total_prefix_prompt_tokens = self
+            .total_prefix_prompt_tokens
+            .saturating_add(prompt_len_u64);
+        self.total_prefix_hit_tokens = self
+            .total_prefix_hit_tokens
+            .saturating_add(u64::from(matched_tokens));
+        assert!(self.total_prefix_hit_tokens <= self.total_prefix_prompt_tokens);
+        if let Some(src_slot) = cp_slot
+            && let Ok(copy_op) = self.gdn_bank.copy_plan(src_slot, slot_id)
+        {
+            self.pending_copies.push_back(copy_op);
+        }
+        let mut suffix_cache = SuffixCache::new(DEFAULT_SUFFIX_CAPACITY);
+        suffix_cache.ingest(&queued.req.prompt_tokens);
+        self.speculator.register_lane(queued.id);
+        let phase = RequestPhase::Prefilling {
+            prompt_cursor: matched_tokens,
+        };
+        let matched_prefix_pages = u32::try_from(matched_pages.len()).unwrap_or(0);
+        let history = queued.req.prompt_tokens.clone();
+        let prefix_hints = normalize_prefix_hints(
+            &queued.req.prefix_hints,
+            u32::try_from(queued.req.prompt_tokens.len()).unwrap_or(u32::MAX),
+        );
+        let lane = ActiveLane {
+            request_id: queued.id,
+            lane_id: LaneId(lane_id_raw),
+            slot_id,
+            phase,
+            prompt_tokens: queued.req.prompt_tokens,
+            history,
+            max_tokens: queued.req.max_tokens,
+            sampling: queued.req.sampling,
+            stop_tokens: queued.req.stop_tokens,
+            kv_pages: matched_pages,
+            matched_prefix_pages,
+            prefix_hints,
+            kv_pos: matched_tokens,
+            in_flight_chunk_len: 0,
+            suffix_cache,
+        };
+        let _ = self.phases.insert(queued.id, phase);
+        self.lanes[lane_idx] = Some(lane);
+        assert!(self.lanes[lane_idx].is_some());
+        true
+    }
+
+    fn match_prefix_and_checkpoint(
+        &mut self,
+        prompt_tokens: &[u32],
+        now_ms: u64,
+    ) -> (Vec<PageId>, u32, Option<SlotId>) {
+        assert!(!prompt_tokens.is_empty());
+        let matched = self.kv_pool.match_prefix(prompt_tokens);
+        let prompt_len = u32::try_from(prompt_tokens.len()).unwrap_or(u32::MAX);
+        let mut candidate_tokens = if matched.matched_tokens == prompt_len {
+            matched.matched_tokens.saturating_sub(KV_PAGE_TOKENS)
+        } else {
+            matched.matched_tokens
+        };
+        let mut chosen_cp: Option<SlotId> = None;
+        while candidate_tokens >= KV_PAGE_TOKENS {
+            let Ok(cand_usize) = usize::try_from(candidate_tokens) else {
+                break;
+            };
+            let prefix_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &prompt_tokens[..cand_usize]);
+            if let Some(cp_slot) = self.gdn_bank.find_checkpoint(prefix_hash, candidate_tokens) {
+                let _ = self.gdn_bank.touch_checkpoint(cp_slot, now_ms);
+                chosen_cp = Some(cp_slot);
+                break;
+            }
+            candidate_tokens = candidate_tokens.saturating_sub(KV_PAGE_TOKENS);
+        }
+        let Some(cp_slot) = chosen_cp else {
+            if self.canary.corrupt_prefix_match
+                && !matched.page_ids.is_empty()
+                && prompt_len > KV_PAGE_TOKENS
+            {
+                let corrupt_page = matched.page_ids[0];
+                let _ = self.kv_pool.retain_page(corrupt_page);
+                return (vec![corrupt_page], KV_PAGE_TOKENS, None);
+            }
+            return (Vec::new(), 0, None);
+        };
+        let page_count = usize::try_from(candidate_tokens / KV_PAGE_TOKENS).unwrap_or(0);
+        let pages = matched.page_ids[..page_count].to_vec();
+        for page_id in &pages {
+            let _ = self.kv_pool.retain_page(*page_id);
+        }
+        assert!(candidate_tokens < prompt_len);
+        (pages, candidate_tokens, Some(cp_slot))
+    }
+
+    fn build_prefill_plan(&mut self, now_ms: u64) -> Option<PrefillPlan> {
+        let lane_idx = self.find_prefilling_lane()?;
+        let (start_pos, end_pos, prompt_len) = {
+            let lane = self.lanes[lane_idx].as_ref()?;
+            let RequestPhase::Prefilling { prompt_cursor } = lane.phase else {
+                return None;
+            };
+            let prompt_len = u32::try_from(lane.prompt_tokens.len()).unwrap_or(u32::MAX);
+            let end_pos = self.compute_prefill_end_pos(lane, prompt_cursor, prompt_len);
+            (prompt_cursor, end_pos, prompt_len)
+        };
+        let needed_pages = self.config.pages_for_tokens(end_pos);
+        if self
+            .ensure_lane_kv_pages(lane_idx, needed_pages, now_ms)
+            .is_err()
+        {
+            return None;
+        }
+        let chunk_len = end_pos - start_pos;
+        assert!(chunk_len > 0);
+        let use_ane = self.ane_policy.should_use_ane(chunk_len, now_ms);
+        let lane = self.lanes[lane_idx].as_mut()?;
+        lane.in_flight_chunk_len = chunk_len;
+        let start_u = usize::try_from(start_pos).unwrap_or(0);
+        let end_u = usize::try_from(end_pos).unwrap_or(0);
+        let prev_token_1 = if start_u >= 1 {
+            lane.prompt_tokens[start_u - 1]
+        } else {
+            0
+        };
+        let prev_token_2 = if start_u >= 2 {
+            lane.prompt_tokens[start_u - 2]
+        } else {
+            0
+        };
+        assert!(end_pos <= prompt_len);
+        Some(PrefillPlan {
+            request_id: lane.request_id,
+            lane_id: lane.lane_id,
+            slot_id: lane.slot_id,
+            start_pos,
+            tokens: lane.prompt_tokens[start_u..end_u].to_vec(),
+            kv_pages: lane.kv_pages.clone(),
+            use_ane,
+            want_logits: end_pos == prompt_len,
+            prev_token_1,
+            prev_token_2,
+            sampling: lane.sampling,
+        })
+    }
+
+    fn build_decode_batch_plan(&mut self, now_ms: u64) -> Option<DecodeBatchPlan> {
+        let mut decode_lanes = Vec::new();
+        for lane_idx in 0..self.lanes.len() {
+            let Some(plan) = self.build_single_decode_lane(lane_idx, now_ms) else {
+                continue;
+            };
+            decode_lanes.push(plan);
+        }
+        assert!(decode_lanes.len() <= usize::try_from(self.config.max_lanes).unwrap_or(8));
+        if decode_lanes.is_empty() {
+            return None;
+        }
+        assert!(!decode_lanes.is_empty());
+        Some(DecodeBatchPlan {
+            lanes: decode_lanes,
+        })
+    }
+
+    fn build_single_decode_lane(&mut self, lane_idx: usize, now_ms: u64) -> Option<DecodeLanePlan> {
+        let (req_id, pos, remaining) = {
+            let lane = self.lanes[lane_idx].as_ref()?;
+            let RequestPhase::Decoding { generated } = lane.phase else {
+                return None;
+            };
+            let remaining = lane.max_tokens.saturating_sub(generated);
+            (lane.request_id, lane.kv_pos, remaining)
+        };
+        if remaining == 0 {
+            return None;
+        }
+        let mut draft = {
+            let lane = self.lanes[lane_idx].as_ref()?;
+            self.speculator
+                .plan_draft(req_id, &lane.suffix_cache, &lane.history, remaining)
+        };
+        let spec_end = pos.saturating_add(1).saturating_add(draft.horizon);
+        let needed_pages = self.config.pages_for_tokens(spec_end);
+        if self
+            .ensure_lane_kv_pages(lane_idx, needed_pages, now_ms)
+            .is_err()
+        {
+            draft.strategy = DraftStrategy::None;
+            draft.draft_tokens.clear();
+            draft.horizon = 0;
+            let base_pages = self.config.pages_for_tokens(pos.saturating_add(1));
+            if self
+                .ensure_lane_kv_pages(lane_idx, base_pages, now_ms)
+                .is_err()
+            {
+                return None;
+            }
+        }
+        let lane = self.lanes[lane_idx].as_ref()?;
+        let hist_len = lane.history.len();
+        assert!(hist_len >= 1);
+        let anchor_token = lane.history[hist_len - 1];
+        let prev_token_1 = if hist_len >= 2 {
+            lane.history[hist_len - 2]
+        } else {
+            0
+        };
+        let prev_token_2 = if hist_len >= 3 {
+            lane.history[hist_len - 3]
+        } else {
+            0
+        };
+        assert!(draft.horizon <= remaining);
+        Some(DecodeLanePlan {
+            request_id: lane.request_id,
+            lane_id: lane.lane_id,
+            slot_id: lane.slot_id,
+            pos,
+            anchor_token,
+            draft_strategy: draft.strategy,
+            draft_tokens: draft.draft_tokens,
+            draft_horizon: draft.horizon,
+            prev_token_1,
+            prev_token_2,
+            kv_pages: lane.kv_pages.clone(),
+            sampling: lane.sampling,
+        })
+    }
+
+    fn record_ane_outcome(&mut self, result: PrefillResult, now_ms: u64) {
+        assert!(self.prefill_in_flight.is_none());
+        if result.ane_faulted {
+            self.ane_policy.record_fault(now_ms);
+        } else if result.ane_used {
+            self.ane_policy.record_success(result.ane_us);
+        }
+        if result.ane_faulted {
+            assert!(self.ane_policy.stats().total_faults > 0);
+        } else if result.ane_used {
+            assert!(self.ane_policy.stats().total_successes > 0);
+        }
+    }
+
+    fn advance_prefill_lane(
+        &mut self,
+        lane_idx: usize,
+        result: PrefillResult,
+        now_ms: u64,
+        events: &mut Vec<RequestEvent>,
+    ) -> Result<(u32, u32, Option<FinishReason>), CoreError> {
+        let (req_id, new_cursor, prompt_len, slot_id) = {
+            let Some(lane) = self.lanes[lane_idx].as_mut() else {
+                return Err(CoreError::UnknownRequest);
+            };
+            let RequestPhase::Prefilling { prompt_cursor } = lane.phase else {
+                return Err(CoreError::InvalidState);
+            };
+            let chunk = lane.in_flight_chunk_len;
+            lane.in_flight_chunk_len = 0;
+            let next_cursor = prompt_cursor.saturating_add(chunk);
+            let prompt_len = u32::try_from(lane.prompt_tokens.len()).unwrap_or(u32::MAX);
+            assert!(next_cursor <= prompt_len);
+            lane.kv_pos = next_cursor;
+            self.total_prefill_tokens = self.total_prefill_tokens.saturating_add(u64::from(chunk));
+            let next_u = usize::try_from(next_cursor).unwrap_or(0);
+            let _ = self.kv_pool.register_prefix(
+                &lane.prompt_tokens[..next_u],
+                &lane.kv_pages,
+                now_ms,
+            )?;
+            (lane.request_id, next_cursor, prompt_len, lane.slot_id)
+        };
+        if new_cursor < prompt_len {
+            self.maybe_save_prefix_checkpoint(lane_idx, slot_id, new_cursor, now_ms);
+            if let Some(lane) = self.lanes[lane_idx].as_mut() {
+                lane.phase = RequestPhase::Prefilling {
+                    prompt_cursor: new_cursor,
+                };
+            }
+            return Ok((new_cursor, prompt_len, None));
+        }
+        let finish_reason =
+            self.commit_prefill_first_token(lane_idx, req_id, result.next_token, events)?;
+        if finish_reason.is_none() {
+            self.maybe_save_prefix_checkpoint(lane_idx, slot_id, new_cursor, now_ms);
+        }
+        assert_eq!(new_cursor, prompt_len);
+        Ok((new_cursor, prompt_len, finish_reason))
+    }
+
+    fn commit_prefill_first_token(
+        &mut self,
+        lane_idx: usize,
+        req_id: RequestId,
+        next_token: u32,
+        events: &mut Vec<RequestEvent>,
+    ) -> Result<Option<FinishReason>, CoreError> {
+        let Some(lane) = self.lanes[lane_idx].as_mut() else {
+            return Err(CoreError::UnknownRequest);
+        };
+        lane.history.push(next_token);
+        lane.suffix_cache.push_token(next_token);
+        lane.phase = RequestPhase::Decoding { generated: 1 };
+        self.total_decode_tokens = self.total_decode_tokens.saturating_add(1);
+        events.push(RequestEvent::Token {
+            request_id: req_id,
+            token: next_token,
+            generated_index: 0,
+        });
+        let is_stop =
+            next_token == self.config.eos_token_id || lane.stop_tokens.contains(&next_token);
+        let finish = if is_stop {
+            Some(FinishReason::Stop)
+        } else if lane.max_tokens <= 1 {
+            Some(FinishReason::Length)
+        } else {
+            None
+        };
+        assert!(!events.is_empty());
+        assert!(lane.history.len() > lane.prompt_tokens.len());
+        Ok(finish)
+    }
+
+    fn compute_prefill_end_pos(
+        &self,
+        lane: &ActiveLane,
+        prompt_cursor: u32,
+        prompt_len: u32,
+    ) -> u32 {
+        assert!(prompt_cursor < prompt_len);
+        let raw_end = prompt_cursor
+            .saturating_add(self.config.prefill_chunk_tokens)
+            .min(prompt_len);
+        let mut end_pos = raw_end;
+        if self.can_save_checkpoint() {
+            if let Some(&hint) = lane
+                .prefix_hints
+                .iter()
+                .find(|&&h| prompt_cursor < h && h < end_pos)
+            {
+                end_pos = hint;
+            }
+            let matched_tokens = lane.matched_prefix_pages.saturating_mul(KV_PAGE_TOKENS);
+            let uncached_tokens = prompt_len.saturating_sub(matched_tokens);
+            let pos_aligned = prompt_len.saturating_sub(1) & !(KV_PAGE_TOKENS - 1);
+            let should_split = prompt_len >= MIN_SPLIT_PREFILL_TOKENS
+                && uncached_tokens >= MIN_SPLIT_PREFILL_TOKENS
+                && prompt_cursor < pos_aligned
+                && pos_aligned < end_pos;
+            if should_split {
+                end_pos = pos_aligned;
+            }
+        }
+        assert!(end_pos > prompt_cursor);
+        assert!(end_pos <= prompt_len);
+        end_pos
+    }
+
+    fn can_save_checkpoint(&self) -> bool {
+        let stats = self.gdn_bank.stats();
+        let non_active = stats.total_slots.saturating_sub(stats.active_slots);
+        assert_eq!(stats.total_slots, self.config.max_state_slots);
+        assert!(stats.active_slots <= stats.total_slots);
+        non_active >= 2
+    }
+
+    fn maybe_save_prefix_checkpoint(
+        &mut self,
+        lane_idx: usize,
+        src_slot: SlotId,
+        cursor: u32,
+        now_ms: u64,
+    ) {
+        assert!(self.config.max_state_slots >= self.config.max_lanes);
+        if cursor < KV_PAGE_TOKENS || !cursor.is_multiple_of(KV_PAGE_TOKENS) {
+            return;
+        }
+        if !self.can_save_checkpoint() {
+            return;
+        }
+        let Some(lane) = self.lanes[lane_idx].as_ref() else {
+            return;
+        };
+        let Ok(cursor_u) = usize::try_from(cursor) else {
+            return;
+        };
+        let prefix_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &lane.prompt_tokens[..cursor_u]);
+        if self.gdn_bank.find_checkpoint(prefix_hash, cursor).is_some() {
+            return;
+        }
+        let Ok(cp_slot) = self.alloc_state_slot_governed(now_ms) else {
+            return;
+        };
+        if self
+            .gdn_bank
+            .save_checkpoint(cp_slot, prefix_hash, cursor, now_ms)
+            .is_err()
+        {
+            let _ = self.free_state_slot_governed(cp_slot, now_ms);
+            return;
+        }
+        self.pending_copies.push_back(SlotCopyOp {
+            src_slot,
+            dst_slot: cp_slot,
+        });
+        if cursor >= MIN_SSD_PREFIX_TOKENS
+            && let Some(lane) = self.lanes[lane_idx].as_ref()
+        {
+            let n_pages = usize::try_from(cursor / KV_PAGE_TOKENS).unwrap_or(0);
+            if lane.kv_pages.len() >= n_pages {
+                self.pending_ssd_save = Some(PendingSsdSave {
+                    prefix_hash,
+                    slot_id: src_slot,
+                    kv_pages: lane.kv_pages[..n_pages].to_vec(),
+                    token_len: cursor,
+                });
+            }
+        }
+        assert_eq!(
+            self.gdn_bank.find_checkpoint(prefix_hash, cursor),
+            Some(cp_slot)
+        );
+    }
+
+    fn rollback_ssd_hydrate(&mut self, slot_id: SlotId, kv_pages: &[PageId], now_ms: u64) {
+        assert!(slot_id.0 < self.config.max_state_slots);
+        for page_id in kv_pages.iter().rev() {
+            let _ = self.release_kv_page_governed(*page_id, now_ms);
+        }
+        let _ = self.free_state_slot_governed(slot_id, now_ms);
+        assert!(self.state_resident_slots() <= self.config.max_state_slots);
+    }
+
+    fn apply_single_decode_lane(
+        &mut self,
+        lane_res: &DecodeLaneResult,
+        now_ms: u64,
+        events: &mut Vec<RequestEvent>,
+    ) -> Result<(), CoreError> {
+        let Some(lane_idx) = self.find_lane_index(lane_res.request_id) else {
+            return Ok(());
+        };
+        let emitted_count = u32::try_from(lane_res.emitted_tokens.len()).unwrap_or(0);
+        let start_pos = match self.lanes[lane_idx].as_ref() {
+            Some(lane) => lane.kv_pos,
+            None => return Ok(()),
+        };
+        let outcome = self.speculator.verify_and_update(
+            lane_res.request_id,
+            start_pos,
+            lane_res.draft_len,
+            lane_res.accepted_count,
+            emitted_count,
+        )?;
+        let finish_reason =
+            self.commit_decode_tokens(lane_idx, lane_res, outcome.rollback_pos, now_ms, events)?;
+        if let Some(reason) = finish_reason {
+            self.finish_lane(lane_idx, reason, now_ms, events)?;
+        }
+        assert!(outcome.accepted <= lane_res.draft_len);
+        assert!(emitted_count >= 1);
+        Ok(())
+    }
+
+    fn commit_decode_tokens(
+        &mut self,
+        lane_idx: usize,
+        lane_res: &DecodeLaneResult,
+        rollback_pos: u32,
+        now_ms: u64,
+        events: &mut Vec<RequestEvent>,
+    ) -> Result<Option<FinishReason>, CoreError> {
+        let (finish_reason, needed_pages, req_id, new_generated) = {
+            let Some(lane) = self.lanes[lane_idx].as_mut() else {
+                return Err(CoreError::UnknownRequest);
+            };
+            let RequestPhase::Decoding { mut generated } = lane.phase else {
+                return Err(CoreError::InvalidState);
+            };
+            let mut finish: Option<FinishReason> = None;
+            for token in &lane_res.emitted_tokens {
+                let gen_idx = generated;
+                generated = generated.saturating_add(1);
+                lane.history.push(*token);
+                lane.suffix_cache.push_token(*token);
+                self.total_decode_tokens = self.total_decode_tokens.saturating_add(1);
+                events.push(RequestEvent::Token {
+                    request_id: lane.request_id,
+                    token: *token,
+                    generated_index: gen_idx,
+                });
+                let is_stop =
+                    *token == self.config.eos_token_id || lane.stop_tokens.contains(token);
+                if is_stop {
+                    finish = Some(FinishReason::Stop);
+                    break;
+                }
+                if generated >= lane.max_tokens {
+                    finish = Some(FinishReason::Length);
+                    break;
+                }
+            }
+            lane.kv_pos = rollback_pos;
+            lane.phase = RequestPhase::Decoding { generated };
+            let needed = self.config.pages_for_tokens(lane.kv_pos);
+            (finish, needed, lane.request_id, generated)
+        };
+        self.trim_lane_kv_pages(lane_idx, needed_pages, now_ms)?;
+        let _ = self.phases.insert(
+            req_id,
+            RequestPhase::Decoding {
+                generated: new_generated,
+            },
+        );
+        assert!(new_generated >= 1);
+        assert!(needed_pages <= self.config.max_kv_pages);
+        Ok(finish_reason)
+    }
+
+    fn finish_lane(
+        &mut self,
+        lane_idx: usize,
+        reason: FinishReason,
+        now_ms: u64,
+        events: &mut Vec<RequestEvent>,
+    ) -> Result<(), CoreError> {
+        let Some(lane) = self.lanes[lane_idx].take() else {
+            return Err(CoreError::UnknownRequest);
+        };
+        let generated_tokens = match lane.phase {
+            RequestPhase::Decoding { generated } => generated,
+            _ => 0,
+        };
+        self.release_lane_resources(&lane, now_ms)?;
+        let _ = self.phases.insert(
+            lane.request_id,
+            RequestPhase::Completed {
+                finish_reason: reason,
+            },
+        );
+        self.total_completed = self.total_completed.saturating_add(1);
+        events.push(RequestEvent::Completed {
+            request_id: lane.request_id,
+            finish_reason: reason,
+            generated_tokens,
+        });
+        assert!(self.lanes[lane_idx].is_none());
+        assert!(self.total_completed > 0);
+        Ok(())
+    }
+
+    fn cancel_pending_copies_for_slot(&mut self, slot_id: SlotId, now_ms: u64) {
+        assert!(slot_id.0 < self.config.max_state_slots);
+        let mut kept = VecDeque::with_capacity(self.pending_copies.len());
+        let mut orphan_checkpoints = Vec::new();
+        while let Some(op) = self.pending_copies.pop_front() {
+            if op.src_slot == slot_id {
+                orphan_checkpoints.push(op.dst_slot);
+            } else if op.dst_slot != slot_id {
+                kept.push_back(op);
+            }
+        }
+        self.pending_copies = kept;
+        for cp_slot in orphan_checkpoints {
+            let _ = self.free_state_slot_governed(cp_slot, now_ms);
+        }
+        assert!(self.state_resident_slots() <= self.config.max_state_slots);
+    }
+
+    fn release_lane_resources(&mut self, lane: &ActiveLane, now_ms: u64) -> Result<(), CoreError> {
+        for page_id in lane.kv_pages.iter().rev() {
+            self.release_kv_page_governed(*page_id, now_ms)?;
+        }
+        self.free_state_slot_governed(lane.slot_id, now_ms)?;
+        self.speculator.remove_lane(lane.request_id);
+        assert!(self.speculator.lane_state(lane.request_id).is_none());
+        assert!(lane.slot_id.0 < self.config.max_state_slots);
+        Ok(())
+    }
+
+    fn ensure_lane_kv_pages(
+        &mut self,
+        lane_idx: usize,
+        needed_pages: u32,
+        now_ms: u64,
+    ) -> Result<(), CoreError> {
+        let current_pages = match self.lanes[lane_idx].as_ref() {
+            Some(lane) => u32::try_from(lane.kv_pages.len()).unwrap_or(u32::MAX),
+            None => return Err(CoreError::UnknownRequest),
+        };
+        let mut allocated = Vec::new();
+        for _ in current_pages..needed_pages {
+            match self.alloc_kv_page_governed(now_ms) {
+                Ok(page_id) => allocated.push(page_id),
+                Err(err) => {
+                    for pid in allocated {
+                        let _ = self.release_kv_page_governed(pid, now_ms);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(lane) = self.lanes[lane_idx].as_mut() {
+            lane.kv_pages.extend(allocated);
+            assert!(u32::try_from(lane.kv_pages.len()).unwrap_or(0) >= needed_pages);
+        }
+        assert!(needed_pages <= self.config.max_kv_pages);
+        Ok(())
+    }
+
+    fn trim_lane_kv_pages(
+        &mut self,
+        lane_idx: usize,
+        needed_pages: u32,
+        now_ms: u64,
+    ) -> Result<(), CoreError> {
+        let keep = usize::try_from(needed_pages).unwrap_or(usize::MAX);
+        let mut extra = Vec::new();
+        if let Some(lane) = self.lanes[lane_idx].as_mut() {
+            while lane.kv_pages.len() > keep {
+                if let Some(pid) = lane.kv_pages.pop() {
+                    extra.push(pid);
+                }
+            }
+        }
+        for pid in extra {
+            self.release_kv_page_governed(pid, now_ms)?;
+        }
+        assert!(needed_pages <= self.config.max_kv_pages);
+        assert!(lane_idx < self.lanes.len());
+        Ok(())
+    }
+
+    fn reclaim_budget_for(
+        &mut self,
+        needed_bytes: u64,
+        prefer_state: bool,
+    ) -> Result<(), CoreError> {
+        assert!(needed_bytes > 0);
+        while !self.governor.can_allocate(needed_bytes) {
+            if prefer_state && self.gdn_bank.evict_lru_checkpoint().is_some() {
+                self.governor.release_state(self.config.state_slot_bytes)?;
+                continue;
+            }
+            if self.kv_pool.evict_lru(1) > 0 {
+                self.governor.release_kv(self.config.kv_page_bytes)?;
+                continue;
+            }
+            if !prefer_state && self.gdn_bank.evict_lru_checkpoint().is_some() {
+                self.governor.release_state(self.config.state_slot_bytes)?;
+                continue;
+            }
+            return Err(CoreError::OutOfMemory);
+        }
+        assert!(self.governor.can_allocate(needed_bytes));
+        Ok(())
+    }
+
+    fn alloc_kv_page_governed(&mut self, now_ms: u64) -> Result<PageId, CoreError> {
+        if !self.governor.can_allocate(self.config.kv_page_bytes) {
+            self.reclaim_budget_for(self.config.kv_page_bytes, false)?;
+        }
+        let before_resident = self.kv_resident_pages();
+        let page_id = self.kv_pool.allocate_page(now_ms)?;
+        let after_resident = self.kv_resident_pages();
+        if after_resident > before_resident {
+            let delta = u64::from(after_resident - before_resident)
+                .saturating_mul(self.config.kv_page_bytes);
+            if let Err(err) = self.governor.allocate_kv(delta) {
+                let _ = self.kv_pool.release_page(page_id, now_ms);
+                return Err(err);
+            }
+        }
+        assert!(page_id.0 < self.config.max_kv_pages);
+        assert!(self.kv_resident_pages() <= self.config.max_kv_pages);
+        Ok(page_id)
+    }
+
+    fn release_kv_page_governed(&mut self, page_id: PageId, now_ms: u64) -> Result<(), CoreError> {
+        let before_resident = self.kv_resident_pages();
+        self.kv_pool.release_page(page_id, now_ms)?;
+        let after_resident = self.kv_resident_pages();
+        if before_resident > after_resident {
+            let delta = u64::from(before_resident - after_resident)
+                .saturating_mul(self.config.kv_page_bytes);
+            self.governor.release_kv(delta)?;
+        }
+        assert!(page_id.0 < self.config.max_kv_pages);
+        assert!(after_resident <= before_resident);
+        Ok(())
+    }
+
+    fn alloc_state_slot_governed(&mut self, now_ms: u64) -> Result<SlotId, CoreError> {
+        if !self.governor.can_allocate(self.config.state_slot_bytes) {
+            self.reclaim_budget_for(self.config.state_slot_bytes, true)?;
+        }
+        let before_resident = self.state_resident_slots();
+        let slot_id = self.gdn_bank.alloc_slot(now_ms)?;
+        let after_resident = self.state_resident_slots();
+        if after_resident > before_resident {
+            let delta = u64::from(after_resident - before_resident)
+                .saturating_mul(self.config.state_slot_bytes);
+            if let Err(err) = self.governor.allocate_state(delta) {
+                let _ = self.gdn_bank.free_slot(slot_id, now_ms);
+                return Err(err);
+            }
+        }
+        assert!(slot_id.0 < self.config.max_state_slots);
+        assert!(self.state_resident_slots() <= self.config.max_state_slots);
+        Ok(slot_id)
+    }
+
+    fn free_state_slot_governed(&mut self, slot_id: SlotId, now_ms: u64) -> Result<(), CoreError> {
+        let before_resident = self.state_resident_slots();
+        self.gdn_bank.free_slot(slot_id, now_ms)?;
+        let after_resident = self.state_resident_slots();
+        if before_resident > after_resident {
+            let delta = u64::from(before_resident - after_resident)
+                .saturating_mul(self.config.state_slot_bytes);
+            self.governor.release_state(delta)?;
+        }
+        assert!(slot_id.0 < self.config.max_state_slots);
+        assert!(after_resident <= before_resident);
+        Ok(())
+    }
+
+    fn kv_resident_pages(&self) -> u32 {
+        let stats = self.kv_pool.stats();
+        let resident = stats.pinned_pages.saturating_add(stats.cached_pages);
+        assert!(resident <= self.config.max_kv_pages);
+        assert_eq!(stats.total_pages, self.config.max_kv_pages);
+        resident
+    }
+
+    fn state_resident_slots(&self) -> u32 {
+        let stats = self.gdn_bank.stats();
+        let resident = stats.active_slots.saturating_add(stats.checkpoint_slots);
+        assert!(resident <= self.config.max_state_slots);
+        assert_eq!(stats.total_slots, self.config.max_state_slots);
+        resident
+    }
+
+    fn active_lane_count(&self) -> u32 {
+        let count = u32::try_from(self.lanes.iter().filter(|l| l.is_some()).count()).unwrap_or(0);
+        assert!(count <= self.config.max_lanes);
+        assert_eq!(
+            self.lanes.len(),
+            usize::try_from(self.config.max_lanes).unwrap_or(0)
+        );
+        count
+    }
+
+    fn find_lane_index(&self, req_id: RequestId) -> Option<usize> {
+        assert!(req_id.0 > 0);
+        let found = self
+            .lanes
+            .iter()
+            .position(|slot| matches!(slot, Some(lane) if lane.request_id == req_id));
+        if let Some(idx) = found {
+            assert!(idx < self.lanes.len());
+        }
+        found
+    }
+
+    fn lane_remaining_prefill(lane: &ActiveLane) -> Option<u32> {
+        assert!(!lane.prompt_tokens.is_empty());
+        let RequestPhase::Prefilling { prompt_cursor } = lane.phase else {
+            return None;
+        };
+        let prompt_len = u32::try_from(lane.prompt_tokens.len()).unwrap_or(u32::MAX);
+        assert!(prompt_cursor <= prompt_len);
+        Some(prompt_len.saturating_sub(prompt_cursor))
+    }
+
+    fn find_prefilling_lane(&self) -> Option<usize> {
+        assert!(!self.lanes.is_empty());
+        let mut first: Option<usize> = None;
+        let mut best_short: Option<(u32, usize)> = None;
+        for (idx, slot) in self.lanes.iter().enumerate() {
+            let Some(lane) = slot.as_ref() else {
+                continue;
+            };
+            let Some(remaining) = Self::lane_remaining_prefill(lane) else {
+                continue;
+            };
+            if first.is_none() {
+                first = Some(idx);
+            }
+            if remaining <= SHORT_SUFFIX_PREFILL_TOKENS {
+                let is_better = match best_short {
+                    None => true,
+                    Some((best_rem, _)) => remaining < best_rem,
+                };
+                if is_better {
+                    best_short = Some((remaining, idx));
+                }
+            }
+        }
+        let chosen = best_short.map(|(_, idx)| idx).or(first);
+        if let Some(idx) = chosen {
+            assert!(idx < self.lanes.len());
+        }
+        chosen
+    }
+
+    fn has_short_suffix_prefill(&self) -> bool {
+        assert!(!self.lanes.is_empty());
+        let has = self.lanes.iter().flatten().any(|lane| {
+            Self::lane_remaining_prefill(lane).is_some_and(|rem| rem <= SHORT_SUFFIX_PREFILL_TOKENS)
+        });
+        assert!(self.lanes.len() <= usize::try_from(MAX_BATCH_LANES).unwrap_or(8));
+        has
+    }
+
+    fn has_decoding_lane(&self) -> bool {
+        assert!(!self.lanes.is_empty());
+        let has = self.lanes.iter().any(|slot| {
+            matches!(
+                slot,
+                Some(lane) if matches!(lane.phase, RequestPhase::Decoding { .. })
+            )
+        });
+        assert!(self.lanes.len() <= usize::try_from(MAX_BATCH_LANES).unwrap_or(8));
+        has
+    }
+
+    fn compute_expected_kv_refcount_sum(&self) -> u64 {
+        assert!(!self.lanes.is_empty());
+        let mut sum: u64 = 0;
+        for lane in self.lanes.iter().flatten() {
+            sum = sum.saturating_add(u64::try_from(lane.kv_pages.len()).unwrap_or(0));
+        }
+        assert!(sum <= u64::from(self.config.max_kv_pages) * u64::from(self.config.max_lanes));
+        sum
+    }
+
+    fn check_spec_pos_consistent(&self) -> bool {
+        assert!(!self.lanes.is_empty());
+        let mut ok = true;
+        for lane in self.lanes.iter().flatten() {
+            let prompt_len = u32::try_from(lane.prompt_tokens.len()).unwrap_or(u32::MAX);
+            match lane.phase {
+                RequestPhase::Prefilling { prompt_cursor } => {
+                    if lane.kv_pos != prompt_cursor {
+                        ok = false;
+                    }
+                }
+                RequestPhase::Decoding { generated } => {
+                    let expected = prompt_len.saturating_add(generated).saturating_sub(1);
+                    if lane.kv_pos != expected {
+                        ok = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(self.config.max_lanes <= MAX_BATCH_LANES);
+        ok
+    }
+
+    fn check_prefix_matches_valid(&self) -> bool {
+        assert!(!self.lanes.is_empty());
+        let mut ok = true;
+        for lane in self.lanes.iter().flatten() {
+            let prefix_pages = usize::try_from(lane.matched_prefix_pages).unwrap_or(0);
+            if prefix_pages == 0 {
+                continue;
+            }
+            if prefix_pages > lane.kv_pages.len() {
+                ok = false;
+                continue;
+            }
+            if !self
+                .kv_pool
+                .verify_prefix_pages(&lane.prompt_tokens, &lane.kv_pages[..prefix_pages])
+            {
+                ok = false;
+            }
+        }
+        assert!(self.config.max_lanes <= MAX_BATCH_LANES);
+        ok
+    }
+}
+
+fn normalize_prefix_hints(raw: &[u32], prompt_len: u32) -> Vec<u32> {
+    assert!(prompt_len > 0);
+    let mut hints: Vec<u32> = raw
+        .iter()
+        .copied()
+        .filter(|&h| h >= KV_PAGE_TOKENS && h < prompt_len && h.is_multiple_of(KV_PAGE_TOKENS))
+        .collect();
+    hints.sort_unstable();
+    hints.dedup();
+    hints.truncate(4);
+    assert!(hints.len() <= 4);
+    hints
+}

@@ -1,0 +1,51 @@
+# Qwen4-35B-A3B Apple7 (M1 Max) Metal + ANE HAL Makefile
+
+CXX := clang++
+AR  := ar
+METAL := xcrun -sdk macosx metal
+METALLIB := xcrun -sdk macosx metallib
+
+BUILD_DIR := build
+KERNEL_DIR := kernels
+SRC_DIR := src
+INC_DIR := include
+
+CXXFLAGS := -std=c++20 -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter \
+            -I$(INC_DIR) -I$(SRC_DIR) -I$(KERNEL_DIR)
+METALFLAGS := -std=metal3.2 -O3 -ffast-math -Wall -Wextra -I$(KERNEL_DIR)
+
+KERNELS := quant_dequant qwen4_hc_ple qwen4_gdn qwen4_qsa qwen4_moe_dflash
+AIRS := $(patsubst %,$(BUILD_DIR)/%.air,$(KERNELS))
+METALLIB_OUT := $(BUILD_DIR)/qwen4.metallib
+
+ENGINE_OBJS := $(BUILD_DIR)/qwen4_engine.o $(BUILD_DIR)/hal_capi.o
+ALL_OBJS := $(BUILD_DIR)/gguf_loader.o $(BUILD_DIR)/ane_prefill.o $(ENGINE_OBJS)
+LIB_OUT := $(BUILD_DIR)/libqwen4_hal.a
+
+.PHONY: all shaders engine_objs lib clean
+
+all: shaders engine_objs
+
+shaders: $(METALLIB_OUT)
+
+engine_objs: $(ENGINE_OBJS)
+
+lib: $(METALLIB_OUT) $(LIB_OUT)
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/%.air: $(KERNEL_DIR)/%.metal $(KERNEL_DIR)/qwen4_common.h $(KERNEL_DIR)/qwen4_abi.h | $(BUILD_DIR)
+	$(METAL) $(METALFLAGS) -c $< -o $@
+
+$(METALLIB_OUT): $(AIRS)
+	$(METALLIB) $(AIRS) -o $@
+
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.mm $(INC_DIR)/*.h $(SRC_DIR)/*.hpp $(KERNEL_DIR)/qwen4_abi.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(LIB_OUT): $(ALL_OBJS)
+	$(AR) rcs $@ $(ALL_OBJS)
+
+clean:
+	rm -rf $(BUILD_DIR)/*.air $(BUILD_DIR)/*.o $(METALLIB_OUT) $(LIB_OUT)

@@ -1,0 +1,1205 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use engine_codec::chat_template::{
+    ReasoningEffort, TemplateOptions, encode_chat_prompt_with_hints,
+};
+use engine_codec::gguf_vocab::{GgufVocab, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
+use engine_codec::openai::{ChatCompletionRequest, FinishReason as CodecFinishReason};
+use engine_codec::stream_parser::{StreamDelta, StreamParser};
+use engine_codec::tokenizer::{StreamingDecoder, Tokenizer, build_gpt2_tables};
+use engine_core::CanaryFlags;
+use engine_core::ane_policy::AnePolicyConfig;
+use engine_core::scheduler::{
+    DecodeBatchPlan, DecodeBatchResult, DecodeLanePlan, DecodeLaneResult, HalOp,
+    MIN_SSD_PREFIX_TOKENS, PrefillPlan, PrefillResult, RequestEvent, Scheduler, SchedulerAction,
+    SubmitRequest,
+};
+use engine_core::speculator::DraftStrategy;
+use engine_core::types::{
+    EngineConfig, FNV1A_OFFSET_BASIS, FinishReason as CoreFinishReason, KV_PAGE_TOKENS,
+    MAX_DRAFT_TOKENS, RequestId, SamplingParams, fnv1a_u32_slice,
+};
+use serde::Serialize;
+
+use crate::cli::{ResolvedModelPaths, ServerConfig};
+use crate::hal_ffi::{
+    DecodeLaneArgs, HalHandle, HalInitConfig, PrefillArgs, Q4_MAX_SPEC_TOKENS, Q4ModelInfo,
+    shutdown_requested,
+};
+
+const IDLE_POLL_MS: u64 = 25;
+const PREFILL_CHUNK_TOKENS: u32 = 1024;
+const DEFAULT_ANE_MIN_TOKENS: u32 = 64;
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
+const STREAM_SEND_MAX_RETRIES: u32 = 100;
+const MIN_SSD_PREFIX_PAGES: u32 = MIN_SSD_PREFIX_TOKENS / KV_PAGE_TOKENS;
+const SSD_PREFIX_MAX_FILES: usize = 20;
+
+pub(crate) struct SharedState {
+    pub ready: AtomicBool,
+    pub load_failed: AtomicBool,
+    pub ane_ready: AtomicBool,
+    pub dflash_ready: AtomicBool,
+    pub context_window: AtomicU32,
+    pub request_seq: AtomicU64,
+    pub tokenizer: OnceLock<Arc<Tokenizer>>,
+    pub stop_tokens: OnceLock<Vec<u32>>,
+    pub started_at: Instant,
+    pub created_epoch_secs: u64,
+}
+
+impl SharedState {
+    pub(crate) fn new(initial_context_window: u32) -> Self {
+        let created_epoch_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        Self {
+            ready: AtomicBool::new(false),
+            load_failed: AtomicBool::new(false),
+            ane_ready: AtomicBool::new(false),
+            dflash_ready: AtomicBool::new(false),
+            context_window: AtomicU32::new(initial_context_window),
+            request_seq: AtomicU64::new(1),
+            tokenizer: OnceLock::new(),
+            stop_tokens: OnceLock::new(),
+            started_at: Instant::now(),
+            created_epoch_secs,
+        }
+    }
+
+    pub(crate) fn uptime_seconds(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    pub(crate) fn next_id(&self, prefix: &str) -> String {
+        let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{seq}")
+    }
+
+    pub(crate) fn tokenizer(&self) -> Option<Arc<Tokenizer>> {
+        self.tokenizer.get().cloned()
+    }
+
+    pub(crate) fn stop_tokens(&self) -> Vec<u32> {
+        self.stop_tokens.get().cloned().unwrap_or_default()
+    }
+}
+
+pub(crate) struct PreparedSubmit {
+    pub submit: SubmitRequest,
+    pub thinking: bool,
+    pub stop_sequences: Vec<String>,
+}
+
+pub(crate) fn prepare_submit_request(
+    shared: &SharedState,
+    req: &ChatCompletionRequest,
+) -> Result<PreparedSubmit, (u16, String)> {
+    let Some(tokenizer) = shared.tokenizer() else {
+        return Err((503, "model is still loading".to_owned()));
+    };
+    let context_window = shared.context_window.load(Ordering::Acquire);
+    let effort = ReasoningEffort::resolve(req.reasoning_effort.as_deref(), req.enable_thinking)
+        .map_err(|e| (400, e.to_string()))?;
+    let tools = req.tools.as_deref().unwrap_or(&[]);
+    let opts = TemplateOptions {
+        reasoning_effort: effort,
+        add_generation_prompt: true,
+        preserve_thinking: true,
+    };
+    let encoded = encode_chat_prompt_with_hints(&tokenizer, &req.messages, tools, opts)
+        .map_err(|e| (400, e.to_string()))?;
+    let prompt_tokens = encoded.tokens;
+    let prefix_hints = encoded.checkpoint_hints;
+    let prompt_len = u32::try_from(prompt_tokens.len()).unwrap_or(u32::MAX);
+    if prompt_len == 0 {
+        return Err((400, "encoded prompt must not be empty".to_owned()));
+    }
+    if prompt_len >= context_window {
+        return Err((
+            400,
+            format!("prompt length {prompt_len} exceeds context window {context_window}"),
+        ));
+    }
+    let max_allowed = context_window.saturating_sub(prompt_len).max(1);
+    let max_tokens = req
+        .effective_max_tokens()
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+        .clamp(1, max_allowed);
+    let sampling = build_sampling_params(req);
+    sampling.validate().map_err(|e| (400, e.to_string()))?;
+    let mut stop_tokens = shared.stop_tokens();
+    if stop_tokens.is_empty() {
+        stop_tokens.push(tokenizer.eos_token_id());
+    }
+    let submit = SubmitRequest {
+        prompt_tokens,
+        max_tokens,
+        sampling,
+        stop_tokens,
+        prefix_hints,
+    };
+    Ok(PreparedSubmit {
+        submit,
+        thinking: effort.is_thinking_enabled(),
+        stop_sequences: req.stop_sequences(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct StatusSnapshot {
+    pub ready: bool,
+    pub model: String,
+    pub active_lanes: u32,
+    pub queued_requests: u32,
+    pub kv_pages_free: u32,
+    pub kv_pages_total: u32,
+    pub metal_allocated_bytes: u64,
+    pub ane_calls: u64,
+    pub ane_faults: u64,
+    pub weights_loaded: bool,
+    pub prefill_tokens_total: u64,
+    pub decode_tokens_total: u64,
+    pub dflash_accepted_total: u64,
+    pub prefix_hit_tokens_total: u64,
+    pub prefix_prompt_tokens_total: u64,
+    pub ssd_prefix_hits: u64,
+    pub uptime_seconds: u64,
+}
+
+pub(crate) enum WorkerCommand {
+    Submit {
+        submit: Box<SubmitRequest>,
+        thinking: bool,
+        stop_sequences: Vec<String>,
+        stream_tx: SyncSender<StreamEvent>,
+    },
+    Abort {
+        request_id: RequestId,
+    },
+    Status {
+        reply_tx: SyncSender<StatusSnapshot>,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum StreamEvent {
+    Accepted {
+        request_id: RequestId,
+    },
+    Delta(StreamDelta),
+    Finished {
+        finish_reason: CodecFinishReason,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+    },
+    Error {
+        status: u16,
+        message: String,
+    },
+}
+
+struct StopFilter {
+    eos: u32,
+    pad: u32,
+    im_start: Option<u32>,
+    im_end: Option<u32>,
+    endoftext: Option<u32>,
+}
+
+impl StopFilter {
+    fn new(tokenizer: &Tokenizer, info: &Q4ModelInfo) -> Self {
+        Self {
+            eos: info.eos_token_id,
+            pad: info.pad_token_id,
+            im_start: tokenizer.special_token_id("<|im_start|>"),
+            im_end: tokenizer.special_token_id("<|im_end|>"),
+            endoftext: tokenizer.special_token_id("<|endoftext|>"),
+        }
+    }
+
+    fn is_filtered(&self, token_id: u32) -> bool {
+        token_id == self.eos
+            || token_id == self.pad
+            || self.im_start == Some(token_id)
+            || self.im_end == Some(token_id)
+            || self.endoftext == Some(token_id)
+    }
+
+    fn stop_tokens(&self, tokenizer_eos: u32) -> Vec<u32> {
+        let mut stops = vec![self.eos];
+        for cand in [Some(tokenizer_eos), self.im_end, self.endoftext]
+            .into_iter()
+            .flatten()
+        {
+            if !stops.contains(&cand) {
+                stops.push(cand);
+            }
+        }
+        stops
+    }
+}
+
+struct ActiveStream {
+    tx: SyncSender<StreamEvent>,
+    decoder: StreamingDecoder,
+    parser: StreamParser,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    emitted_tool_calls: bool,
+    stop_sequences: Vec<String>,
+    content_tail: String,
+}
+
+struct HardwareWorker {
+    hal: HalHandle,
+    scheduler: Scheduler,
+    tokenizer: Arc<Tokenizer>,
+    stop_filter: StopFilter,
+    shared: Arc<SharedState>,
+    active: BTreeMap<RequestId, ActiveStream>,
+    dflash_ready: bool,
+    context_window: u32,
+    prefix_cache_dir: Option<PathBuf>,
+    model_tag: String,
+    ssd_index: BTreeMap<(u32, u64), PathBuf>,
+    ssd_prefix_hits: u64,
+    started_at: Instant,
+}
+
+pub(crate) fn run_worker_thread(
+    cfg: &ServerConfig,
+    paths: &ResolvedModelPaths,
+    shared: &Arc<SharedState>,
+    cmd_rx: &Receiver<WorkerCommand>,
+) -> Result<(), String> {
+    let mut worker = HardwareWorker::init(cfg, paths, Arc::clone(shared))?;
+    let _ = shared.tokenizer.set(Arc::clone(&worker.tokenizer));
+    let _ = shared.stop_tokens.set(
+        worker
+            .stop_filter
+            .stop_tokens(worker.tokenizer.eos_token_id()),
+    );
+    shared
+        .ane_ready
+        .store(worker.hal.info().ane_ready != 0, Ordering::Release);
+    shared
+        .dflash_ready
+        .store(worker.dflash_ready, Ordering::Release);
+    shared
+        .context_window
+        .store(worker.context_window, Ordering::Release);
+    shared.ready.store(true, Ordering::Release);
+    worker.warm_metal_tables();
+    worker.run_loop(cmd_rx);
+    Ok(())
+}
+
+impl HardwareWorker {
+    fn init(
+        cfg: &ServerConfig,
+        paths: &ResolvedModelPaths,
+        shared: Arc<SharedState>,
+    ) -> Result<Self, String> {
+        let max_state_slots = cfg.max_concurrent.saturating_mul(2).max(4);
+        let hal_cfg = HalInitConfig {
+            gguf_shard1_path: paths.shard1.to_string_lossy().into_owned(),
+            gguf_shard2_path: paths
+                .shard2
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            draft_dir_path: paths
+                .draft_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            metallib_path: paths.metallib.to_string_lossy().into_owned(),
+            max_kv_pages: cfg.max_kv_pages,
+            max_state_slots,
+            enable_ane: cfg.ane_enabled,
+            ane_min_tokens: DEFAULT_ANE_MIN_TOKENS,
+            enable_dflash: cfg.dflash_enabled,
+            enable_fp16_ane: false,
+            metal_budget_bytes: cfg.metal_budget_bytes(),
+        };
+        let hal = HalHandle::create(&hal_cfg)?;
+        let info = hal.info();
+        let tokenizer = Arc::new(load_tokenizer(paths)?);
+        let stop_filter = StopFilter::new(&tokenizer, &info);
+        let dflash_ready = cfg.dflash_enabled && info.dflash_ready != 0;
+        let kv_context = cfg.max_kv_pages.saturating_mul(KV_PAGE_TOKENS);
+        let context_window = if info.max_context > 0 {
+            kv_context.min(info.max_context)
+        } else {
+            kv_context
+        };
+        let model_tag = build_model_tag(paths, dflash_ready);
+        let (prefix_cache_dir, ssd_index) =
+            init_ssd_prefix_cache(cfg.prefix_cache_dir.as_deref(), &model_tag);
+
+        let engine_cfg = build_engine_config(cfg, &info, max_state_slots);
+        let ane_cfg = AnePolicyConfig {
+            enabled: cfg.ane_enabled && info.ane_ready != 0,
+            ane_min_tokens: DEFAULT_ANE_MIN_TOKENS,
+            ..AnePolicyConfig::default()
+        };
+        let started_at = Instant::now();
+        let scheduler = Scheduler::new(engine_cfg, ane_cfg, dflash_ready, CanaryFlags::none(), 0)
+            .map_err(|e| format!("scheduler init failed: {e}"))?;
+
+        Ok(Self {
+            hal,
+            scheduler,
+            tokenizer,
+            stop_filter,
+            shared,
+            active: BTreeMap::new(),
+            dflash_ready,
+            context_window,
+            prefix_cache_dir,
+            model_tag,
+            ssd_index,
+            ssd_prefix_hits: 0,
+            started_at,
+        })
+    }
+
+    fn warm_metal_tables(&mut self) {
+        let tok = [self.stop_filter.pad];
+        let pages = [0_u32];
+        let args = PrefillArgs {
+            slot_id: 0,
+            start_pos: 0,
+            tokens: &tok,
+            kv_pages: &pages,
+            use_ane: false,
+            want_logits: false,
+            prev_token_1: self.stop_filter.pad,
+            prev_token_2: self.stop_filter.pad,
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            rng_seed: 0,
+        };
+        let _ = self.hal.prefill(&args);
+        let _ = self.hal.reset_slot(0);
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn run_loop(&mut self, cmd_rx: &Receiver<WorkerCommand>) {
+        loop {
+            if shutdown_requested() {
+                break;
+            }
+            if self.drain_commands(cmd_rx) {
+                break;
+            }
+            let now = self.now_ms();
+            let action = self.scheduler.next_action(now);
+            match action {
+                SchedulerAction::Idle => {
+                    if self.wait_for_command(cmd_rx) {
+                        break;
+                    }
+                }
+                SchedulerAction::ReleaseWeights => self.handle_release_weights(),
+                SchedulerAction::RestoreWeights => self.handle_restore_weights(),
+                SchedulerAction::CopyStateSlot { src_slot, dst_slot } => {
+                    let _ = self.hal.copy_slot(src_slot.0, dst_slot.0);
+                }
+                SchedulerAction::RunPrefill(plan) => self.handle_prefill(&plan),
+                SchedulerAction::RunDecodeBatch(batch) => self.handle_decode_batch(&batch),
+            }
+        }
+    }
+
+    fn drain_commands(&mut self, cmd_rx: &Receiver<WorkerCommand>) -> bool {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if self.dispatch_command(cmd) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn wait_for_command(&mut self, cmd_rx: &Receiver<WorkerCommand>) -> bool {
+        match cmd_rx.recv_timeout(Duration::from_millis(IDLE_POLL_MS)) {
+            Ok(cmd) => self.dispatch_command(cmd),
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => true,
+        }
+    }
+
+    fn dispatch_command(&mut self, cmd: WorkerCommand) -> bool {
+        match cmd {
+            WorkerCommand::Submit {
+                submit,
+                thinking,
+                stop_sequences,
+                stream_tx,
+            } => {
+                self.handle_submit(*submit, thinking, stop_sequences, stream_tx);
+                false
+            }
+            WorkerCommand::Abort { request_id } => {
+                self.handle_abort(request_id);
+                false
+            }
+            WorkerCommand::Status { reply_tx } => {
+                let snap = self.build_status_snapshot();
+                let _ = reply_tx.try_send(snap);
+                false
+            }
+            WorkerCommand::Shutdown => true,
+        }
+    }
+
+    fn handle_submit(
+        &mut self,
+        submit: SubmitRequest,
+        thinking: bool,
+        stop_sequences: Vec<String>,
+        tx: SyncSender<StreamEvent>,
+    ) {
+        let prompt_len = u32::try_from(submit.prompt_tokens.len()).unwrap_or(u32::MAX);
+        let now = self.now_ms();
+        self.try_hydrate_ssd_prefix(&submit.prompt_tokens, now);
+        let req_id = match self.scheduler.submit_request(submit, now) {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = tx.try_send(StreamEvent::Error {
+                    status: 503,
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+        if !send_stream_event(&tx, StreamEvent::Accepted { request_id: req_id }) {
+            self.handle_abort(req_id);
+            return;
+        }
+        let stream = ActiveStream {
+            tx,
+            decoder: StreamingDecoder::new(false),
+            parser: StreamParser::with_id_prefix(
+                thinking,
+                format!("call_{}_{}", self.shared.created_epoch_secs, req_id.0),
+            ),
+            prompt_tokens: prompt_len,
+            completion_tokens: 0,
+            emitted_tool_calls: false,
+            stop_sequences,
+            content_tail: String::new(),
+        };
+        let _ = self.active.insert(req_id, stream);
+    }
+
+    fn try_hydrate_ssd_prefix(&mut self, prompt_tokens: &[u32], now_ms: u64) {
+        let min_tokens = usize::try_from(MIN_SSD_PREFIX_TOKENS).unwrap_or(256);
+        if self.prefix_cache_dir.is_none()
+            || self.ssd_index.is_empty()
+            || prompt_tokens.len() < min_tokens
+        {
+            return;
+        }
+        if self.scheduler.find_ram_prefix_match_len(prompt_tokens) >= MIN_SSD_PREFIX_TOKENS {
+            return;
+        }
+        let Some((n_pages, hash, path)) = find_longest_ssd_match(&self.ssd_index, prompt_tokens)
+        else {
+            return;
+        };
+        let prefix_len = usize::try_from(n_pages.saturating_mul(KV_PAGE_TOKENS)).unwrap_or(0);
+        let Some((slot_id, kv_pages)) = self
+            .scheduler
+            .prepare_ssd_prefix_hydrate(&prompt_tokens[..prefix_len], now_ms)
+        else {
+            return;
+        };
+        let page_ids: Vec<u32> = kv_pages.iter().map(|p| p.0).collect();
+        if self
+            .hal
+            .load_prefix_cache(slot_id.0, &page_ids, &path)
+            .is_ok()
+        {
+            self.scheduler.commit_ssd_prefix_hydrate(
+                &prompt_tokens[..prefix_len],
+                slot_id,
+                &kv_pages,
+                now_ms,
+            );
+            self.ssd_prefix_hits = self.ssd_prefix_hits.saturating_add(1);
+            touch_file_mtime(&path);
+        } else {
+            self.scheduler.abort_ssd_prefix_hydrate(slot_id, &kv_pages);
+            let _ = self.ssd_index.remove(&(n_pages, hash));
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    fn maybe_persist_ssd_checkpoint(&mut self) {
+        let Some(save) = self.scheduler.take_pending_ssd_save() else {
+            return;
+        };
+        let Some(dir) = self.prefix_cache_dir.clone() else {
+            return;
+        };
+        let n_pages = save.token_len / KV_PAGE_TOKENS;
+        if n_pages < MIN_SSD_PREFIX_PAGES
+            || self.ssd_index.contains_key(&(n_pages, save.prefix_hash))
+        {
+            return;
+        }
+        let final_path = dir.join(format!(
+            "{}_{:016x}_{n_pages}.q4kv",
+            self.model_tag, save.prefix_hash
+        ));
+        let tmp_path = dir.join(format!(
+            ".{}_{:016x}_{n_pages}.q4kv.tmp",
+            self.model_tag, save.prefix_hash
+        ));
+        let page_ids: Vec<u32> = save.kv_pages.iter().map(|p| p.0).collect();
+        if self
+            .hal
+            .save_prefix_cache(save.slot_id.0, &page_ids, &tmp_path)
+            .is_err()
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return;
+        }
+        if tmp_path.is_file() && fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return;
+        }
+        let _ = self
+            .ssd_index
+            .insert((n_pages, save.prefix_hash), final_path);
+        self.enforce_ssd_lru_cap(&dir);
+    }
+
+    fn enforce_ssd_lru_cap(&mut self, dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e == "q4kv")
+            {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                files.push((mtime, path));
+            }
+        }
+        if files.len() <= SSD_PREFIX_MAX_FILES {
+            return;
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let remove_count = files.len().saturating_sub(SSD_PREFIX_MAX_FILES);
+        for (_, victim) in files.into_iter().take(remove_count) {
+            let _ = fs::remove_file(&victim);
+            self.ssd_index.retain(|_, path| path != &victim);
+        }
+    }
+
+    fn handle_abort(&mut self, request_id: RequestId) {
+        let _ = self.active.remove(&request_id);
+        let now = self.now_ms();
+        if let Ok(ops) = self.scheduler.abort_request(request_id, now) {
+            self.exec_hal_ops(&ops);
+        }
+    }
+
+    fn exec_hal_ops(&mut self, ops: &[HalOp]) {
+        for op in ops {
+            match *op {
+                HalOp::ResetSlot { slot_id } => {
+                    let _ = self.hal.reset_slot(slot_id.0);
+                }
+                HalOp::CopySlot { src_slot, dst_slot } => {
+                    let _ = self.hal.copy_slot(src_slot.0, dst_slot.0);
+                }
+                HalOp::ReleaseWeights => {
+                    let _ = self.hal.release_weights();
+                }
+                HalOp::RestoreWeights => {
+                    let _ = self.hal.restore_weights();
+                }
+            }
+        }
+    }
+
+    fn handle_release_weights(&mut self) {
+        if self.hal.release_weights().is_ok() {
+            let _ = self.scheduler.apply_weights_released(self.now_ms());
+        }
+    }
+
+    fn handle_restore_weights(&mut self) {
+        if self.hal.restore_weights().is_ok() {
+            let _ = self.scheduler.apply_weights_restored(self.now_ms());
+        }
+    }
+
+    fn handle_prefill(&mut self, plan: &PrefillPlan) {
+        let page_ids: Vec<u32> = plan.kv_pages.iter().map(|p| p.0).collect();
+        let args = PrefillArgs {
+            slot_id: plan.slot_id.0,
+            start_pos: plan.start_pos,
+            tokens: &plan.tokens,
+            kv_pages: &page_ids,
+            use_ane: plan.use_ane,
+            want_logits: plan.want_logits,
+            prev_token_1: plan.prev_token_1,
+            prev_token_2: plan.prev_token_2,
+            temperature: plan.sampling.temperature,
+            top_k: plan.sampling.top_k,
+            top_p: plan.sampling.top_p,
+            rng_seed: plan.sampling.seed,
+        };
+        let now = self.now_ms();
+        match self.hal.prefill(&args) {
+            Ok(out) => {
+                let res = PrefillResult {
+                    next_token: out.next_token,
+                    ane_used: out.ane_used != 0,
+                    ane_faulted: out.ane_faulted != 0,
+                    gpu_us: out.gpu_us,
+                    ane_us: out.ane_us,
+                };
+                if let Ok(events) = self
+                    .scheduler
+                    .apply_prefill_result(plan.request_id, res, now)
+                {
+                    self.maybe_persist_ssd_checkpoint();
+                    self.process_request_events(&events);
+                }
+            }
+            Err(err) => {
+                self.fail_request(plan.request_id, err);
+                let dummy = PrefillResult {
+                    next_token: self.stop_filter.eos,
+                    ane_used: false,
+                    ane_faulted: false,
+                    gpu_us: 0,
+                    ane_us: 0,
+                };
+                let _ = self
+                    .scheduler
+                    .apply_prefill_result(plan.request_id, dummy, now);
+            }
+        }
+    }
+
+    fn handle_decode_batch(&mut self, batch: &DecodeBatchPlan) {
+        let prepared = self.prepare_decode_lanes(&batch.lanes);
+        let lane_args: Vec<DecodeLaneArgs<'_>> = batch
+            .lanes
+            .iter()
+            .zip(prepared.iter())
+            .map(|(plan, prep)| DecodeLaneArgs {
+                slot_id: plan.slot_id.0,
+                pos: plan.pos,
+                tokens: &prep.tokens,
+                prev_token_1: plan.prev_token_1,
+                prev_token_2: plan.prev_token_2,
+                kv_pages: &prep.kv_pages,
+                temperature: plan.sampling.temperature,
+                top_k: plan.sampling.top_k,
+                top_p: plan.sampling.top_p,
+                rng_seed: plan.sampling.seed,
+            })
+            .collect();
+
+        let now = self.now_ms();
+        match self.hal.decode_batch(&lane_args) {
+            Ok(out) => {
+                let mut results = Vec::with_capacity(batch.lanes.len());
+                for (idx, (plan, prep)) in batch.lanes.iter().zip(prepared.iter()).enumerate() {
+                    let lane_out = out.lanes[idx];
+                    let draft_len = u32::try_from(prep.tokens.len().saturating_sub(1))
+                        .unwrap_or(0)
+                        .min(MAX_DRAFT_TOKENS);
+                    let accepted_count = lane_out.accepted_count.min(draft_len);
+                    let max_emit = accepted_count
+                        .saturating_add(1)
+                        .min(u32::try_from(Q4_MAX_SPEC_TOKENS).unwrap_or(9));
+                    let emit_n =
+                        usize::try_from(lane_out.emitted_count.clamp(1, max_emit)).unwrap_or(1);
+                    results.push(DecodeLaneResult {
+                        request_id: plan.request_id,
+                        draft_len,
+                        accepted_count,
+                        emitted_tokens: lane_out.emitted_tokens[..emit_n].to_vec(),
+                    });
+                }
+                let batch_res = DecodeBatchResult {
+                    lanes: results,
+                    gpu_us: out.gpu_us,
+                };
+                if let Ok(events) = self.scheduler.apply_decode_result(batch_res, now) {
+                    self.process_request_events(&events);
+                }
+            }
+            Err(err) => {
+                for plan in &batch.lanes {
+                    self.fail_request(plan.request_id, err.clone());
+                }
+                let empty = DecodeBatchResult {
+                    lanes: Vec::new(),
+                    gpu_us: 0,
+                };
+                let _ = self.scheduler.apply_decode_result(empty, now);
+            }
+        }
+    }
+
+    fn prepare_decode_lanes(&mut self, lanes: &[DecodeLanePlan]) -> Vec<PreparedDecodeLane> {
+        let mut prepared = Vec::with_capacity(lanes.len());
+        for plan in lanes {
+            let mut tokens = Vec::with_capacity(Q4_MAX_SPEC_TOKENS);
+            tokens.push(plan.anchor_token);
+            let max_draft = usize::try_from(plan.draft_horizon.min(MAX_DRAFT_TOKENS)).unwrap_or(0);
+            let allow_spec = lanes.len() == 1;
+            match plan.draft_strategy {
+                DraftStrategy::Pld if allow_spec => {
+                    let take = plan.draft_tokens.len().min(max_draft);
+                    tokens.extend_from_slice(&plan.draft_tokens[..take]);
+                }
+                DraftStrategy::None | DraftStrategy::Pld => {}
+                DraftStrategy::DFlash2 { horizon } => {
+                    if allow_spec && self.dflash_ready && plan.draft_horizon > 0 {
+                        let effective = plan.draft_horizon.min(horizon);
+                        let block_size = effective.saturating_add(1).clamp(2, 8);
+                        if let Ok(draft) = self.hal.dflash_draft(
+                            plan.slot_id.0,
+                            plan.anchor_token,
+                            plan.pos,
+                            block_size,
+                        ) {
+                            let take = draft.len().min(max_draft);
+                            tokens.extend_from_slice(&draft[..take]);
+                        }
+                    }
+                }
+            }
+            let kv_pages = plan.kv_pages.iter().map(|p| p.0).collect();
+            prepared.push(PreparedDecodeLane { tokens, kv_pages });
+        }
+        prepared
+    }
+
+    fn process_request_events(&mut self, events: &[RequestEvent]) {
+        for event in events {
+            match *event {
+                RequestEvent::Token {
+                    request_id, token, ..
+                } => self.emit_token(request_id, token),
+                RequestEvent::Completed {
+                    request_id,
+                    finish_reason,
+                    generated_tokens,
+                } => self.finish_stream(request_id, finish_reason, generated_tokens),
+                RequestEvent::Aborted { request_id } => {
+                    let _ = self.active.remove(&request_id);
+                }
+            }
+        }
+    }
+
+    fn emit_token(&mut self, request_id: RequestId, token: u32) {
+        let (abort_now, hit_stop_seq) = {
+            let Some(stream) = self.active.get_mut(&request_id) else {
+                return;
+            };
+            stream.completion_tokens = stream.completion_tokens.saturating_add(1);
+            if self.stop_filter.is_filtered(token) {
+                return;
+            }
+            let piece = stream.decoder.push_token(&self.tokenizer, token);
+            if piece.is_empty() {
+                return;
+            }
+            let deltas = stream.parser.push(&piece);
+            deliver_deltas(stream, &deltas)
+        };
+        if hit_stop_seq {
+            self.finish_stream_early_stop(request_id);
+        } else if abort_now {
+            self.handle_abort(request_id);
+        }
+    }
+
+    fn finish_stream_early_stop(&mut self, request_id: RequestId) {
+        if let Some(stream) = self.active.remove(&request_id) {
+            let reason = if stream.emitted_tool_calls {
+                CodecFinishReason::ToolCalls
+            } else {
+                CodecFinishReason::Stop
+            };
+            let _ = send_stream_event(
+                &stream.tx,
+                StreamEvent::Finished {
+                    finish_reason: reason,
+                    prompt_tokens: stream.prompt_tokens,
+                    completion_tokens: stream.completion_tokens,
+                },
+            );
+        }
+        let now = self.now_ms();
+        if let Ok(ops) = self.scheduler.abort_request(request_id, now) {
+            self.exec_hal_ops(&ops);
+        }
+    }
+
+    fn finish_stream(
+        &mut self,
+        request_id: RequestId,
+        core_reason: CoreFinishReason,
+        generated_tokens: u32,
+    ) {
+        let Some(mut stream) = self.active.remove(&request_id) else {
+            return;
+        };
+        let tail_text = stream.decoder.finish();
+        if !tail_text.is_empty() {
+            let deltas = stream.parser.push(&tail_text);
+            let _ = deliver_deltas(&mut stream, &deltas);
+        }
+        let final_deltas = stream.parser.finish();
+        let _ = deliver_deltas(&mut stream, &final_deltas);
+
+        let finish_reason = match core_reason {
+            CoreFinishReason::Length => CodecFinishReason::Length,
+            CoreFinishReason::Stop | CoreFinishReason::Aborted => {
+                if stream.emitted_tool_calls {
+                    CodecFinishReason::ToolCalls
+                } else {
+                    CodecFinishReason::Stop
+                }
+            }
+        };
+        let _ = send_stream_event(
+            &stream.tx,
+            StreamEvent::Finished {
+                finish_reason,
+                prompt_tokens: stream.prompt_tokens,
+                completion_tokens: generated_tokens,
+            },
+        );
+    }
+
+    fn fail_request(&mut self, request_id: RequestId, message: String) {
+        if let Some(stream) = self.active.remove(&request_id) {
+            let _ = stream.tx.try_send(StreamEvent::Error {
+                status: 500,
+                message,
+            });
+        }
+        let now = self.now_ms();
+        if let Ok(ops) = self.scheduler.abort_request(request_id, now) {
+            self.exec_hal_ops(&ops);
+        }
+    }
+
+    fn build_status_snapshot(&self) -> StatusSnapshot {
+        let sched = self.scheduler.snapshot_invariants();
+        let hal_stats = self.hal.stats().unwrap_or_default();
+        StatusSnapshot {
+            ready: self.shared.ready.load(Ordering::Acquire),
+            model: "offline".to_owned(),
+            active_lanes: sched.active_lanes,
+            queued_requests: sched.queued_requests,
+            kv_pages_free: sched.kv_stats.free_pages,
+            kv_pages_total: sched.kv_stats.total_pages,
+            metal_allocated_bytes: hal_stats.metal_allocated_bytes,
+            ane_calls: hal_stats.ane_calls,
+            ane_faults: hal_stats.ane_faults,
+            weights_loaded: hal_stats.weights_loaded != 0,
+            prefill_tokens_total: hal_stats.prefill_tokens_total,
+            decode_tokens_total: hal_stats.decode_tokens_total,
+            dflash_accepted_total: hal_stats.dflash_accepted_total,
+            prefix_hit_tokens_total: sched.total_prefix_hit_tokens,
+            prefix_prompt_tokens_total: sched.total_prefix_prompt_tokens,
+            ssd_prefix_hits: self.ssd_prefix_hits,
+            uptime_seconds: self.shared.uptime_seconds(),
+        }
+    }
+}
+
+struct PreparedDecodeLane {
+    tokens: Vec<u32>,
+    kv_pages: Vec<u32>,
+}
+
+fn deliver_deltas(stream: &mut ActiveStream, deltas: &[StreamDelta]) -> (bool, bool) {
+    for delta in deltas {
+        if matches!(delta, StreamDelta::ToolCall { .. }) {
+            stream.emitted_tool_calls = true;
+        }
+        if !stream.stop_sequences.is_empty()
+            && let StreamDelta::Content(text) = delta
+        {
+            stream.content_tail.push_str(text);
+            if let Some(cut) = find_stop_cut(&stream.content_tail, &stream.stop_sequences) {
+                let prefix_len = cut.saturating_sub(stream.content_tail.len() - text.len());
+                if prefix_len > 0 && prefix_len <= text.len() {
+                    let piece = text[..prefix_len].to_owned();
+                    let _ = send_stream_event(
+                        &stream.tx,
+                        StreamEvent::Delta(StreamDelta::Content(piece)),
+                    );
+                }
+                return (false, true);
+            }
+            if stream.content_tail.len() > 256 {
+                let keep = stream.content_tail.len() - 128;
+                if stream.content_tail.is_char_boundary(keep) {
+                    stream.content_tail.drain(..keep);
+                }
+            }
+        }
+        if !send_stream_event(&stream.tx, StreamEvent::Delta(delta.clone())) {
+            return (true, false);
+        }
+    }
+    (false, false)
+}
+
+fn find_stop_cut(text: &str, stops: &[String]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for stop in stops {
+        if !stop.is_empty()
+            && let Some(pos) = text.find(stop.as_str())
+        {
+            best = Some(best.map_or(pos, |cur| cur.min(pos)));
+        }
+    }
+    best
+}
+
+fn send_stream_event(tx: &SyncSender<StreamEvent>, mut event: StreamEvent) -> bool {
+    for _ in 0..STREAM_SEND_MAX_RETRIES {
+        match tx.try_send(event) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(returned)) => {
+                if shutdown_requested() {
+                    return false;
+                }
+                event = returned;
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+    false
+}
+
+fn build_sampling_params(req: &ChatCompletionRequest) -> SamplingParams {
+    let temperature = req
+        .temperature
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .unwrap_or(0.0);
+    let top_p = req
+        .top_p
+        .filter(|p| p.is_finite() && *p > 0.0 && *p <= 1.0)
+        .unwrap_or(1.0);
+    let top_k = req.top_k.unwrap_or(40);
+    SamplingParams {
+        temperature,
+        top_k,
+        top_p,
+        seed: 0,
+    }
+}
+
+fn build_engine_config(
+    cfg: &ServerConfig,
+    info: &Q4ModelInfo,
+    max_state_slots: u32,
+) -> EngineConfig {
+    let kv_page_bytes = (info.kv_pool_bytes / u64::from(cfg.max_kv_pages.max(1))).max(1);
+    let state_slot_bytes = (info.state_pool_bytes / u64::from(max_state_slots.max(1))).max(1);
+    let pool_bytes = kv_page_bytes
+        .saturating_mul(u64::from(cfg.max_kv_pages))
+        .saturating_add(state_slot_bytes.saturating_mul(u64::from(max_state_slots)));
+    let min_budget = info
+        .weights_bytes
+        .saturating_add(info.ane_weights_bytes)
+        .saturating_add(pool_bytes)
+        .max(1);
+    let metal_budget_bytes = cfg.metal_budget_bytes().max(min_budget);
+    EngineConfig {
+        max_lanes: cfg.max_concurrent,
+        max_kv_pages: cfg.max_kv_pages,
+        max_state_slots,
+        kv_page_tokens: KV_PAGE_TOKENS,
+        prefill_chunk_tokens: PREFILL_CHUNK_TOKENS,
+        ane_min_tokens: DEFAULT_ANE_MIN_TOKENS,
+        idle_release_ms: cfg.idle_release_ms(),
+        metal_budget_bytes,
+        host_reserve_bytes: 0,
+        kv_page_bytes,
+        state_slot_bytes,
+        weights_bytes: info.weights_bytes,
+        ane_bytes: info.ane_weights_bytes,
+        eos_token_id: info.eos_token_id,
+    }
+}
+
+fn load_tokenizer(paths: &ResolvedModelPaths) -> Result<Tokenizer, String> {
+    if paths.has_real_gguf {
+        return Tokenizer::from_gguf_path(&paths.shard1).map_err(|e| {
+            format!(
+                "failed to load tokenizer from {}: {e}",
+                paths.shard1.display()
+            )
+        });
+    }
+    build_stub_tokenizer()
+}
+
+pub(crate) fn build_stub_tokenizer() -> Result<Tokenizer, String> {
+    let (b2c, _) = build_gpt2_tables();
+    let mut tokens = Vec::with_capacity(264);
+    let mut token_types = Vec::with_capacity(264);
+    for ch in b2c {
+        tokens.push(ch.to_string());
+        token_types.push(TOKEN_TYPE_NORMAL);
+    }
+    let controls = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+    ];
+    for ctrl in controls {
+        tokens.push(ctrl.to_owned());
+        token_types.push(TOKEN_TYPE_CONTROL);
+    }
+    let vocab = GgufVocab {
+        tokens,
+        merges: Vec::new(),
+        token_types,
+        eos_token_id: 257,
+        padding_token_id: 258,
+        chat_template: None,
+        model_name: Some("offline-stub".to_owned()),
+        pre_tokenizer: None,
+    };
+    Tokenizer::from_vocab(vocab).map_err(|e| format!("stub tokenizer init failed: {e}"))
+}
+
+fn build_model_tag(paths: &ResolvedModelPaths, dflash_ready: bool) -> String {
+    let raw_stem = paths
+        .shard1
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let mut sanitized = String::with_capacity(raw_stem.len() + 4);
+    for ch in raw_stem.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('-');
+        }
+    }
+    if sanitized.is_empty() {
+        sanitized.push_str("model");
+    }
+    let df = if dflash_ready { "1" } else { "0" };
+    format!("{sanitized}-df{df}")
+}
+
+fn init_ssd_prefix_cache(
+    dir_opt: Option<&Path>,
+    model_tag: &str,
+) -> (Option<PathBuf>, BTreeMap<(u32, u64), PathBuf>) {
+    let Some(dir) = dir_opt else {
+        return (None, BTreeMap::new());
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return (None, BTreeMap::new());
+    }
+    let mut index = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (Some(dir.to_path_buf()), index);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some((n_pages, hash)) = parse_ssd_cache_filename(name, model_tag) {
+            let _ = index.insert((n_pages, hash), path);
+        }
+    }
+    (Some(dir.to_path_buf()), index)
+}
+
+fn parse_ssd_cache_filename(name: &str, model_tag: &str) -> Option<(u32, u64)> {
+    let stem = name.strip_suffix(".q4kv")?;
+    let rest = stem.strip_prefix(model_tag)?.strip_prefix('_')?;
+    let (hash_hex, n_pages_str) = rest.split_once('_')?;
+    if hash_hex.is_empty() || n_pages_str.is_empty() {
+        return None;
+    }
+    let hash = u64::from_str_radix(hash_hex, 16).ok()?;
+    let n_pages = n_pages_str.parse::<u32>().ok()?;
+    if n_pages < MIN_SSD_PREFIX_PAGES {
+        return None;
+    }
+    Some((n_pages, hash))
+}
+
+fn find_longest_ssd_match(
+    index: &BTreeMap<(u32, u64), PathBuf>,
+    prompt_tokens: &[u32],
+) -> Option<(u32, u64, PathBuf)> {
+    let usable_len = prompt_tokens.len().saturating_sub(1);
+    let page_tokens = usize::try_from(KV_PAGE_TOKENS).unwrap_or(32);
+    let mut hash = FNV1A_OFFSET_BASIS;
+    let mut best: Option<(u32, u64, PathBuf)> = None;
+    for (page_idx, chunk) in prompt_tokens[..usable_len]
+        .chunks_exact(page_tokens)
+        .enumerate()
+    {
+        hash = fnv1a_u32_slice(hash, chunk);
+        let n_pages = u32::try_from(page_idx.saturating_add(1)).unwrap_or(u32::MAX);
+        if n_pages < MIN_SSD_PREFIX_PAGES {
+            continue;
+        }
+        if let Some(path) = index.get(&(n_pages, hash)) {
+            best = Some((n_pages, hash, path.clone()));
+        }
+    }
+    best
+}
+
+fn touch_file_mtime(path: &Path) {
+    if let Ok(file) = File::options().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
