@@ -1,3 +1,4 @@
+#include <dispatch/dispatch.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -1633,12 +1634,10 @@ GgufStore::GgufStore() = default;
 
 GgufStore::~GgufStore() {
     unload_metal();
-    if (ple_mmap_ != nullptr && ple_mmap_ != MAP_FAILED) {
-        ::munmap(const_cast<uint8_t *>(ple_mmap_), static_cast<size_t>(ple_mmap_size_));
-        ple_mmap_ = nullptr;
-        ple_table_ptr_ = nullptr;
-        ple_mmap_size_ = 0;
-    }
+    ple_ready_ = false;
+    ple_table_off_ = 0;
+    ple_file_size_ = 0;
+    ple_cache_.clear();
     if (ple_fd_ >= 0) {
         ::close(ple_fd_);
         ple_fd_ = -1;
@@ -1698,12 +1697,10 @@ bool GgufStore::load(void *mtl_device, const std::string &shard1_path, const std
         return false;
     }
     unload_metal();
-    if (ple_mmap_ != nullptr && ple_mmap_ != MAP_FAILED) {
-        ::munmap(const_cast<uint8_t *>(ple_mmap_), static_cast<size_t>(ple_mmap_size_));
-        ple_mmap_ = nullptr;
-        ple_table_ptr_ = nullptr;
-        ple_mmap_size_ = 0;
-    }
+    ple_ready_ = false;
+    ple_table_off_ = 0;
+    ple_file_size_ = 0;
+    ple_cache_.clear();
     if (ple_fd_ >= 0) {
         ::close(ple_fd_);
         ple_fd_ = -1;
@@ -1769,24 +1766,20 @@ bool GgufStore::load(void *mtl_device, const std::string &shard1_path, const std
             unload_metal();
             return false;
         }
-        ple_mmap_size_ = static_cast<uint64_t>(st2.st_size);
-        void *p = ::mmap(nullptr, static_cast<size_t>(ple_mmap_size_), PROT_READ, MAP_PRIVATE, ple_fd_, 0);
-        if (p == MAP_FAILED) {
-            err = "GgufStore::load: mmap shard 2 failed: " + std::string(std::strerror(errno));
+        ple_file_size_ = static_cast<uint64_t>(st2.st_size);
+        ::fcntl(ple_fd_, F_NOCACHE, 1);
+        ::fcntl(ple_fd_, F_RDAHEAD, 0);
+        uint64_t ple_abs_off = shard2_data_base_ + ple_tv->file_offset;
+        if (ple_abs_off + ple_tv->byte_size > ple_file_size_) {
+            err = "GgufStore::load: PLE table extends past shard 2 EOF";
             ::close(ple_fd_);
             ple_fd_ = -1;
             unload_metal();
             return false;
         }
-        ::madvise(p, static_cast<size_t>(ple_mmap_size_), MADV_RANDOM);
-        ple_mmap_ = static_cast<const uint8_t *>(p);
-        uint64_t ple_abs_off = shard2_data_base_ + ple_tv->file_offset;
-        if (ple_abs_off + ple_tv->byte_size > ple_mmap_size_) {
-            err = "GgufStore::load: PLE table extends past shard 2 EOF";
-            unload_metal();
-            return false;
-        }
-        ple_table_ptr_ = ple_mmap_ + ple_abs_off;
+        ple_table_off_ = ple_abs_off;
+        ple_cache_.assign(262144u, PleCacheSlot{}); // ~21 MB userspace hot-row cache, 0 OS cache pollution
+        ple_ready_ = true;
     }
 
     return true;
@@ -1794,7 +1787,7 @@ bool GgufStore::load(void *mtl_device, const std::string &shard1_path, const std
 
 bool GgufStore::parse_shard1_and_plan(std::string &err) {
     // Preserve shard 2 PLE fields if shard 2 was already mapped (e.g. reload after cache deletion).
-    const bool keep_ple = (ple_table_ptr_ != nullptr);
+    const bool keep_ple = ple_ready_;
     const uint32_t saved_ple_hdim = dims_.ple.head_dim;
     const uint64_t saved_ple_rows = dims_.ple.table_rows;
     const uint64_t saved_ple_rbytes = dims_.ple.row_bytes;
@@ -2039,7 +2032,7 @@ bool GgufStore::try_mmap_weight_cache(void *mtl_device, const std::string &cache
         }
 
         // Preserve shard 2 PLE fields if shard 2 was already mapped (e.g. reload_metal after unload_metal)
-        const bool keep_ple = (ple_table_ptr_ != nullptr);
+        const bool keep_ple = ple_ready_;
         const uint32_t saved_ple_hdim = dims_.ple.head_dim;
         const uint64_t saved_ple_rows = dims_.ple.table_rows;
         const uint64_t saved_ple_rbytes = dims_.ple.row_bytes;
@@ -2919,7 +2912,7 @@ bool GgufStore::dequant_to_f32(const TensorView &tv, float *dst, std::string &er
 void GgufStore::gather_ple_fp16(const uint32_t *tokens, uint32_t n_tokens,
                                 uint32_t prev_tok_2, uint32_t prev_tok_1, uint16_t *dst_fp16) const {
     if (!tokens || !dst_fp16 || n_tokens == 0) return;
-    if (!ple_table_ptr_) {
+    if (!ple_ready_ || ple_fd_ < 0 || dims_.ple.row_bytes != 72ULL) {
         std::memset(dst_fp16, 0, static_cast<size_t>(n_tokens) * 2048ULL * sizeof(uint16_t));
         return;
     }
@@ -2929,15 +2922,11 @@ void GgufStore::gather_ple_fp16(const uint32_t *tokens, uint32_t n_tokens,
     const uint64_t m0 = ple.multipliers[0];
     const uint64_t m1 = ple.multipliers[1];
     const uint64_t m2 = ple.multipliers[2];
-    const uint64_t row_bytes = ple.row_bytes; // 72 bytes = 4 blocks of IQ4_NL or Q4_0 (128 elems)
+    const uint64_t row_bytes = ple.row_bytes; // 72 bytes
     const bool is_q4_0 = (static_cast<GgmlType>(ple.ple_type) == GgmlType::Q4_0);
+    const uint64_t cache_mask = ple_cache_.size() - 1ULL;
 
-    auto dequant_row_fp16 = [&](uint64_t row_idx, uint16_t *out128) {
-        if (row_idx >= ple.table_rows) {
-            std::memset(out128, 0, 128 * sizeof(uint16_t));
-            return;
-        }
-        const uint8_t *row_ptr = ple_table_ptr_ + row_idx * row_bytes;
+    auto dequant_72b_fp16 = [&](const uint8_t *row_ptr, uint16_t *out128) {
         for (int b = 0; b < 4; ++b) {
             const uint8_t *blk = row_ptr + b * 18;
             uint16_t d_bits;
@@ -2959,6 +2948,32 @@ void GgufStore::gather_ple_fp16(const uint32_t *tokens, uint32_t n_tokens,
         }
     };
 
+    // Resolve cache hits immediately (avoiding any slot-collision overwrite), then batch-pread misses.
+    struct PendingLookup {
+        uint32_t tok_idx;
+        uint32_t head_idx;
+        uint64_t row_idx;
+    };
+    std::vector<PendingLookup> pending;
+    std::vector<uint64_t> miss_rows;
+    const size_t total_lookups = static_cast<size_t>(n_tokens) * 16ULL;
+    pending.reserve(total_lookups / 2u + 16u);
+    miss_rows.reserve(total_lookups / 2u + 16u);
+
+    auto probe_head = [&](uint32_t m, uint32_t h, uint64_t row, uint16_t *out128) {
+        if (row >= ple.table_rows) {
+            std::memset(out128, 0, 128u * sizeof(uint16_t));
+            return;
+        }
+        const uint64_t slot = (row * 11400714819323198485ULL >> 46) & cache_mask;
+        if (ple_cache_[slot].row_idx == row) {
+            dequant_72b_fp16(ple_cache_[slot].data, out128);
+            return;
+        }
+        pending.push_back(PendingLookup{m, h, row});
+        miss_rows.push_back(row);
+    };
+
     for (uint32_t m = 0; m < n_tokens; ++m) {
         const uint32_t raw_t0 = tokens[m];
         const uint32_t raw_p1 = (m == 0) ? prev_tok_1 : tokens[m - 1];
@@ -2971,21 +2986,77 @@ void GgufStore::gather_ple_fp16(const uint32_t *tokens, uint32_t n_tokens,
         const uint64_t t2 = cut2 ? eos : raw_p2;
 
         uint16_t *tok_dst = dst_fp16 + static_cast<uint64_t>(m) * 2048ULL;
-
-        // Bigram (s=1): heads 0..7
         uint64_t mixed = (t0 * m0) ^ (t1 * m1);
         for (uint32_t j = 0; j < 8; ++j) {
             const uint64_t row = ple.head_offsets[j] + (mixed % ple.head_vocab_sizes[j]);
-            dequant_row_fp16(row, tok_dst + j * 128);
+            probe_head(m, j, row, tok_dst + j * 128u);
         }
-
-        // Trigram (s=2): heads 8..15
         mixed ^= (t2 * m2);
         for (uint32_t j = 0; j < 8; ++j) {
             const uint32_t h = 8 + j;
             const uint64_t row = ple.head_offsets[h] + (mixed % ple.head_vocab_sizes[h]);
-            dequant_row_fp16(row, tok_dst + h * 128);
+            probe_head(m, h, row, tok_dst + h * 128u);
         }
+    }
+
+    if (miss_rows.empty()) return;
+
+    std::sort(miss_rows.begin(), miss_rows.end());
+    miss_rows.erase(std::unique(miss_rows.begin(), miss_rows.end()), miss_rows.end());
+    const size_t n_miss = miss_rows.size();
+    std::vector<uint8_t> raw_buf(n_miss * 72ULL, 0);
+    const int fd = ple_fd_;
+    const uint64_t base_off = ple_table_off_;
+    const uint64_t *mptr = miss_rows.data();
+    uint8_t *rptr = raw_buf.data();
+
+    if (n_miss >= 2u) {
+        const size_t n_workers = std::min<size_t>(16u, n_miss);
+        dispatch_apply(n_workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+            const size_t lo = (w * n_miss) / n_workers;
+            const size_t hi = ((w + 1u) * n_miss) / n_workers;
+            for (size_t i = lo; i < hi; ++i) {
+                const off_t off = static_cast<off_t>(base_off + mptr[i] * row_bytes);
+                ssize_t got = ::pread(fd, rptr + i * 72ULL, 72u, off);
+                if (got != 72) std::memset(rptr + i * 72ULL, 0, 72u);
+            }
+        });
+    } else {
+        const off_t off = static_cast<off_t>(base_off + mptr[0] * row_bytes);
+        ssize_t got = ::pread(fd, rptr, 72u, off);
+        if (got != 72) std::memset(rptr, 0, 72u);
+    }
+
+    for (size_t i = 0; i < n_miss; ++i) {
+        const uint64_t row = mptr[i];
+        const uint64_t slot = (row * 11400714819323198485ULL >> 46) & cache_mask;
+        ple_cache_[slot].row_idx = row;
+        std::memcpy(ple_cache_[slot].data, rptr + i * 72ULL, 72u);
+    }
+
+    const size_t n_pend = pending.size();
+    const PendingLookup *pptr = pending.data();
+    const PleCacheSlot *cptr = ple_cache_.data();
+    auto finish_item = [&](size_t idx) {
+        const PendingLookup &pl = pptr[idx];
+        uint16_t *out128 = dst_fp16 + static_cast<uint64_t>(pl.tok_idx) * 2048ULL + pl.head_idx * 128u;
+        const uint64_t slot = (pl.row_idx * 11400714819323198485ULL >> 46) & cache_mask;
+        if (cptr[slot].row_idx == pl.row_idx) {
+            dequant_72b_fp16(cptr[slot].data, out128);
+        } else {
+            const uint64_t *it = std::lower_bound(mptr, mptr + n_miss, pl.row_idx);
+            dequant_72b_fp16(rptr + static_cast<size_t>(it - mptr) * 72ULL, out128);
+        }
+    };
+    if (n_pend >= 512u) {
+        const size_t n_workers = 8u;
+        dispatch_apply(n_workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+            const size_t lo = (w * n_pend) / n_workers;
+            const size_t hi = ((w + 1u) * n_pend) / n_workers;
+            for (size_t i = lo; i < hi; ++i) finish_item(i);
+        });
+    } else {
+        for (size_t i = 0; i < n_pend; ++i) finish_item(i);
     }
 }
 

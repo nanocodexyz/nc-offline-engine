@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -92,16 +93,28 @@ impl SharedState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RequestTraceMeta {
+    pub n_msgs: u32,
+    pub n_tools: u32,
+    pub effort: &'static str,
+    pub tokenize_ms: u64,
+    pub temperature: f32,
+    pub max_tokens: u32,
+}
+
 pub(crate) struct PreparedSubmit {
     pub submit: SubmitRequest,
     pub thinking: bool,
     pub stop_sequences: Vec<String>,
+    pub meta: RequestTraceMeta,
 }
 
 pub(crate) fn prepare_submit_request(
     shared: &SharedState,
     req: &ChatCompletionRequest,
 ) -> Result<PreparedSubmit, (u16, String)> {
+    let tok_start = Instant::now();
     let Some(tokenizer) = shared.tokenizer() else {
         return Err((503, "model is still loading".to_owned()));
     };
@@ -116,6 +129,7 @@ pub(crate) fn prepare_submit_request(
     };
     let encoded = encode_chat_prompt_with_hints(&tokenizer, &req.messages, tools, opts)
         .map_err(|e| (400, e.to_string()))?;
+    let tokenize_ms = u64::try_from(tok_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let prompt_tokens = encoded.tokens;
     let prefix_hints = encoded.checkpoint_hints;
     let prompt_len = u32::try_from(prompt_tokens.len()).unwrap_or(u32::MAX);
@@ -146,10 +160,19 @@ pub(crate) fn prepare_submit_request(
         stop_tokens,
         prefix_hints,
     };
+    let meta = RequestTraceMeta {
+        n_msgs: u32::try_from(req.messages.len()).unwrap_or(u32::MAX),
+        n_tools: u32::try_from(tools.len()).unwrap_or(u32::MAX),
+        effort: effort.as_str(),
+        tokenize_ms,
+        temperature: sampling.temperature,
+        max_tokens,
+    };
     Ok(PreparedSubmit {
         submit,
         thinking: effort.is_thinking_enabled(),
         stop_sequences: req.stop_sequences(),
+        meta,
     })
 }
 
@@ -179,6 +202,7 @@ pub(crate) enum WorkerCommand {
         submit: Box<SubmitRequest>,
         thinking: bool,
         stop_sequences: Vec<String>,
+        meta: RequestTraceMeta,
         stream_tx: SyncSender<StreamEvent>,
     },
     Abort {
@@ -248,6 +272,38 @@ impl StopFilter {
     }
 }
 
+struct RequestTrace {
+    meta: RequestTraceMeta,
+    submitted_at: Instant,
+    first_token_at: Option<Instant>,
+    first_visible_at: Option<Instant>,
+    ram_hit_tok: u32,
+    ssd_hit_tok: u32,
+    ssd_load_ms: u64,
+    ssd_save_ms: u64,
+    prev_lcp_tok: u32,
+    prev_full_lcp_tok: u32,
+    diff_snippet: String,
+    hints: Vec<u32>,
+    prefill_tok: u32,
+    prefill_chunks: u32,
+    prefill_gpu_us: u64,
+    prefill_wall_ms: u64,
+    decode_steps: u32,
+    decode_gpu_us: u64,
+    dflash_steps: u32,
+    dflash_drafted: u32,
+    dflash_acc: u32,
+    pld_steps: u32,
+    pld_acc: u32,
+    max_batch: u32,
+    think_chars: u32,
+    content_chars: u32,
+    tool_calls: u32,
+    emitted_ids: Vec<u32>,
+    prompt_ids: Vec<u32>,
+}
+
 struct ActiveStream {
     tx: SyncSender<StreamEvent>,
     decoder: StreamingDecoder,
@@ -257,6 +313,7 @@ struct ActiveStream {
     emitted_tool_calls: bool,
     stop_sequences: Vec<String>,
     content_tail: String,
+    trace: RequestTrace,
 }
 
 struct HardwareWorker {
@@ -273,6 +330,8 @@ struct HardwareWorker {
     ssd_index: BTreeMap<(u32, u64), PathBuf>,
     ssd_prefix_hits: u64,
     started_at: Instant,
+    last_prompt_tokens: Vec<u32>,
+    last_full_tokens: Vec<u32>,
 }
 
 pub(crate) fn run_worker_thread(
@@ -368,6 +427,8 @@ impl HardwareWorker {
             ssd_index,
             ssd_prefix_hits: 0,
             started_at,
+            last_prompt_tokens: Vec::new(),
+            last_full_tokens: Vec::new(),
         })
     }
 
@@ -446,9 +507,10 @@ impl HardwareWorker {
                 submit,
                 thinking,
                 stop_sequences,
+                meta,
                 stream_tx,
             } => {
-                self.handle_submit(*submit, thinking, stop_sequences, stream_tx);
+                self.handle_submit(*submit, thinking, stop_sequences, meta, stream_tx);
                 false
             }
             WorkerCommand::Abort { request_id } => {
@@ -469,11 +531,23 @@ impl HardwareWorker {
         submit: SubmitRequest,
         thinking: bool,
         stop_sequences: Vec<String>,
+        meta: RequestTraceMeta,
         tx: SyncSender<StreamEvent>,
     ) {
+        let submitted_at = Instant::now();
         let prompt_len = u32::try_from(submit.prompt_tokens.len()).unwrap_or(u32::MAX);
+        let hints = submit.prefix_hints.clone();
+        let prompt_ids = submit.prompt_tokens.clone();
+        let prev_lcp = longest_common_prefix(&self.last_prompt_tokens, &prompt_ids);
+        let prev_full_lcp = longest_common_prefix(&self.last_full_tokens, &prompt_ids);
+        let diff_snippet =
+            format_diff_snippet(&self.tokenizer, &prompt_ids, prev_lcp, prev_full_lcp);
         let now = self.now_ms();
-        self.try_hydrate_ssd_prefix(&submit.prompt_tokens, now);
+        let ram_hit_before = self
+            .scheduler
+            .find_ram_prefix_match_len(&submit.prompt_tokens);
+        let (ssd_hit_tok, ssd_load_ms) = self.try_hydrate_ssd_prefix(&submit.prompt_tokens, now);
+        let ram_hit_tok = if ssd_hit_tok > 0 { 0 } else { ram_hit_before };
         let req_id = match self.scheduler.submit_request(submit, now) {
             Ok(id) => id,
             Err(err) => {
@@ -488,6 +562,37 @@ impl HardwareWorker {
             self.handle_abort(req_id);
             return;
         }
+        let trace = RequestTrace {
+            meta,
+            submitted_at,
+            first_token_at: None,
+            first_visible_at: None,
+            ram_hit_tok,
+            ssd_hit_tok,
+            ssd_load_ms,
+            ssd_save_ms: 0,
+            prev_lcp_tok: u32::try_from(prev_lcp).unwrap_or(u32::MAX),
+            prev_full_lcp_tok: u32::try_from(prev_full_lcp).unwrap_or(u32::MAX),
+            diff_snippet,
+            hints,
+            prefill_tok: 0,
+            prefill_chunks: 0,
+            prefill_gpu_us: 0,
+            prefill_wall_ms: 0,
+            decode_steps: 0,
+            decode_gpu_us: 0,
+            dflash_steps: 0,
+            dflash_drafted: 0,
+            dflash_acc: 0,
+            pld_steps: 0,
+            pld_acc: 0,
+            max_batch: 0,
+            think_chars: 0,
+            content_chars: 0,
+            tool_calls: 0,
+            emitted_ids: Vec::new(),
+            prompt_ids,
+        };
         let stream = ActiveStream {
             tx,
             decoder: StreamingDecoder::new(false),
@@ -500,38 +605,42 @@ impl HardwareWorker {
             emitted_tool_calls: false,
             stop_sequences,
             content_tail: String::new(),
+            trace,
         };
         let _ = self.active.insert(req_id, stream);
     }
 
-    fn try_hydrate_ssd_prefix(&mut self, prompt_tokens: &[u32], now_ms: u64) {
+    fn try_hydrate_ssd_prefix(&mut self, prompt_tokens: &[u32], now_ms: u64) -> (u32, u64) {
         let min_tokens = usize::try_from(MIN_SSD_PREFIX_TOKENS).unwrap_or(256);
         if self.prefix_cache_dir.is_none()
             || self.ssd_index.is_empty()
             || prompt_tokens.len() < min_tokens
         {
-            return;
+            return (0, 0);
         }
         if self.scheduler.find_ram_prefix_match_len(prompt_tokens) >= MIN_SSD_PREFIX_TOKENS {
-            return;
+            return (0, 0);
         }
         let Some((n_pages, hash, path)) = find_longest_ssd_match(&self.ssd_index, prompt_tokens)
         else {
-            return;
+            return (0, 0);
         };
-        let prefix_len = usize::try_from(n_pages.saturating_mul(KV_PAGE_TOKENS)).unwrap_or(0);
+        let prefix_len_u32 = n_pages.saturating_mul(KV_PAGE_TOKENS);
+        let prefix_len = usize::try_from(prefix_len_u32).unwrap_or(0);
         let Some((slot_id, kv_pages)) = self
             .scheduler
             .prepare_ssd_prefix_hydrate(&prompt_tokens[..prefix_len], now_ms)
         else {
-            return;
+            return (0, 0);
         };
         let page_ids: Vec<u32> = kv_pages.iter().map(|p| p.0).collect();
+        let t0 = Instant::now();
         if self
             .hal
             .load_prefix_cache(slot_id.0, &page_ids, &path)
             .is_ok()
         {
+            let load_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.scheduler.commit_ssd_prefix_hydrate(
                 &prompt_tokens[..prefix_len],
                 slot_id,
@@ -540,10 +649,12 @@ impl HardwareWorker {
             );
             self.ssd_prefix_hits = self.ssd_prefix_hits.saturating_add(1);
             touch_file_mtime(&path);
+            (prefix_len_u32, load_ms)
         } else {
             self.scheduler.abort_ssd_prefix_hydrate(slot_id, &kv_pages);
             let _ = self.ssd_index.remove(&(n_pages, hash));
             let _ = fs::remove_file(&path);
+            (0, 0)
         }
     }
 
@@ -551,6 +662,13 @@ impl HardwareWorker {
         let Some(save) = self.scheduler.take_pending_ssd_save() else {
             return;
         };
+        let is_reusable_hint = self
+            .active
+            .values()
+            .any(|s| s.trace.hints.contains(&save.token_len));
+        if !is_reusable_hint {
+            return;
+        }
         let Some(dir) = self.prefix_cache_dir.clone() else {
             return;
         };
@@ -674,8 +792,21 @@ impl HardwareWorker {
             rng_seed: plan.sampling.seed,
         };
         let now = self.now_ms();
+        let pf_t0 = Instant::now();
         match self.hal.prefill(&args) {
             Ok(out) => {
+                let pf_ms = u64::try_from(pf_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if let Some(stream) = self.active.get_mut(&plan.request_id) {
+                    stream.trace.prefill_tok = stream
+                        .trace
+                        .prefill_tok
+                        .saturating_add(u32::try_from(plan.tokens.len()).unwrap_or(0));
+                    stream.trace.prefill_chunks = stream.trace.prefill_chunks.saturating_add(1);
+                    stream.trace.prefill_gpu_us =
+                        stream.trace.prefill_gpu_us.saturating_add(out.gpu_us);
+                    stream.trace.prefill_wall_ms =
+                        stream.trace.prefill_wall_ms.saturating_add(pf_ms);
+                }
                 let res = PrefillResult {
                     next_token: out.next_token,
                     ane_used: out.ane_used != 0,
@@ -687,7 +818,14 @@ impl HardwareWorker {
                     .scheduler
                     .apply_prefill_result(plan.request_id, res, now)
                 {
+                    let save_t0 = Instant::now();
                     self.maybe_persist_ssd_checkpoint();
+                    let save_ms = u64::try_from(save_t0.elapsed().as_millis()).unwrap_or(0);
+                    if save_ms > 0
+                        && let Some(stream) = self.active.get_mut(&plan.request_id)
+                    {
+                        stream.trace.ssd_save_ms = stream.trace.ssd_save_ms.saturating_add(save_ms);
+                    }
                     self.process_request_events(&events);
                 }
             }
@@ -742,6 +880,32 @@ impl HardwareWorker {
                         .min(u32::try_from(Q4_MAX_SPEC_TOKENS).unwrap_or(9));
                     let emit_n =
                         usize::try_from(lane_out.emitted_count.clamp(1, max_emit)).unwrap_or(1);
+                    if let Some(stream) = self.active.get_mut(&plan.request_id) {
+                        let b_sz = u32::try_from(batch.lanes.len()).unwrap_or(1);
+                        stream.trace.decode_steps = stream.trace.decode_steps.saturating_add(1);
+                        stream.trace.decode_gpu_us =
+                            stream.trace.decode_gpu_us.saturating_add(out.gpu_us);
+                        stream.trace.max_batch = stream.trace.max_batch.max(b_sz);
+                        if draft_len > 0 {
+                            match plan.draft_strategy {
+                                DraftStrategy::DFlash2 { .. } => {
+                                    stream.trace.dflash_steps =
+                                        stream.trace.dflash_steps.saturating_add(1);
+                                    stream.trace.dflash_drafted =
+                                        stream.trace.dflash_drafted.saturating_add(draft_len);
+                                    stream.trace.dflash_acc =
+                                        stream.trace.dflash_acc.saturating_add(accepted_count);
+                                }
+                                DraftStrategy::Pld => {
+                                    stream.trace.pld_steps =
+                                        stream.trace.pld_steps.saturating_add(1);
+                                    stream.trace.pld_acc =
+                                        stream.trace.pld_acc.saturating_add(accepted_count);
+                                }
+                                DraftStrategy::None => {}
+                            }
+                        }
+                    }
                     results.push(DecodeLaneResult {
                         request_id: plan.request_id,
                         draft_len,
@@ -829,6 +993,10 @@ impl HardwareWorker {
                 return;
             };
             stream.completion_tokens = stream.completion_tokens.saturating_add(1);
+            if stream.trace.first_token_at.is_none() {
+                stream.trace.first_token_at = Some(Instant::now());
+            }
+            stream.trace.emitted_ids.push(token);
             if self.stop_filter.is_filtered(token) {
                 return;
             }
@@ -861,6 +1029,7 @@ impl HardwareWorker {
                     completion_tokens: stream.completion_tokens,
                 },
             );
+            self.record_and_log_trace(request_id, &stream, stream.completion_tokens, "early_stop");
         }
         let now = self.now_ms();
         if let Ok(ops) = self.scheduler.abort_request(request_id, now) {
@@ -903,6 +1072,28 @@ impl HardwareWorker {
                 completion_tokens: generated_tokens,
             },
         );
+        let label = match finish_reason {
+            CodecFinishReason::ToolCalls => "tool_calls",
+            CodecFinishReason::Length => "length",
+            CodecFinishReason::Stop => "stop",
+        };
+        self.record_and_log_trace(request_id, &stream, generated_tokens, label);
+    }
+
+    fn record_and_log_trace(
+        &mut self,
+        request_id: RequestId,
+        stream: &ActiveStream,
+        gen_tok: u32,
+        finish: &str,
+    ) {
+        let t = &stream.trace;
+        let entry = build_trace_json(request_id, stream.prompt_tokens, t, gen_tok, finish);
+        let _ = writeln!(std::io::stderr(), "{entry}");
+        self.last_prompt_tokens.clone_from(&t.prompt_ids);
+        self.last_full_tokens.clear();
+        self.last_full_tokens.extend_from_slice(&t.prompt_ids);
+        self.last_full_tokens.extend_from_slice(&t.emitted_ids);
     }
 
     fn fail_request(&mut self, request_id: RequestId, message: String) {
@@ -950,8 +1141,29 @@ struct PreparedDecodeLane {
 
 fn deliver_deltas(stream: &mut ActiveStream, deltas: &[StreamDelta]) -> (bool, bool) {
     for delta in deltas {
-        if matches!(delta, StreamDelta::ToolCall { .. }) {
-            stream.emitted_tool_calls = true;
+        match delta {
+            StreamDelta::Reasoning(text) => {
+                stream.trace.think_chars = stream
+                    .trace
+                    .think_chars
+                    .saturating_add(u32::try_from(text.len()).unwrap_or(0));
+            }
+            StreamDelta::Content(text) => {
+                if !text.is_empty() && stream.trace.first_visible_at.is_none() {
+                    stream.trace.first_visible_at = Some(Instant::now());
+                }
+                stream.trace.content_chars = stream
+                    .trace
+                    .content_chars
+                    .saturating_add(u32::try_from(text.len()).unwrap_or(0));
+            }
+            StreamDelta::ToolCall { .. } => {
+                if stream.trace.first_visible_at.is_none() {
+                    stream.trace.first_visible_at = Some(Instant::now());
+                }
+                stream.emitted_tool_calls = true;
+                stream.trace.tool_calls = stream.trace.tool_calls.saturating_add(1);
+            }
         }
         if !stream.stop_sequences.is_empty()
             && let StreamDelta::Content(text) = delta
@@ -1202,4 +1414,82 @@ fn touch_file_mtime(path: &Path) {
     if let Ok(file) = File::options().write(true).open(path) {
         let _ = file.set_modified(SystemTime::now());
     }
+}
+
+fn build_trace_json(
+    request_id: RequestId,
+    prompt_tokens: u32,
+    t: &RequestTrace,
+    gen_tok: u32,
+    finish: &str,
+) -> serde_json::Value {
+    let total_ms = u64::try_from(t.submitted_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ttft_ms = t.first_token_at.map_or(total_ms, |ft| {
+        u64::try_from(ft.duration_since(t.submitted_at).as_millis()).unwrap_or(0)
+    });
+    let tt_vis_ms = t.first_visible_at.map_or(total_ms, |fv| {
+        u64::try_from(fv.duration_since(t.submitted_at).as_millis()).unwrap_or(0)
+    });
+    let decode_ms = total_ms.saturating_sub(ttft_ms);
+    let decode_tok_s = rate_tok_s(gen_tok.saturating_sub(1), decode_ms);
+    let pf_tok_s = rate_tok_s(t.prefill_tok, t.prefill_wall_ms);
+    serde_json::json!({
+        "event": "req_done", "req_id": request_id.0, "n_msgs": t.meta.n_msgs,
+        "n_tools": t.meta.n_tools, "effort": t.meta.effort, "temp": t.meta.temperature,
+        "max_tok": t.meta.max_tokens, "prompt_tok": prompt_tokens, "ram_hit": t.ram_hit_tok,
+        "ssd_hit": t.ssd_hit_tok, "prev_lcp": t.prev_lcp_tok, "prev_full_lcp": t.prev_full_lcp_tok,
+        "hints": t.hints, "suffix_pre": t.prefill_tok, "pre_chunks": t.prefill_chunks,
+        "tok_ms": t.meta.tokenize_ms, "ssd_load_ms": t.ssd_load_ms, "ssd_save_ms": t.ssd_save_ms,
+        "pre_ms": t.prefill_wall_ms, "pre_gpu_ms": t.prefill_gpu_us / 1000,
+        "pre_tok_s": pf_tok_s, "ttft_ms": ttft_ms, "tt_vis_ms": tt_vis_ms,
+        "decode_ms": decode_ms, "total_ms": total_ms, "gen_tok": gen_tok,
+        "decode_tok_s": decode_tok_s, "dec_steps": t.decode_steps, "max_batch": t.max_batch,
+        "df_steps": t.dflash_steps, "df_drafted": t.dflash_drafted, "df_acc": t.dflash_acc,
+        "pld_steps": t.pld_steps, "pld_acc": t.pld_acc, "think_ch": t.think_chars,
+        "content_ch": t.content_chars, "tools_out": t.tool_calls, "finish": finish,
+        "diff_at": t.diff_snippet,
+    })
+}
+
+fn rate_tok_s(tokens: u32, ms: u64) -> f64 {
+    if ms == 0 || tokens == 0 {
+        return 0.0;
+    }
+    let raw = (f64::from(tokens) * 1000.0) / f64::from(u32::try_from(ms).unwrap_or(u32::MAX));
+    (raw * 10.0).round() / 10.0
+}
+
+fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
+    let limit = a.len().min(b.len());
+    let mut idx = 0;
+    while idx < limit && a[idx] == b[idx] {
+        idx += 1;
+    }
+    idx
+}
+
+fn format_diff_snippet(
+    tokenizer: &Tokenizer,
+    prompt: &[u32],
+    prev_lcp: usize,
+    prev_full_lcp: usize,
+) -> String {
+    let idx = prev_full_lcp.max(prev_lcp);
+    if idx == 0 || idx >= prompt.len() {
+        return String::new();
+    }
+    let start = idx.saturating_sub(8);
+    let end = (idx + 24).min(prompt.len());
+    let mut dec = StreamingDecoder::new(false);
+    let mut text = String::new();
+    for &tok in &prompt[start..end] {
+        text.push_str(&dec.push_token(tokenizer, tok));
+    }
+    text.push_str(&dec.finish());
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c == char::from(10) { ' ' } else { c })
+        .take(120)
+        .collect();
+    format!("@{idx}: {cleaned}")
 }

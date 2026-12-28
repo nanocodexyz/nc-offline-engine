@@ -181,6 +181,7 @@ struct ActiveLane {
     prefix_hints: Vec<u32>,
     kv_pos: u32,
     in_flight_chunk_len: u32,
+    decode_cp_key: Option<(u64, u32)>,
     suffix_cache: SuffixCache,
 }
 
@@ -815,6 +816,7 @@ impl Scheduler {
             prefix_hints,
             kv_pos: matched_tokens,
             in_flight_chunk_len: 0,
+            decode_cp_key: None,
             suffix_cache,
         };
         let _ = self.phases.insert(queued.id, phase);
@@ -1119,7 +1121,8 @@ impl Scheduler {
             let matched_tokens = lane.matched_prefix_pages.saturating_mul(KV_PAGE_TOKENS);
             let uncached_tokens = prompt_len.saturating_sub(matched_tokens);
             let pos_aligned = prompt_len.saturating_sub(1) & !(KV_PAGE_TOKENS - 1);
-            let should_split = prompt_len >= MIN_SPLIT_PREFILL_TOKENS
+            let should_split = lane.prefix_hints.is_empty()
+                && prompt_len >= MIN_SPLIT_PREFILL_TOKENS
                 && uncached_tokens >= MIN_SPLIT_PREFILL_TOKENS
                 && prompt_cursor < pos_aligned
                 && pos_aligned < end_pos;
@@ -1232,10 +1235,82 @@ impl Scheduler {
             self.commit_decode_tokens(lane_idx, lane_res, outcome.rollback_pos, now_ms, events)?;
         if let Some(reason) = finish_reason {
             self.finish_lane(lane_idx, reason, now_ms, events)?;
+        } else {
+            self.maybe_save_decode_checkpoint(lane_idx, now_ms);
         }
         assert!(outcome.accepted <= lane_res.draft_len);
         assert!(emitted_count >= 1);
         Ok(())
+    }
+
+    fn maybe_save_decode_checkpoint(&mut self, lane_idx: usize, now_ms: u64) {
+        assert!(lane_idx < self.lanes.len());
+        if !self.can_save_checkpoint() {
+            return;
+        }
+        let Some(lane) = self.lanes[lane_idx].as_ref() else {
+            return;
+        };
+        let cursor = lane.kv_pos;
+        if cursor < KV_PAGE_TOKENS || !cursor.is_multiple_of(KV_PAGE_TOKENS) {
+            return;
+        }
+        let Ok(cursor_u) = usize::try_from(cursor) else {
+            return;
+        };
+        let n_pages = usize::try_from(cursor / KV_PAGE_TOKENS).unwrap_or(0);
+        if lane.history.len() < cursor_u || lane.kv_pages.len() < n_pages {
+            return;
+        }
+        let prefix_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &lane.history[..cursor_u]);
+        if self.gdn_bank.find_checkpoint(prefix_hash, cursor).is_some() {
+            return;
+        }
+        let src_slot = lane.slot_id;
+        let prev_key = lane.decode_cp_key;
+        let tokens_prefix = lane.history[..cursor_u].to_vec();
+        let pages_prefix = lane.kv_pages[..n_pages].to_vec();
+        if self
+            .kv_pool
+            .register_prefix(&tokens_prefix, &pages_prefix, now_ms)
+            .is_err()
+        {
+            return;
+        }
+        if self.kv_pool.match_prefix(&tokens_prefix).matched_tokens < cursor {
+            return;
+        }
+        if let Some((old_hash, old_len)) = prev_key
+            && let Some(old_slot) = self.gdn_bank.find_checkpoint(old_hash, old_len)
+            && !self
+                .pending_copies
+                .iter()
+                .any(|op| op.src_slot == old_slot || op.dst_slot == old_slot)
+        {
+            let _ = self.free_state_slot_governed(old_slot, now_ms);
+        }
+        let Ok(cp_slot) = self.alloc_state_slot_governed(now_ms) else {
+            return;
+        };
+        if self
+            .gdn_bank
+            .save_checkpoint(cp_slot, prefix_hash, cursor, now_ms)
+            .is_err()
+        {
+            let _ = self.free_state_slot_governed(cp_slot, now_ms);
+            return;
+        }
+        self.pending_copies.push_back(SlotCopyOp {
+            src_slot,
+            dst_slot: cp_slot,
+        });
+        if let Some(lane_mut) = self.lanes[lane_idx].as_mut() {
+            lane_mut.decode_cp_key = Some((prefix_hash, cursor));
+        }
+        assert_eq!(
+            self.gdn_bank.find_checkpoint(prefix_hash, cursor),
+            Some(cp_slot)
+        );
     }
 
     fn commit_decode_tokens(

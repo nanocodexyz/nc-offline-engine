@@ -318,6 +318,7 @@ kernel void qsa_indexer_select_top512(
     float4 qr2 = *reinterpret_cast<threadgroup const float4 *>(q_rot + 2u * 128u + d4);
     float4 qr3 = *reinterpret_cast<threadgroup const float4 *>(q_rot + 3u * 128u + d4);
 
+    float local_max = 0.0f;
     for (uint b = sg; b < n_blocks; b += 4u) {
         uint page_idx = b / Q4_IDX_PAGE_BLOCKS;
         uint blk_in_page = b % Q4_IDX_PAGE_BLOCKS;
@@ -331,29 +332,68 @@ kernel void qsa_indexer_select_top512(
         float d2 = simd_sum(dot(qr2, kv));
         float d3 = simd_sum(dot(qr3, kv));
         if (lane == 0u) {
-            row_scores[b] = (max(0.0f, d0) + max(0.0f, d1) + max(0.0f, d2) + max(0.0f, d3)) * inv_sqrt_d;
+            float sc = (max(0.0f, d0) + max(0.0f, d1) + max(0.0f, d2) + max(0.0f, d3)) * inv_sqrt_d;
+            row_scores[b] = sc;
+            local_max = max(local_max, sc);
         }
     }
+    if (lane == 0u) red[sg] = local_max;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Select top-512 blocks via binary search on threshold score (O(24 * n_blocks / 128) — ultra fast!)
+    // Select top-512 blocks via 2-pass 256-bin histogram + 4-step refinement (2^20 precision in 6 passes vs 21!)
     threadgroup float s_lo, s_hi;
+    threadgroup atomic_uint hist[256];
     threadgroup atomic_uint out_cnt;
-    if (tid == 0u) { s_lo = 0.0f; s_hi = 0.0f; }
-
-    float local_max = -INFINITY;
-    for (uint b = tid; b < n_blocks; b += 128u) local_max = max(local_max, row_scores[b]);
-    float smax = simd_max(local_max);
-    if (lane == 0u) red[sg] = smax;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         s_hi = max(max(red[0], red[1]), max(red[2], red[3]));
         s_lo = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 20 iterations of threshold binary search find the 512th largest score to 1e-6 precision
-    for (uint iter = 0u; iter < 20u; ++iter) {
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        float lo_v = s_lo;
+        float hi_v = s_hi;
+        float span = hi_v - lo_v;
+        if (span <= 1e-7f) break;
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        atomic_store_explicit(&hist[tid + 128u], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float inv_span = 256.0f / span;
+        uint above_cnt = 0u;
+        for (uint b = tid; b < n_blocks; b += 128u) {
+            float sc = row_scores[b];
+            if (sc > hi_v) {
+                ++above_cnt;
+            } else if (sc >= lo_v) {
+                uint bin = min(255u, uint((sc - lo_v) * inv_span));
+                atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
+            }
+        }
+        uint sa = simd_sum(above_cnt);
+        if (lane == 0u) red[sg] = float(sa);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            uint acc = uint(red[0]) + uint(red[1]) + uint(red[2]) + uint(red[3]);
+            uint cut = 0u;
+            for (int bi = 255; bi >= 0; --bi) {
+                acc += atomic_load_explicit(&hist[bi], memory_order_relaxed);
+                if (acc > p.top_blocks) {
+                    cut = uint(bi);
+                    break;
+                }
+            }
+            float bw = span * (1.0f / 256.0f);
+            float new_lo = lo_v + float(cut) * bw;
+            float new_hi = min(hi_v, new_lo + bw);
+            s_lo = new_lo;
+            s_hi = new_hi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint iter = 0u; iter < 4u; ++iter) {
         float mid = 0.5f * (s_lo + s_hi);
         uint cnt = 0u;
         for (uint b = tid; b < n_blocks; b += 128u) {
@@ -817,18 +857,24 @@ kernel void qsa_prefill_flash_attention_gqa8(
     const uint qh_base = kvh * 8u;
     const uint sparse_cnt = p.use_sparse ? sel_counts[row] : 0u;
 
-    // SMEM total = 4224 + 8448 + 8192 + 2048 + 256 + 128 = 23296 B (<32KB!)
+    // SMEM total = 4224 + 8448 + 2048 + 256 + 256 + 128 = 15360 B (<=16KB -> 2 TGs/core on Apple7!)
     threadgroup half  Q_tile[8u * 264u];
     threadgroup half  KV_tile[16u * 264u];
-    threadgroup float O_tile[8u * 256u];
-    threadgroup float tmp_buf[4u * 8u * 16u]; // 512 floats (S_part[4][8][16] OR PV_chunk[8][64]!)
+    threadgroup float tmp_buf[4u * 8u * 16u]; // 512 floats (S_part[4][8][16] & final O store staging)
     threadgroup half  P_tile[8u * 16u];
+    threadgroup float D_alpha[64];
     threadgroup float m_sh[8];
     threadgroup float l_sh[8];
-    threadgroup float alpha_sh[8];
     threadgroup uint  tok_sh[16];
 
-    // Load Q[8][256] once & zero O_tile[8][256] (128 threads x 4 float4s = 512 float4s = 2048 floats)
+    // Each simdgroup permanently owns 64 cols of O[8, 256] in registers (8x8x8 = 16 floats/thread)!
+    simdgroup_float8x8 o_acc[8];
+    #pragma unroll
+    for (uint c = 0u; c < 8u; ++c) {
+        o_acc[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    // Load Q[8][256] once (128 threads x 4 float4s = 512 float4s = 2048 floats)
     device const float *q_base = q_normed + ulong(row) * 4096u + qh_base * 256u;
     #pragma unroll
     for (uint i = 0u; i < 4u; ++i) {
@@ -837,7 +883,6 @@ kernel void qsa_prefill_flash_attention_gqa8(
         uint d = (f4 & 63u) * 4u; // 0,4,..,252
         *reinterpret_cast<threadgroup half4 *>(Q_tile + h * 264u + d) =
             half4(*reinterpret_cast<device const float4 *>(q_base + h * 256u + d));
-        *reinterpret_cast<threadgroup float4 *>(O_tile + h * 256u + d) = float4(0.0f);
     }
     if (tid < 8u) {
         m_sh[tid] = -INFINITY;
@@ -928,10 +973,12 @@ kernel void qsa_prefill_flash_attention_gqa8(
             float prob = (sm_j < rem) ? fast::exp(score - m_new) : 0.0f;
             float l_tile = qsa_half16_sum(prob);
             P_tile[idx] = half(prob);
+            if (sm_j < 8u) {
+                D_alpha[sm_h * 8u + sm_j] = (sm_j == sm_h) ? alpha : 0.0f;
+            }
             if (sm_j == 0u) {
                 m_sh[sm_h] = m_new;
                 l_sh[sm_h] = fma(l_sh[sm_h], alpha, l_tile);
-                alpha_sh[sm_h] = alpha;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -950,52 +997,44 @@ kernel void qsa_prefill_flash_attention_gqa8(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 5. Hardware FP16 MMA: O = O * alpha + P[8, 16] @ V[16, 256]
-        //    Do 4 passes of 64 dims (each sg computes 8x16 = 2 MMA tiles, stored to tmp_buf[8][64]!)
+        // 5. Register-resident MMA: O = diag(alpha) @ O + P[8,16] @ V[16,256] (ZERO barriers inside!)
         simdgroup_half8x8 pm0, pm1;
         simdgroup_load(pm0, P_tile + 0u, 16u);
         simdgroup_load(pm1, P_tile + 8u, 16u);
+        simdgroup_float8x8 da;
+        simdgroup_load(da, D_alpha, 8u);
 
         #pragma unroll
-        for (uint d_blk = 0u; d_blk < 256u; d_blk += 64u) {
-            simdgroup_float8x8 pv0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            simdgroup_float8x8 pv1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            simdgroup_half8x8 v00, v01, v10, v11;
-            simdgroup_load(v00, KV_tile + 0u * 264u + d_blk + sg * 16u + 0u, 264u);
-            simdgroup_load(v01, KV_tile + 0u * 264u + d_blk + sg * 16u + 8u, 264u);
-            simdgroup_load(v10, KV_tile + 8u * 264u + d_blk + sg * 16u + 0u, 264u);
-            simdgroup_load(v11, KV_tile + 8u * 264u + d_blk + sg * 16u + 8u, 264u);
-            simdgroup_multiply_accumulate(pv0, pm0, v00, pv0);
-            simdgroup_multiply_accumulate(pv0, pm1, v10, pv0);
-            simdgroup_multiply_accumulate(pv1, pm0, v01, pv1);
-            simdgroup_multiply_accumulate(pv1, pm1, v11, pv1);
-            simdgroup_store(pv0, tmp_buf + sg * 16u + 0u, 64u);
-            simdgroup_store(pv1, tmp_buf + sg * 16u + 8u, 64u);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            // 128 threads update O_tile[8][d_blk..+63] (1 float4/thread!)
-            uint oh = tid >> 4;         // 0..7
-            uint oc = (tid & 15u) * 4u; // 0,4,..,60
-            float al = alpha_sh[oh];
-            threadgroup float4 *od = reinterpret_cast<threadgroup float4 *>(O_tile + oh * 256u + d_blk + oc);
-            float4 pv = *reinterpret_cast<threadgroup const float4 *>(tmp_buf + oh * 64u + oc);
-            *od = fma(*od, al, pv);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c = 0u; c < 8u; ++c) {
+            simdgroup_float8x8 scaled;
+            simdgroup_multiply(scaled, da, o_acc[c]);
+            simdgroup_half8x8 v0, v1;
+            simdgroup_load(v0, KV_tile + 0u * 264u + sg_d + c * 8u, 264u);
+            simdgroup_load(v1, KV_tile + 8u * 264u + sg_d + c * 8u, 264u);
+            simdgroup_multiply_accumulate(scaled, pm0, v0, scaled);
+            simdgroup_multiply_accumulate(o_acc[c], pm1, v1, scaled);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Finalize: out[h, d] = (O_tile[h, d] / l_sh[h]) * sigmoid(gate[h, d])
+    // Finalize: stage o_acc[0..7] through tmp_buf (4 passes of 2 tiles), normalize & fuse * sigmoid(gate)
+    const uint out_s = tid >> 5;
+    const uint out_l = tid & 31u;
+    const uint out_h = out_l >> 2;
+    const uint out_c4 = (out_l & 3u) * 4u;
+    const float inv_l = (l_sh[out_h] > 0.0f) ? (1.0f / l_sh[out_h]) : 0.0f;
     #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        uint f4 = i * 128u + tid;
-        uint h = f4 >> 6;
-        uint d = (f4 & 63u) * 4u;
-        float inv_l = (l_sh[h] > 0.0f) ? (1.0f / l_sh[h]) : 0.0f;
-        float4 ov = (*reinterpret_cast<threadgroup const float4 *>(O_tile + h * 256u + d)) * inv_l;
-        float4 gv = *reinterpret_cast<device const float4 *>(q_raw_gates + ulong(row) * 8192u + (qh_base + h) * 512u + 256u + d);
+    for (uint c2 = 0u; c2 < 4u; ++c2) {
+        simdgroup_store(o_acc[c2 * 2u + 0u], tmp_buf + sg * 128u + 0u, 16u);
+        simdgroup_store(o_acc[c2 * 2u + 1u], tmp_buf + sg * 128u + 8u, 16u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint d = out_s * 64u + c2 * 16u + out_c4;
+        float4 ov = (*reinterpret_cast<threadgroup const float4 *>(tmp_buf + out_s * 128u + out_h * 16u + out_c4)) * inv_l;
+        float4 gv = *reinterpret_cast<device const float4 *>(q_raw_gates + ulong(row) * 8192u + (qh_base + out_h) * 512u + 256u + d);
         float4 outv = float4(ov.x * q4_sigmoid(gv.x), ov.y * q4_sigmoid(gv.y),
                              ov.z * q4_sigmoid(gv.z), ov.w * q4_sigmoid(gv.w));
-        *reinterpret_cast<device float4 *>(attn_out + ulong(row) * 4096u + (qh_base + h) * 256u + d) = outv;
+        *reinterpret_cast<device float4 *>(attn_out + ulong(row) * 4096u + (qh_base + out_h) * 256u + d) = outv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -1053,13 +1092,18 @@ kernel void qsa_decode_flash_attention_gqa8_split(
 
     threadgroup half  Q_tile[8u * 264u];
     threadgroup half  KV_tile[16u * 264u];
-    threadgroup float O_tile[8u * 256u];
     threadgroup float tmp_buf[4u * 8u * 16u];
     threadgroup half  P_tile[8u * 16u];
+    threadgroup float D_alpha[64];
     threadgroup float m_sh[8];
     threadgroup float l_sh[8];
-    threadgroup float alpha_sh[8];
     threadgroup uint  tok_sh[16];
+
+    simdgroup_float8x8 o_acc[8];
+    #pragma unroll
+    for (uint c = 0u; c < 8u; ++c) {
+        o_acc[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
 
     device const float *q_base = q_normed + ulong(row) * 4096u + qh_base * 256u;
     #pragma unroll
@@ -1069,7 +1113,6 @@ kernel void qsa_decode_flash_attention_gqa8_split(
         uint d = (f4 & 63u) * 4u;
         *reinterpret_cast<threadgroup half4 *>(Q_tile + h * 264u + d) =
             half4(*reinterpret_cast<device const float4 *>(q_base + h * 256u + d));
-        *reinterpret_cast<threadgroup float4 *>(O_tile + h * 256u + d) = float4(0.0f);
     }
     if (tid < 8u) {
         m_sh[tid] = -INFINITY;
@@ -1147,10 +1190,12 @@ kernel void qsa_decode_flash_attention_gqa8_split(
             float prob = (sm_j < rem) ? fast::exp(score - m_new) : 0.0f;
             float l_tile = qsa_half16_sum(prob);
             P_tile[idx] = half(prob);
+            if (sm_j < 8u) {
+                D_alpha[sm_h * 8u + sm_j] = (sm_j == sm_h) ? alpha : 0.0f;
+            }
             if (sm_j == 0u) {
                 m_sh[sm_h] = m_new;
                 l_sh[sm_h] = fma(l_sh[sm_h], alpha, l_tile);
-                alpha_sh[sm_h] = alpha;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1171,44 +1216,38 @@ kernel void qsa_decode_flash_attention_gqa8_split(
         simdgroup_half8x8 pm0, pm1;
         simdgroup_load(pm0, P_tile + 0u, 16u);
         simdgroup_load(pm1, P_tile + 8u, 16u);
+        simdgroup_float8x8 da;
+        simdgroup_load(da, D_alpha, 8u);
 
         #pragma unroll
-        for (uint d_blk = 0u; d_blk < 256u; d_blk += 64u) {
-            simdgroup_float8x8 pv0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            simdgroup_float8x8 pv1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            simdgroup_half8x8 v00, v01, v10, v11;
-            simdgroup_load(v00, KV_tile + 0u * 264u + d_blk + sg * 16u + 0u, 264u);
-            simdgroup_load(v01, KV_tile + 0u * 264u + d_blk + sg * 16u + 8u, 264u);
-            simdgroup_load(v10, KV_tile + 8u * 264u + d_blk + sg * 16u + 0u, 264u);
-            simdgroup_load(v11, KV_tile + 8u * 264u + d_blk + sg * 16u + 8u, 264u);
-            simdgroup_multiply_accumulate(pv0, pm0, v00, pv0);
-            simdgroup_multiply_accumulate(pv0, pm1, v10, pv0);
-            simdgroup_multiply_accumulate(pv1, pm0, v01, pv1);
-            simdgroup_multiply_accumulate(pv1, pm1, v11, pv1);
-            simdgroup_store(pv0, tmp_buf + sg * 16u + 0u, 64u);
-            simdgroup_store(pv1, tmp_buf + sg * 16u + 8u, 64u);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            uint oh = tid >> 4;
-            uint oc = (tid & 15u) * 4u;
-            float al = alpha_sh[oh];
-            threadgroup float4 *od = reinterpret_cast<threadgroup float4 *>(O_tile + oh * 256u + d_blk + oc);
-            float4 pv = *reinterpret_cast<threadgroup const float4 *>(tmp_buf + oh * 64u + oc);
-            *od = fma(*od, al, pv);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c = 0u; c < 8u; ++c) {
+            simdgroup_float8x8 scaled;
+            simdgroup_multiply(scaled, da, o_acc[c]);
+            simdgroup_half8x8 v0, v1;
+            simdgroup_load(v0, KV_tile + 0u * 264u + sg_d + c * 8u, 264u);
+            simdgroup_load(v1, KV_tile + 8u * 264u + sg_d + c * 8u, 264u);
+            simdgroup_multiply_accumulate(scaled, pm0, v0, scaled);
+            simdgroup_multiply_accumulate(o_acc[c], pm1, v1, scaled);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (tid < 8u) {
         split_ml[ml_base + tid] = float2(m_sh[tid], l_sh[tid]);
     }
+    const uint out_s = tid >> 5;
+    const uint out_l = tid & 31u;
+    const uint out_h = out_l >> 2;
+    const uint out_c4 = (out_l & 3u) * 4u;
     #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        uint f4 = i * 128u + tid;
-        uint h = f4 >> 6;
-        uint d = (f4 & 63u) * 4u;
-        *reinterpret_cast<device float4 *>(split_o + o_base + h * 256u + d) =
-            *reinterpret_cast<threadgroup const float4 *>(O_tile + h * 256u + d);
+    for (uint c2 = 0u; c2 < 4u; ++c2) {
+        simdgroup_store(o_acc[c2 * 2u + 0u], tmp_buf + sg * 128u + 0u, 16u);
+        simdgroup_store(o_acc[c2 * 2u + 1u], tmp_buf + sg * 128u + 8u, 16u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint d = out_s * 64u + c2 * 16u + out_c4;
+        *reinterpret_cast<device float4 *>(split_o + o_base + out_h * 256u + d) =
+            *reinterpret_cast<threadgroup const float4 *>(tmp_buf + out_s * 128u + out_h * 16u + out_c4);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

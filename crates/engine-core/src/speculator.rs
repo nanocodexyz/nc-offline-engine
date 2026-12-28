@@ -7,7 +7,11 @@ pub const DEFAULT_SUFFIX_CAPACITY: u32 = 4096;
 const MAX_POSITIONS_PER_GRAM: usize = 16;
 const INITIAL_EMA_BPS: u32 = 5_000;
 const INITIAL_HORIZON: u32 = MAX_DRAFT_TOKENS;
-const MIN_PLD_MATCH_TOKENS: usize = 2;
+const MIN_PLD_MATCH_TOKENS: usize = 4;
+const PLD_BREAKEVEN_ACCEPTED: u32 = 3;
+const PLD_COOLDOWN_BASE_STEPS: u32 = 8;
+const PLD_COOLDOWN_MID_STEPS: u32 = 32;
+const PLD_COOLDOWN_MAX_STEPS: u32 = 128;
 const DFLASH_BREAKEVEN_ACCEPTED: u32 = 4;
 const DFLASH_COOLDOWN_BASE_STEPS: u32 = 16;
 const DFLASH_COOLDOWN_MID_STEPS: u32 = 64;
@@ -18,7 +22,6 @@ pub struct SuffixCache {
     capacity: u32,
     base_offset: u64,
     tokens: Vec<u32>,
-    index_3: BTreeMap<u64, Vec<u64>>,
     index_4: BTreeMap<u64, Vec<u64>>,
 }
 
@@ -32,7 +35,6 @@ impl SuffixCache {
             capacity,
             base_offset: 0,
             tokens: Vec::with_capacity(cap),
-            index_3: BTreeMap::new(),
             index_4: BTreeMap::new(),
         };
         assert!(cache.tokens.is_empty());
@@ -63,14 +65,6 @@ impl SuffixCache {
         }
         self.tokens.push(token);
         let len = self.tokens.len();
-        if len >= 3 {
-            let start = len - 3;
-            let key = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &self.tokens[start..len]);
-            let logical_pos = self
-                .base_offset
-                .saturating_add(u64::try_from(start).unwrap_or(0));
-            Self::insert_pos(&mut self.index_3, key, logical_pos);
-        }
         if len >= 4 {
             let start = len - 4;
             let key = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &self.tokens[start..len]);
@@ -93,19 +87,11 @@ impl SuffixCache {
     pub fn draft_pld(&self, history: &[u32], max_draft: u32) -> Vec<u32> {
         let limit = usize::try_from(max_draft.min(MAX_DRAFT_TOKENS)).unwrap_or(0);
         assert!(limit <= usize::try_from(MAX_DRAFT_TOKENS).unwrap_or(7));
-        if limit == 0 || history.len() < 3 || self.tokens.len() < 4 {
+        if limit == 0 || history.len() < 4 || self.tokens.len() < 5 {
             return Vec::new();
         }
-        if history.len() >= 4 {
-            let gram4 = &history[history.len() - 4..];
-            let draft = self.lookup_gram(&self.index_4, gram4, limit);
-            if !draft.is_empty() {
-                assert!(draft.len() <= limit);
-                return draft;
-            }
-        }
-        let gram3 = &history[history.len() - 3..];
-        let draft = self.lookup_gram(&self.index_3, gram3, limit);
+        let gram4 = &history[history.len() - 4..];
+        let draft = self.lookup_gram(&self.index_4, gram4, limit);
         assert!(draft.len() <= limit);
         draft
     }
@@ -163,10 +149,6 @@ impl SuffixCache {
 
     fn prune_index_before(&mut self, cutoff: u64) {
         assert!(self.capacity >= 16);
-        self.index_3.retain(|_, list| {
-            list.retain(|pos| *pos >= cutoff);
-            !list.is_empty()
-        });
         self.index_4.retain(|_, list| {
             list.retain(|pos| *pos >= cutoff);
             !list.is_empty()
@@ -204,6 +186,9 @@ pub struct SpecLaneState {
     pub current_horizon: u32,
     pub cooldown_steps: u32,
     pub low_accept_streak: u32,
+    pub pld_cooldown_steps: u32,
+    pub pld_low_streak: u32,
+    pub last_was_pld: bool,
     pub total_drafted: u64,
     pub total_accepted: u64,
     pub pld_hits: u64,
@@ -240,6 +225,9 @@ impl SpecController {
             current_horizon: INITIAL_HORIZON,
             cooldown_steps: 0,
             low_accept_streak: 0,
+            pld_cooldown_steps: 0,
+            pld_low_streak: 0,
+            last_was_pld: false,
             total_drafted: 0,
             total_accepted: 0,
             pld_hits: 0,
@@ -284,18 +272,8 @@ impl SpecController {
                 horizon: 0,
             };
         }
-        let pld_tokens = cache.draft_pld(history, max_draft);
-        if pld_tokens.len() >= MIN_PLD_MATCH_TOKENS {
-            let horizon = u32::try_from(pld_tokens.len()).unwrap_or(MAX_DRAFT_TOKENS);
-            if let Some(lane) = self.lanes.get_mut(&req_id) {
-                lane.pld_hits = lane.pld_hits.saturating_add(1);
-            }
-            assert!(horizon <= max_draft);
-            return DraftPlan {
-                strategy: DraftStrategy::Pld,
-                draft_tokens: pld_tokens,
-                horizon,
-            };
+        if let Some(plan) = self.try_plan_pld(req_id, cache, history, max_draft) {
+            return plan;
         }
         if self.dflash_enabled {
             if let Some(lane) = self.lanes.get_mut(&req_id)
@@ -315,6 +293,7 @@ impl SpecController {
             let horizon = base_horizon.clamp(1, max_draft);
             if let Some(lane) = self.lanes.get_mut(&req_id) {
                 lane.dflash_calls = lane.dflash_calls.saturating_add(1);
+                lane.last_was_pld = false;
             }
             assert!(horizon <= max_draft);
             return DraftPlan {
@@ -329,6 +308,43 @@ impl SpecController {
             draft_tokens: Vec::new(),
             horizon: 0,
         }
+    }
+
+    fn try_plan_pld(
+        &mut self,
+        req_id: RequestId,
+        cache: &SuffixCache,
+        history: &[u32],
+        max_draft: u32,
+    ) -> Option<DraftPlan> {
+        assert!(req_id.0 > 0);
+        let cooling = self.lanes.get_mut(&req_id).is_some_and(|lane| {
+            lane.last_was_pld = false;
+            if lane.pld_cooldown_steps > 0 {
+                lane.pld_cooldown_steps -= 1;
+                true
+            } else {
+                false
+            }
+        });
+        if cooling {
+            return None;
+        }
+        let pld_tokens = cache.draft_pld(history, max_draft);
+        if pld_tokens.len() < MIN_PLD_MATCH_TOKENS {
+            return None;
+        }
+        let horizon = u32::try_from(pld_tokens.len()).unwrap_or(MAX_DRAFT_TOKENS);
+        if let Some(lane) = self.lanes.get_mut(&req_id) {
+            lane.pld_hits = lane.pld_hits.saturating_add(1);
+            lane.last_was_pld = true;
+        }
+        assert!(horizon <= max_draft);
+        Some(DraftPlan {
+            strategy: DraftStrategy::Pld,
+            draft_tokens: pld_tokens,
+            horizon,
+        })
     }
 
     pub fn verify_and_update(
@@ -381,7 +397,16 @@ impl SpecController {
             lane.total_accepted = lane.total_accepted.saturating_add(u64::from(accepted));
             lane.ema_accept_bps = (lane.ema_accept_bps.saturating_mul(3) + sample_bps) / 4;
             lane.current_horizon = Self::horizon_for_bps(lane.ema_accept_bps);
-            if draft_len == MAX_DRAFT_TOKENS {
+            if lane.last_was_pld {
+                lane.last_was_pld = false;
+                if accepted >= PLD_BREAKEVEN_ACCEPTED {
+                    lane.pld_low_streak = 0;
+                    lane.pld_cooldown_steps = 0;
+                } else {
+                    lane.pld_low_streak = lane.pld_low_streak.saturating_add(1).min(3);
+                    lane.pld_cooldown_steps = Self::pld_cooldown_for_streak(lane.pld_low_streak);
+                }
+            } else if draft_len == MAX_DRAFT_TOKENS {
                 if accepted >= DFLASH_BREAKEVEN_ACCEPTED {
                     lane.low_accept_streak = 0;
                     lane.cooldown_steps = 0;
@@ -391,6 +416,18 @@ impl SpecController {
                 }
             }
         }
+    }
+
+    fn pld_cooldown_for_streak(streak: u32) -> u32 {
+        assert!(streak >= 1);
+        let steps = match streak {
+            1 => PLD_COOLDOWN_BASE_STEPS,
+            2 => PLD_COOLDOWN_MID_STEPS,
+            _ => PLD_COOLDOWN_MAX_STEPS,
+        };
+        assert!(steps >= PLD_COOLDOWN_BASE_STEPS);
+        assert!(steps <= PLD_COOLDOWN_MAX_STEPS);
+        steps
     }
 
     fn cooldown_for_streak(streak: u32) -> u32 {

@@ -274,6 +274,7 @@ fn submit_to_worker(
             submit: Box::new(prepared.submit),
             thinking: prepared.thinking,
             stop_sequences: prepared.stop_sequences,
+            meta: prepared.meta,
             stream_tx,
         })
         .is_err()

@@ -185,9 +185,14 @@ private:
     std::vector<void *> metal_buffers_; // retained id<MTLBuffer>
 
     int ple_fd_ = -1;
-    const uint8_t *ple_mmap_ = nullptr;
-    uint64_t ple_mmap_size_ = 0;
-    const uint8_t *ple_table_ptr_ = nullptr;
+    uint64_t ple_file_size_ = 0;
+    uint64_t ple_table_off_ = 0;
+    bool ple_ready_ = false;
+    struct PleCacheSlot {
+        uint64_t row_idx = UINT64_MAX;
+        uint8_t data[72] = {};
+    };
+    mutable std::vector<PleCacheSlot> ple_cache_;
 
     void *cache_mmap_ = nullptr;
     uint64_t cache_mmap_size_ = 0;

@@ -888,6 +888,86 @@ fn ssd_prefix_save_emits_pending_checkpoint_at_256_plus() -> Result<(), CoreErro
 }
 
 #[test]
+fn scheduler_decode_checkpoints_reuse_assistant_tokens_on_followup() -> Result<(), CoreError> {
+    let mut cfg = test_config();
+    cfg.max_kv_pages = 64;
+    cfg.max_state_slots = 8;
+    cfg.prefill_chunk_tokens = 128;
+    cfg.metal_budget_bytes = 5_000_000;
+    let mut sched = Scheduler::new(
+        cfg,
+        AnePolicyConfig::default(),
+        false,
+        CanaryFlags::none(),
+        0,
+    )?;
+    let prompt1 = make_prompt(91, 60);
+    let _ = sched.submit_request(make_submit(prompt1.clone(), 40), 10)?;
+    let mut now = 10u64;
+    let mut emitted = Vec::new();
+    let mut completed = false;
+    for step in 0..80u32 {
+        now += 10;
+        match sched.next_action(now) {
+            SchedulerAction::RunPrefill(plan) => {
+                let tok = 5000 + step;
+                let ev = sched.apply_prefill_result(
+                    plan.request_id,
+                    PrefillResult {
+                        next_token: tok,
+                        ane_used: false,
+                        ane_faulted: false,
+                        gpu_us: 100,
+                        ane_us: 0,
+                    },
+                    now,
+                )?;
+                for e in ev {
+                    if let RequestEvent::Token { token, .. } = e {
+                        emitted.push(token);
+                    }
+                    if matches!(e, RequestEvent::Completed { .. }) {
+                        completed = true;
+                    }
+                }
+            }
+            SchedulerAction::RunDecodeBatch(batch) => {
+                let tok = 6000 + step;
+                let lanes = batch
+                    .lanes
+                    .iter()
+                    .map(|l| DecodeLaneResult {
+                        request_id: l.request_id,
+                        draft_len: 0,
+                        accepted_count: 0,
+                        emitted_tokens: vec![tok],
+                    })
+                    .collect();
+                let ev = sched.apply_decode_result(DecodeBatchResult { lanes, gpu_us: 50 }, now)?;
+                for e in ev {
+                    if let RequestEvent::Token { token, .. } = e {
+                        emitted.push(token);
+                    }
+                    if matches!(e, RequestEvent::Completed { .. }) {
+                        completed = true;
+                    }
+                }
+            }
+            SchedulerAction::Idle if completed => break,
+            _ => {}
+        }
+    }
+    assert!(completed);
+    assert_eq!(emitted.len(), 40);
+    let mut followup = prompt1;
+    followup.extend_from_slice(&emitted);
+    followup.extend_from_slice(&[9001, 9002, 9003]);
+    assert_eq!(sched.find_ram_prefix_match_len(&followup), 96);
+    assert_clean_invariants(&sched);
+    Ok(())
+}
+
+#[test]
 fn prefix_hints_checkpoint_before_dynamic_suffix() -> Result<(), CoreError> {
     let mut cfg = test_config();
     cfg.max_kv_pages = 128;
@@ -944,8 +1024,8 @@ fn prefix_hints_checkpoint_before_dynamic_suffix() -> Result<(), CoreError> {
     let (_, last_start3, last_len3) = drive_recording_last_prefill(&mut sched, now2 + 10)?;
     let prefill_delta = sched.snapshot_invariants().total_prefill_tokens - prefill_before;
     assert_eq!(prefill_delta, 156);
-    assert_eq!(last_start3, 1472);
-    assert_eq!(last_len3, 28);
+    assert_eq!(last_start3, 1440);
+    assert_eq!(last_len3, 60);
     assert_clean_invariants(&sched);
     Ok(())
 }

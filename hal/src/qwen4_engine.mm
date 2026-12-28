@@ -3302,9 +3302,11 @@ q4_status_t Qwen4Engine::prefill(const q4_prefill_req_t &req, q4_prefill_out_t *
             ld.accepted = tile_n;
             std::memcpy([impl_->buf_lanes contents], &ld, sizeof(ld));
 
-            // Gather PLE n-gram rows on CPU from mmap'd shard 2 directly into shared Metal buffer
+            // Gather PLE n-gram rows on CPU from shard 2 directly into shared Metal buffer
+            const auto t_ple0 = Clock::now();
             impl_->store.gather_ple_fp16(req.tokens + processed, tile_n, prev2, prev1,
                                          static_cast<uint16_t *>([impl_->buf_ple_fp16 contents]));
+            const double ple_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ple0).count();
             if (tile_n >= 2u) {
                 prev2 = req.tokens[processed + tile_n - 2u];
                 prev1 = req.tokens[processed + tile_n - 1u];
@@ -3349,8 +3351,15 @@ q4_status_t Qwen4Engine::prefill(const q4_prefill_req_t &req, q4_prefill_out_t *
                 }
 
                 [enc endEncoding];
+                const auto t_gpu0 = Clock::now();
                 [cb commit];
                 [cb waitUntilCompleted];
+                const double gpu_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_gpu0).count();
+                if (impl_->profile_enabled) {
+                    fprintf(stderr, "[Q4_PF_TILE] pos=%u n=%u ple=%.2fms gpu=%.2fms gpu_hw=%.2fms\n",
+                            tile_pos, tile_n, ple_ms, gpu_wall_ms,
+                            ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0);
+                }
                 if ([cb status] == MTLCommandBufferStatusError) {
                     err = "Metal prefill command buffer failed: " +
                           std::string([[[cb error] localizedDescription] UTF8String]);
