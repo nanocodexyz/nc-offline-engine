@@ -2853,8 +2853,140 @@ bool GgufStore::dequant_to_f32(const TensorView &tv, float *dst, std::string &er
     }
 }
 
+void GgufStore::gather_ple_raw(const uint32_t *tokens, uint32_t n_tokens,
+                               uint32_t prev_tok_2, uint32_t prev_tok_1, uint8_t *dst_raw) const {
+    if (!tokens || !dst_raw || n_tokens == 0) return;
+    constexpr uint64_t kTokBytes = 16ULL * 72ULL;
+    if (!ple_ready_ || ple_fd_ < 0 || dims_.ple.row_bytes != 72ULL) {
+        std::memset(dst_raw, 0, static_cast<size_t>(n_tokens) * kTokBytes);
+        return;
+    }
+
+    const PleConfig &ple = dims_.ple;
+    const uint32_t eos = ple.eos_token_id;
+    const uint64_t m0 = ple.multipliers[0];
+    const uint64_t m1 = ple.multipliers[1];
+    const uint64_t m2 = ple.multipliers[2];
+    const uint64_t row_bytes = ple.row_bytes; // 72 bytes
+
+    struct PendingLookup {
+        uint32_t tok_idx;
+        uint32_t head_idx;
+        uint64_t row_idx;
+    };
+    std::vector<PendingLookup> pending;
+    std::vector<uint64_t> miss_rows;
+    const size_t total_lookups = static_cast<size_t>(n_tokens) * 16ULL;
+    pending.reserve(total_lookups / 2u + 16u);
+    miss_rows.reserve(total_lookups / 2u + 16u);
+
+    {
+        std::lock_guard<std::mutex> lk(ple_mu_);
+        const uint64_t cache_mask = ple_cache_.size() - 1ULL;
+        const PleCacheSlot *cptr = ple_cache_.data();
+
+        auto probe_head = [&](uint32_t m, uint32_t h, uint64_t row, uint8_t *out72) {
+            if (row >= ple.table_rows) {
+                std::memset(out72, 0, 72u);
+                return;
+            }
+            const uint64_t slot = (row * 11400714819323198485ULL >> 46) & cache_mask;
+            if (cptr[slot].row_idx == row) {
+                std::memcpy(out72, cptr[slot].data, 72u);
+                return;
+            }
+            pending.push_back(PendingLookup{m, h, row});
+            miss_rows.push_back(row);
+        };
+
+        for (uint32_t m = 0; m < n_tokens; ++m) {
+            const uint32_t raw_t0 = tokens[m];
+            const uint32_t raw_p1 = (m == 0) ? prev_tok_1 : tokens[m - 1];
+            const uint32_t raw_p2 = (m == 0) ? prev_tok_2 : ((m == 1) ? prev_tok_1 : tokens[m - 2]);
+
+            const uint64_t t0 = raw_t0;
+            const bool cut1 = (raw_p1 == eos || raw_p1 == 0xFFFFFFFFu);
+            const uint64_t t1 = cut1 ? eos : raw_p1;
+            const bool cut2 = cut1 || (raw_p2 == eos || raw_p2 == 0xFFFFFFFFu);
+            const uint64_t t2 = cut2 ? eos : raw_p2;
+
+            uint8_t *tok_dst = dst_raw + static_cast<uint64_t>(m) * kTokBytes;
+            uint64_t mixed = (t0 * m0) ^ (t1 * m1);
+            for (uint32_t j = 0; j < 8; ++j) {
+                const uint64_t row = ple.head_offsets[j] + (mixed % ple.head_vocab_sizes[j]);
+                probe_head(m, j, row, tok_dst + j * 72u);
+            }
+            mixed ^= (t2 * m2);
+            for (uint32_t j = 0; j < 8; ++j) {
+                const uint32_t h = 8 + j;
+                const uint64_t row = ple.head_offsets[h] + (mixed % ple.head_vocab_sizes[h]);
+                probe_head(m, h, row, tok_dst + h * 72u);
+            }
+        }
+    }
+
+    if (miss_rows.empty()) return;
+
+    std::sort(miss_rows.begin(), miss_rows.end());
+    miss_rows.erase(std::unique(miss_rows.begin(), miss_rows.end()), miss_rows.end());
+    const size_t n_miss = miss_rows.size();
+    std::vector<uint8_t> raw_buf(n_miss * 72ULL, 0);
+    const int fd = ple_fd_;
+    const uint64_t base_off = ple_table_off_;
+    const uint64_t *mptr = miss_rows.data();
+    uint8_t *rptr = raw_buf.data();
+
+    if (n_miss >= 2u) {
+        const size_t n_workers = std::min<size_t>(64u, n_miss);
+        dispatch_apply(n_workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+            const size_t lo = (w * n_miss) / n_workers;
+            const size_t hi = ((w + 1u) * n_miss) / n_workers;
+            for (size_t i = lo; i < hi; ++i) {
+                const off_t off = static_cast<off_t>(base_off + mptr[i] * row_bytes);
+                ssize_t got = ::pread(fd, rptr + i * 72ULL, 72u, off);
+                if (got != 72) std::memset(rptr + i * 72ULL, 0, 72u);
+            }
+        });
+    } else {
+        const off_t off = static_cast<off_t>(base_off + mptr[0] * row_bytes);
+        ssize_t got = ::pread(fd, rptr, 72u, off);
+        if (got != 72) std::memset(rptr, 0, 72u);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(ple_mu_);
+        const uint64_t cache_mask = ple_cache_.size() - 1ULL;
+        for (size_t i = 0; i < n_miss; ++i) {
+            const uint64_t row = mptr[i];
+            const uint64_t slot = (row * 11400714819323198485ULL >> 46) & cache_mask;
+            ple_cache_[slot].row_idx = row;
+            std::memcpy(ple_cache_[slot].data, rptr + i * 72ULL, 72u);
+        }
+    }
+
+    const size_t n_pend = pending.size();
+    const PendingLookup *pptr = pending.data();
+    auto finish_item = [&](size_t idx) {
+        const PendingLookup &pl = pptr[idx];
+        uint8_t *out72 = dst_raw + static_cast<uint64_t>(pl.tok_idx) * kTokBytes + pl.head_idx * 72u;
+        const uint64_t *it = std::lower_bound(mptr, mptr + n_miss, pl.row_idx);
+        std::memcpy(out72, rptr + static_cast<size_t>(it - mptr) * 72ULL, 72u);
+    };
+    if (n_pend >= 1024u) {
+        const size_t n_workers = 8u;
+        dispatch_apply(n_workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+            const size_t lo = (w * n_pend) / n_workers;
+            const size_t hi = ((w + 1u) * n_pend) / n_workers;
+            for (size_t i = lo; i < hi; ++i) finish_item(i);
+        });
+    } else {
+        for (size_t i = 0; i < n_pend; ++i) finish_item(i);
+    }
+}
+
 void GgufStore::gather_ple_fp16(const uint32_t *tokens, uint32_t n_tokens,
                                 uint32_t prev_tok_2, uint32_t prev_tok_1, uint16_t *dst_fp16) const {
+    std::lock_guard<std::mutex> lk(ple_mu_);
     if (!tokens || !dst_fp16 || n_tokens == 0) return;
     if (!ple_ready_ || ple_fd_ < 0 || dims_.ple.row_bytes != 72ULL) {
         std::memset(dst_fp16, 0, static_cast<size_t>(n_tokens) * 2048ULL * sizeof(uint16_t));

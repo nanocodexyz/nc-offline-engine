@@ -415,6 +415,9 @@ q4_status_t q4_hal_prefill(q4_hal_t *hal, const q4_prefill_req_t *req, q4_prefil
     if (tokens_contain_ascii(req->tokens, req->n_tokens, "slow_stream")) {
         slot->slow_mode = 1u;
     }
+    if (req->checkpoint_offset > 0u && req->checkpoint_slot_id < hal->max_state_slots) {
+        hal->slots[req->checkpoint_slot_id] = *slot;
+    }
     if (req->want_logits) {
         build_slot_script(slot, req);
         out->next_token = next_script_token(slot);

@@ -365,7 +365,25 @@ impl Sim<'_> {
                         format!("req={} {detail}", plan.request_id.0),
                     )
                 })?;
-            self.device.run(plan.slot_id, &plan.kv_pages, &plan.tokens)
+            if let Some(cp) = plan.inline_checkpoint {
+                let off = usize::try_from(cp.token_offset).unwrap_or(usize::MAX);
+                if off == 0 || off >= plan.tokens.len() {
+                    Err(format!(
+                        "invalid inline checkpoint offset {off} for chunk len {}",
+                        plan.tokens.len()
+                    ))
+                } else {
+                    self.device
+                        .run(plan.slot_id, &plan.kv_pages, &plan.tokens[..off])
+                        .and_then(|()| {
+                            self.device.copy_slot(plan.slot_id, cp.slot_id);
+                            self.device
+                                .run(plan.slot_id, &plan.kv_pages, &plan.tokens[off..])
+                        })
+                }
+            } else {
+                self.device.run(plan.slot_id, &plan.kv_pages, &plan.tokens)
+            }
         };
         ran.map_err(|detail| self.fail("prefill_write_error", detail))?;
         let delay = self.rng.range_u64(3, 25);

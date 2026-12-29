@@ -61,6 +61,12 @@ kernel void gdn_conv_silu(
         h0 = h1;
         h1 = h2;
         h2 = x;
+        if (p.commit_direct && p.cp_offset > 0u && lane_idx == 0u && (t + 1u) == p.cp_offset) {
+            const ulong cp_off = (ulong(p.cp_slot_id) * Q4_GDN_LAYERS + p.layer_gdn_idx) * (3u * Q4_GDN_CONV_DIM);
+            conv_state[cp_off + 0u * Q4_GDN_CONV_DIM + c] = q4_f32_to_bf16(h0);
+            conv_state[cp_off + 1u * Q4_GDN_CONV_DIM + c] = q4_f32_to_bf16(h1);
+            conv_state[cp_off + 2u * Q4_GDN_CONV_DIM + c] = q4_f32_to_bf16(h2);
+        }
     }
 
     if (p.commit_direct) {
@@ -517,6 +523,17 @@ kernel void gdn_prefill_recurrence(
 
             if (col_grp == 0u) {
                 out_hidden[ulong(ld.row_offset + t0 + dt) * 4096u + vh * 128u + val_row] = y_part;
+            }
+            if (p.cp_offset > 0u && (t0 + dt + 1u) == p.cp_offset) {
+                const ulong cp_head = ((ulong(p.cp_slot_id) * Q4_GDN_LAYERS + p.layer_gdn_idx) * Q4_GDN_V_HEADS + vh)
+                                      * (Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM);
+                device ushort *CP_row = ssm_state + cp_head + ulong(val_row) * Q4_GDN_HEAD_DIM + j0;
+                #pragma unroll
+                for (uint c = 0u; c < 8u; ++c) {
+                    *reinterpret_cast<device ushort4 *>(CP_row + c * 4u) = ushort4(
+                        q4_f32_to_bf16(s[c].x), q4_f32_to_bf16(s[c].y),
+                        q4_f32_to_bf16(s[c].z), q4_f32_to_bf16(s[c].w));
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

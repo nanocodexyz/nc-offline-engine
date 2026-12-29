@@ -48,6 +48,14 @@ pub enum HalOp {
     RestoreWeights,
 }
 
+/// Mid-chunk recurrent-state snapshot captured inside a single prefill forward pass, avoiding
+/// a separate tail prefill pass solely to save a 32-token-aligned checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineCheckpoint {
+    pub slot_id: SlotId,
+    pub token_offset: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrefillPlan {
     pub request_id: RequestId,
@@ -64,6 +72,8 @@ pub struct PrefillPlan {
     pub prev_token_1: u32,
     pub prev_token_2: u32,
     pub sampling: SamplingParams,
+    /// Optional inline checkpoint to snapshot after `token_offset` tokens of this chunk.
+    pub inline_checkpoint: Option<InlineCheckpoint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -229,6 +239,7 @@ struct ActiveLane {
     prefix_hints: Vec<u32>,
     kv_pos: u32,
     in_flight_chunk_len: u32,
+    in_flight_inline_cp: Option<(SlotId, u64, u32)>,
     bypassed: u32,
     resumed_after: Option<u32>,
     decode_cp_key: Option<(u64, u32)>,
@@ -387,6 +398,11 @@ impl Scheduler {
             return Err(CoreError::UnknownRequest);
         };
         let slot_id = lane.slot_id;
+        if let Some((cp_slot, cp_hash, cp_pos)) = lane.in_flight_inline_cp
+            && self.gdn_bank.find_checkpoint(cp_hash, cp_pos) == Some(cp_slot)
+        {
+            let _ = self.free_state_slot_governed(cp_slot, now_ms);
+        }
         self.cancel_pending_copies_for_slot(slot_id, now_ms);
         self.release_lane_resources(&lane, now_ms)?;
         self.record_terminal_phase(id, RequestPhase::Aborted);
@@ -1082,6 +1098,7 @@ impl Scheduler {
             prefix_hints,
             kv_pos: matched_tokens,
             in_flight_chunk_len: 0,
+            in_flight_inline_cp: None,
             bypassed: 0,
             resumed_after: queued.resumed_after,
             decode_cp_key: None,
@@ -1223,14 +1240,15 @@ impl Scheduler {
     }
 
     fn build_prefill_plan(&mut self, lane_idx: usize, now_ms: u64) -> Option<PrefillPlan> {
-        let (start_pos, end_pos, prompt_len) = {
+        let (start_pos, end_pos, prompt_len, inline_cp_pos) = {
             let lane = self.lanes[lane_idx].as_ref()?;
             let RequestPhase::Prefilling { prompt_cursor } = lane.phase else {
                 return None;
             };
             let prompt_len = u32::try_from(lane.prompt_tokens.len()).unwrap_or(u32::MAX);
-            let end_pos = self.compute_prefill_end_pos(lane, prompt_cursor, prompt_len);
-            (prompt_cursor, end_pos, prompt_len)
+            let (end_pos, inline_cp_pos) =
+                self.compute_prefill_end_pos(lane, prompt_cursor, prompt_len);
+            (prompt_cursor, end_pos, prompt_len, inline_cp_pos)
         };
         let needed_pages = self.config.pages_for_tokens(end_pos);
         if self
@@ -1241,7 +1259,13 @@ impl Scheduler {
         }
         let chunk_len = end_pos - start_pos;
         assert!(chunk_len > 0);
-        let use_ane = self.ane_policy.should_use_ane(chunk_len, now_ms);
+        let inline_checkpoint = inline_cp_pos
+            .and_then(|cp_pos| self.reserve_inline_checkpoint(lane_idx, start_pos, cp_pos, now_ms));
+        let use_ane = if inline_checkpoint.is_some() {
+            false
+        } else {
+            self.ane_policy.should_use_ane(chunk_len, now_ms)
+        };
         let lane = self.lanes[lane_idx].as_mut()?;
         lane.in_flight_chunk_len = chunk_len;
         let start_u = usize::try_from(start_pos).unwrap_or(0);
@@ -1270,6 +1294,54 @@ impl Scheduler {
             prev_token_1,
             prev_token_2,
             sampling: lane.sampling,
+            inline_checkpoint,
+        })
+    }
+
+    fn reserve_inline_checkpoint(
+        &mut self,
+        lane_idx: usize,
+        start_pos: u32,
+        cp_pos: u32,
+        now_ms: u64,
+    ) -> Option<InlineCheckpoint> {
+        if cp_pos <= start_pos
+            || cp_pos < KV_PAGE_TOKENS
+            || !cp_pos.is_multiple_of(KV_PAGE_TOKENS)
+            || !self.can_save_checkpoint()
+        {
+            return None;
+        }
+        let (prefix_hash, previous) = {
+            let lane = self.lanes[lane_idx].as_ref()?;
+            let cp_u = usize::try_from(cp_pos).ok()?;
+            let hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &lane.prompt_tokens[..cp_u]);
+            (hash, lane.prefill_cp_key)
+        };
+        if let Some(existing) = self.gdn_bank.find_checkpoint(prefix_hash, cp_pos) {
+            let _ = self.gdn_bank.touch_checkpoint(existing, now_ms);
+            return None;
+        }
+        if self.state_slot_needs_eviction() {
+            self.retire_own_checkpoint(previous, now_ms);
+        }
+        let cp_slot = self
+            .alloc_state_slot_governed(now_ms, Eviction::SpareQueued)
+            .ok()?;
+        if self
+            .gdn_bank
+            .save_checkpoint(cp_slot, prefix_hash, cp_pos, now_ms)
+            .is_err()
+        {
+            let _ = self.free_state_slot_governed(cp_slot, now_ms);
+            return None;
+        }
+        if let Some(lane) = self.lanes[lane_idx].as_mut() {
+            lane.in_flight_inline_cp = Some((cp_slot, prefix_hash, cp_pos));
+        }
+        Some(InlineCheckpoint {
+            slot_id: cp_slot,
+            token_offset: cp_pos - start_pos,
         })
     }
 
@@ -1502,7 +1574,7 @@ impl Scheduler {
         now_ms: u64,
         events: &mut Vec<RequestEvent>,
     ) -> Result<(u32, u32, Option<FinishReason>), CoreError> {
-        let (req_id, new_cursor, prompt_len, slot_id) = {
+        let (req_id, new_cursor, prompt_len, slot_id, inline_cp) = {
             let Some(lane) = self.lanes[lane_idx].as_mut() else {
                 return Err(CoreError::UnknownRequest);
             };
@@ -1511,12 +1583,19 @@ impl Scheduler {
             };
             let chunk = lane.in_flight_chunk_len;
             lane.in_flight_chunk_len = 0;
+            let inline_cp = lane.in_flight_inline_cp.take();
             let next_cursor = prompt_cursor.saturating_add(chunk);
             let prompt_len = u32::try_from(lane.prompt_tokens.len()).unwrap_or(u32::MAX);
             assert!(next_cursor <= prompt_len);
             lane.kv_pos = next_cursor;
             self.total_prefill_tokens = self.total_prefill_tokens.saturating_add(u64::from(chunk));
-            (lane.request_id, next_cursor, prompt_len, lane.slot_id)
+            (
+                lane.request_id,
+                next_cursor,
+                prompt_len,
+                lane.slot_id,
+                inline_cp,
+            )
         };
         self.adopt_cached_pages(lane_idx, new_cursor, now_ms);
         if let Some(lane) = self.lanes[lane_idx].as_ref() {
@@ -1526,6 +1605,26 @@ impl Scheduler {
                 &lane.kv_pages,
                 now_ms,
             )?;
+        }
+        if let Some((cp_slot, cp_hash, cp_pos)) = inline_cp {
+            self.admission_recheck = true;
+            if let Some(lane) = self.lanes[lane_idx].as_mut() {
+                let durable = lane.prefix_hints.contains(&cp_pos);
+                lane.prefill_cp_key = (!durable).then_some((cp_hash, cp_pos));
+            }
+            if cp_pos >= MIN_SSD_PREFIX_TOKENS
+                && let Some(lane) = self.lanes[lane_idx].as_ref()
+            {
+                let n_pages = usize::try_from(cp_pos / KV_PAGE_TOKENS).unwrap_or(0);
+                if lane.kv_pages.len() >= n_pages {
+                    self.pending_ssd_save = Some(PendingSsdSave {
+                        prefix_hash: cp_hash,
+                        slot_id: cp_slot,
+                        kv_pages: lane.kv_pages[..n_pages].to_vec(),
+                        token_len: cp_pos,
+                    });
+                }
+            }
         }
         if new_cursor < prompt_len {
             self.maybe_save_prefix_checkpoint(lane_idx, slot_id, new_cursor, now_ms);
@@ -1585,12 +1684,13 @@ impl Scheduler {
         lane: &ActiveLane,
         prompt_cursor: u32,
         prompt_len: u32,
-    ) -> u32 {
+    ) -> (u32, Option<u32>) {
         assert!(prompt_cursor < prompt_len);
         let raw_end = prompt_cursor
             .saturating_add(self.config.prefill_chunk_tokens)
             .min(prompt_len);
         let mut end_pos = raw_end;
+        let mut inline_cp_pos = None;
         if self.can_save_checkpoint() {
             if let Some(&hint) = lane
                 .prefix_hints
@@ -1608,12 +1708,18 @@ impl Scheduler {
                 && prompt_cursor < pos_aligned
                 && pos_aligned < end_pos;
             if should_split {
-                end_pos = pos_aligned;
+                if prompt_len < MIN_SSD_PREFIX_TOKENS || prompt_len.is_multiple_of(KV_PAGE_TOKENS) {
+                    if !prompt_len.is_multiple_of(KV_PAGE_TOKENS) || lane.max_tokens <= 1 {
+                        inline_cp_pos = Some(pos_aligned);
+                    }
+                } else {
+                    end_pos = pos_aligned;
+                }
             }
         }
         assert!(end_pos > prompt_cursor);
         assert!(end_pos <= prompt_len);
-        end_pos
+        (end_pos, inline_cp_pos)
     }
 
     fn can_save_checkpoint(&self) -> bool {

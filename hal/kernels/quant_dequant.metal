@@ -1115,6 +1115,243 @@ kernel void gemm_q8_0_128x64(
     }
 }
 
+
+// L2-swizzled High-Occupancy Prefill GEMM for Q8_0 (BM=64, BN=64, BK=32, 128 threads = 4 sgs):
+//   - Each simdgroup owns 32x32 (4x4 = 16 FP32 MMA accs -> 2x MMA/SMEM ratio vs 256-thread 64x64!)
+//   - Swapped grid (ceil(M/64), ceil(N/64)) keeps weight rows hot in L2 across all M tiles!
+//   - 9 KB SMEM (stride 36) -> 3 TGs/core; 100% FP32 accumulators (bit-safe!).
+kernel void gemm_q8_0_64x64_128t(
+    device const uchar *W [[buffer(0)]],
+    device const float *X [[buffer(1)]],
+    device float *Y [[buffer(2)]],
+    constant Q4MatmulParams &p [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    const uint m0 = tg_id.x * 64u;
+    const uint n0 = tg_id.y * 64u;
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    threadgroup uint smem[2304]; // 9216 B: A[64][36] (4608B) + B[64][36] (4608B)
+    threadgroup half *A_tile = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *B_tile = A_tile + (64u * 36u);
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i)
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint sg_m = (sg >> 1) * 32u;
+    const uint sg_n = (sg & 1u) * 32u;
+    const uint r = tid >> 1;          // 0..63
+    const uint c = (tid & 1u) * 16u;  // 0 or 16
+    const uint gm = m0 + r;
+    const uint gn = n0 + r;
+    const uint nb = p.K >> 5;
+    device const BlockQ8_0 *W_blk = reinterpret_cast<device const BlockQ8_0 *>(W);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        if (gm < p.M) {
+            device const float *xp = X + ulong(gm) * p.in_stride + p.in_offset + k0 + c;
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                *reinterpret_cast<threadgroup half4 *>(A_tile + r * 36u + c + i * 4u) =
+                    half4(*reinterpret_cast<device const float4 *>(xp + i * 4u));
+            }
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                *reinterpret_cast<threadgroup half4 *>(A_tile + r * 36u + c + i * 4u) = half4(0.0h);
+            }
+        }
+
+        threadgroup half *bd = B_tile + r * 36u + c;
+        if (gn < p.N) {
+            device const BlockQ8_0 &blk = W_blk[ulong(gn) * nb + (k0 >> 5)];
+            half d = blk.d;
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                packed_char4 q = *reinterpret_cast<device const packed_char4 *>(blk.qs + c + i * 4u);
+                *reinterpret_cast<threadgroup half4 *>(bd + i * 4u) = half4(q) * d;
+            }
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                *reinterpret_cast<threadgroup half4 *>(bd + i * 4u) = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 a0, a1, a2, a3;
+            simdgroup_load(a0, A_tile + (sg_m +  0u) * 36u + ks, 36u);
+            simdgroup_load(a1, A_tile + (sg_m +  8u) * 36u + ks, 36u);
+            simdgroup_load(a2, A_tile + (sg_m + 16u) * 36u + ks, 36u);
+            simdgroup_load(a3, A_tile + (sg_m + 24u) * 36u + ks, 36u);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                simdgroup_half8x8 bj;
+                simdgroup_load(bj, B_tile + (sg_n + j * 8u) * 36u + ks, 36u, ulong2(0u, 0u), true);
+                simdgroup_multiply_accumulate(acc[0][j], a0, bj, acc[0][j]);
+                simdgroup_multiply_accumulate(acc[1][j], a1, bj, acc[1][j]);
+                simdgroup_multiply_accumulate(acc[2][j], a2, bj, acc[2][j]);
+                simdgroup_multiply_accumulate(acc[3][j], a3, bj, acc[3][j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *C_tile = reinterpret_cast<threadgroup float *>(smem);
+    const uint c_r = tid >> 2;            // 0..31
+    const uint c_col0 = (tid & 3u) * 16u; // 0, 16, 32, 48
+    #pragma unroll
+    for (uint half_m = 0u; half_m < 2u; ++half_m) {
+        if ((sg >> 1) == half_m) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i)
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j)
+                    simdgroup_store(acc[i][j], C_tile + (i * 8u) * 64u + (sg_n + j * 8u), 64u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint gm_c = m0 + half_m * 32u + c_r;
+        if (gm_c < p.M) {
+            ulong row_base = ulong(gm_c) * p.row_stride + p.col_offset + n0 + c_col0;
+            threadgroup const float *src = C_tile + c_r * 64u + c_col0;
+            if (n0 + c_col0 + 16u <= p.N) {
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    float4 v = *reinterpret_cast<threadgroup const float4 *>(src + i * 4u);
+                    device float4 *dst = reinterpret_cast<device float4 *>(Y + row_base + i * 4u);
+                    if (p.add_to_out) *dst += v; else *dst = v;
+                }
+            } else {
+                for (uint i = 0u; i < 16u; ++i) {
+                    if (n0 + c_col0 + i < p.N) {
+                        float v = src[i];
+                        if (p.add_to_out) Y[row_base + i] += v; else Y[row_base + i] = v;
+                    }
+                }
+            }
+        }
+        if (half_m == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Fused Prefill Q8_0 HC Down + SiLU + Inject Weights (BM=32, BN=64, BK=32, 128 threads, 8KB SMEM -> 4 TGs/core!)
+// Eliminates separate hc_low_silu_inject kernel and cuts 33MB buf_hc_norm DRAM re-reads by ~2x vs small_n!
+// Grid: (ceil(M/32), ceil(N/64), 1) TGs of 128 threads
+kernel void gemm_q8_0_32x64_hc_down_silu(
+    device const uchar *W [[buffer(0)]],
+    device const float *X [[buffer(1)]],
+    device float *low [[buffer(2)]],
+    device float *weights [[buffer(3)]],
+    constant Q4MatmulParams &p [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    const uint m0 = tg_id.x * 32u;
+    const uint n0 = tg_id.y * 64u;
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    threadgroup uint smem[2048]; // 8192 B: A[32][40] (2560B) + B[64][40] (5120B) = 7680B; C[32][64] = 8192B
+    threadgroup half *A_tile = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *B_tile = A_tile + (32u * 40u);
+
+    simdgroup_float8x8 acc[2][4];
+    #pragma unroll
+    for (uint i = 0u; i < 2u; ++i)
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint sg_m = (sg >> 1) * 16u;
+    const uint sg_n = (sg & 1u) * 32u;
+    const uint a_r = tid >> 2, a_c = (tid & 3u) * 8u;
+    const uint b_r = tid >> 1, b_c = (tid & 1u) * 16u;
+    const uint gm = m0 + a_r, gn = n0 + b_r;
+    const uint nb = p.K >> 5;
+    device const BlockQ8_0 *W_blk = reinterpret_cast<device const BlockQ8_0 *>(W);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        if (gm < p.M) {
+            device const float *xp = X + ulong(gm) * p.in_stride + p.in_offset + k0 + a_c;
+            *reinterpret_cast<threadgroup half4 *>(A_tile + a_r * 40u + a_c)      = half4(*reinterpret_cast<device const float4 *>(xp));
+            *reinterpret_cast<threadgroup half4 *>(A_tile + a_r * 40u + a_c + 4u) = half4(*reinterpret_cast<device const float4 *>(xp + 4u));
+        } else {
+            *reinterpret_cast<threadgroup half4 *>(A_tile + a_r * 40u + a_c)      = half4(0.0h);
+            *reinterpret_cast<threadgroup half4 *>(A_tile + a_r * 40u + a_c + 4u) = half4(0.0h);
+        }
+        threadgroup half *bd = B_tile + b_r * 40u + b_c;
+        if (gn < p.N) {
+            device const BlockQ8_0 &blk = W_blk[ulong(gn) * nb + (k0 >> 5)];
+            half d = blk.d;
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                packed_char4 q = *reinterpret_cast<device const packed_char4 *>(blk.qs + b_c + i * 4u);
+                *reinterpret_cast<threadgroup half4 *>(bd + i * 4u) = half4(q) * d;
+            }
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) *reinterpret_cast<threadgroup half4 *>(bd + i * 4u) = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 a0, a1;
+            simdgroup_load(a0, A_tile + (sg_m + 0u) * 40u + ks, 40u);
+            simdgroup_load(a1, A_tile + (sg_m + 8u) * 40u + ks, 40u);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                simdgroup_half8x8 bj;
+                simdgroup_load(bj, B_tile + (sg_n + j * 8u) * 40u + ks, 40u, ulong2(0u, 0u), true);
+                simdgroup_multiply_accumulate(acc[0][j], a0, bj, acc[0][j]);
+                simdgroup_multiply_accumulate(acc[1][j], a1, bj, acc[1][j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *C_tile = reinterpret_cast<threadgroup float *>(smem);
+    #pragma unroll
+    for (uint i = 0u; i < 2u; ++i)
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j)
+            simdgroup_store(acc[i][j], C_tile + (sg_m + i * 8u) * 64u + (sg_n + j * 8u), 64u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint cr = tid >> 2, cc = (tid & 3u) * 16u;
+    const uint gm_c = m0 + cr;
+    if (gm_c < p.M) {
+        if (n0 + cc + 16u <= Q4_HC_RANK) {
+            device float4 *dst = reinterpret_cast<device float4 *>(low + ulong(gm_c) * p.row_stride + n0 + cc);
+            threadgroup const float4 *src = reinterpret_cast<threadgroup const float4 *>(C_tile + cr * 64u + cc);
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                float4 v = src[i] * 0.25f;
+                dst[i] = float4(q4_silu(v.x), q4_silu(v.y), q4_silu(v.z), q4_silu(v.w));
+            }
+        } else {
+            for (uint i = 0u; i < 16u; ++i) {
+                uint gn_c = n0 + cc + i;
+                if (gn_c < Q4_HC_RANK) {
+                    low[ulong(gm_c) * p.row_stride + gn_c] = q4_silu(C_tile[cr * 64u + cc + i] * 0.25f);
+                } else if (gn_c < p.N) {
+                    weights[ulong(gm_c) * Q4_HC_STREAMS + (gn_c - Q4_HC_RANK)] =
+                        2.0f * q4_sigmoid(C_tile[cr * 64u + cc + i] * 0.25f);
+                }
+            }
+        }
+    }
+}
+
 // High-occupancy Q8_0 Prefill GEMM for small N (e.g. hc_down_inject N=260, K=8192):
 // BM=16, BN=32, BK=32 -> 144 TGs on M=256 (vs 40 TGs for 32x64!), ONLY 4.0 KB SMEM (6 TGs/core!)
 kernel void gemm_q8_0_small_n(

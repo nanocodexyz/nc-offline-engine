@@ -728,6 +728,119 @@ kernel void hc_up_mix_q8_0_prefill(
 
 
 // ----------------------------------------------------------------------------
+
+// L2-swizzled BM=64, BN=64 HC Up + Mix (128 threads, 4x4 FP32 accs, 9KB SMEM -> 3 TGs/core!)
+// Halves Q8_0 weight loads & dequants vs 32x64 for M >= 256.
+// Grid: (ceil(M / 64), 2048 / 64) TGs of 128 threads
+kernel void hc_up_mix_q8_0_prefill_64x64(
+    device const uchar *W [[buffer(0)]],
+    device const float *low [[buffer(1)]],
+    device const float *normalized [[buffer(2)]],
+    device float *mixed [[buffer(3)]],
+    constant Q4HcParams &p [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    const uint m0 = tg_id.x * 64u;
+    const uint d0 = tg_id.y * 64u;
+    if (m0 >= p.M || d0 >= p.hidden) return;
+
+    threadgroup uint smem[2304]; // 9216 B
+    threadgroup half *A = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *B = A + (64u * 36u);
+    threadgroup float *C = reinterpret_cast<threadgroup float *>(smem);
+
+    const uint low_stride = p.inject ? (p.rank + p.streams) : p.rank;
+    const uint width = p.streams * p.hidden;
+    const uint sg_m = (sg >> 1) * 32u;
+    const uint sg_n = (sg & 1u) * 32u;
+    const uint r = tid >> 1, c = (tid & 1u) * 16u;
+    const uint gm = m0 + r;
+    const uint c_r = tid >> 2, c_col0 = (tid & 3u) * 16u;
+    device const BlockQ8_0 *Wb = reinterpret_cast<device const BlockQ8_0 *>(W);
+
+    for (uint s = 0u; s < 4u; ++s) {
+        simdgroup_float8x8 acc[4][4];
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i)
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j)
+                acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        #pragma unroll
+        for (uint k0 = 0u; k0 < 256u; k0 += 32u) {
+            if (gm < p.M) {
+                device const float *xp = low + ulong(gm) * low_stride + k0 + c;
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i)
+                    *reinterpret_cast<threadgroup half4 *>(A + r * 36u + c + i * 4u) =
+                        half4(*reinterpret_cast<device const float4 *>(xp + i * 4u));
+            } else {
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) *reinterpret_cast<threadgroup half4 *>(A + r * 36u + c + i * 4u) = half4(0.0h);
+            }
+            device const BlockQ8_0 &blk = Wb[ulong(s * p.hidden + d0 + r) * 8u + (k0 >> 5)];
+            half d = blk.d;
+            threadgroup half *bd = B + r * 36u + c;
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                packed_char4 q = *reinterpret_cast<device const packed_char4 *>(blk.qs + c + i * 4u);
+                *reinterpret_cast<threadgroup half4 *>(bd + i * 4u) = half4(q) * d;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                simdgroup_half8x8 a0, a1, a2, a3;
+                simdgroup_load(a0, A + (sg_m +  0u) * 36u + ks, 36u);
+                simdgroup_load(a1, A + (sg_m +  8u) * 36u + ks, 36u);
+                simdgroup_load(a2, A + (sg_m + 16u) * 36u + ks, 36u);
+                simdgroup_load(a3, A + (sg_m + 24u) * 36u + ks, 36u);
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    simdgroup_half8x8 bj;
+                    simdgroup_load(bj, B + (sg_n + j * 8u) * 36u + ks, 36u, ulong2(0u, 0u), true);
+                    simdgroup_multiply_accumulate(acc[0][j], a0, bj, acc[0][j]);
+                    simdgroup_multiply_accumulate(acc[1][j], a1, bj, acc[1][j]);
+                    simdgroup_multiply_accumulate(acc[2][j], a2, bj, acc[2][j]);
+                    simdgroup_multiply_accumulate(acc[3][j], a3, bj, acc[3][j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        #pragma unroll
+        for (uint hm = 0u; hm < 2u; ++hm) {
+            if ((sg >> 1) == hm) {
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i)
+                    #pragma unroll
+                    for (uint j = 0u; j < 4u; ++j)
+                        simdgroup_store(acc[i][j], C + (i * 8u) * 64u + (sg_n + j * 8u), 64u);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint gm_c = m0 + hm * 32u + c_r;
+            if (gm_c < p.M) {
+                ulong nbase = ulong(gm_c) * width + s * p.hidden + d0 + c_col0;
+                ulong mbase = ulong(gm_c) * p.hidden + d0 + c_col0;
+                threadgroup const float4 *c4 = reinterpret_cast<threadgroup const float4 *>(C + c_r * 64u + c_col0);
+                device const float4 *n4 = reinterpret_cast<device const float4 *>(normalized + nbase);
+                device float4 *m4 = reinterpret_cast<device float4 *>(mixed + mbase);
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    float4 gv = c4[i];
+                    float4 sv = float4(q4_sigmoid(gv.x), q4_sigmoid(gv.y), q4_sigmoid(gv.z), q4_sigmoid(gv.w));
+                    if (s == 0u) m4[i] = n4[i] * sv;
+                    else if (s < 3u) m4[i] = fma(n4[i], sv, m4[i]);
+                    else m4[i] = fma(n4[i], sv, m4[i]) * 0.25f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
 // 4f. SWAR 3-Plane Q6_SOA32 Fused HC Up + Mix (M=1,2,4,8 -> 0.84 ms for 80 calls!)
 //     K=256 = 8 sub-blocks -> 8 lanes/channel -> 4 channels/sg = 16 channels/TG!
 //     Conflict-free half low_sh[M_T*8*34] + precomputed low_sum2 -> ZERO -32 in loop!
@@ -1205,6 +1318,35 @@ kernel void ple_fp16_to_f32(
     if (idx < count) dst[idx] = float(src[idx]);
 }
 
+// 8b. ple_raw_to_f32: dequantizes raw gathered PLE Q4_0 / IQ4_NL rows [M, 16, 72B] -> [M, 2048] FP32
+//     Bit-exact with CPU dequant_72b_fp16 + ple_fp16_to_f32 via float(half(d * q)).
+kernel void ple_raw_to_f32(
+    device const uchar *src [[buffer(0)]],
+    device float *dst [[buffer(1)]],
+    constant uint32_t &n_tokens [[buffer(2)]],
+    constant uint32_t &is_q4_0 [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const uint total_threads = n_tokens * 1024u;
+    if (idx >= total_threads) return;
+    const uint blk = idx >> 4;
+    const uint j   = idx & 15u;
+    device const uchar *bp = src + ulong(blk) * 18u;
+    half d = as_type<half>(ushort(ushort(bp[0]) | (ushort(bp[1]) << 8)));
+    uchar q = bp[2u + j];
+    float df = float(d);
+    float v0, v1;
+    if (is_q4_0) {
+        v0 = float(half(df * float(int(q & 0x0Fu) - 8)));
+        v1 = float(half(df * float(int(q >> 4) - 8)));
+    } else {
+        v0 = float(half(df * float(kValuesIQ4NL[q & 0x0Fu])));
+        v1 = float(half(df * float(kValuesIQ4NL[q >> 4])));
+    }
+    dst[ulong(blk) * 32u + j]       = v0;
+    dst[ulong(blk) * 32u + j + 16u] = v1;
+}
+
 // ----------------------------------------------------------------------------
 // 9. ple_gate: exact 3-gram PLE signed-sqrt gate + conv input RMSNorm
 //    Matches ngram_embedding.metal bit-for-bit!
@@ -1352,6 +1494,17 @@ kernel void ple_commit_history(
     const int hist_len = int(p.history_len); // 9
     device ushort *hist = ple_history + ulong(ld.slot_id) * p.history_len * width;
     device const float *seq_in = conv_input + ulong(ld.row_offset) * width;
+
+    // Optional inline checkpoint snapshot at p.cp_offset tokens (read prior hist before in-place shift!)
+    if (p.write_history && p.cp_offset > 0u && p.cp_offset <= taken && lane_idx == 0u) {
+        device ushort *cp_hist = ple_history + ulong(p.cp_slot_id) * p.history_len * width;
+        for (int j = 0; j < hist_len; ++j) {
+            int src = int(p.cp_offset) - hist_len + j;
+            cp_hist[ulong(j) * width + c] = (src < 0)
+                ? hist[ulong(hist_len + src) * width + c]
+                : q4_f32_to_bf16(seq_in[ulong(src) * width + c]);
+        }
+    }
 
     // Read new 9 history rows into registers before writing back (handles in-place shift!)
     ushort next_h[Q4_PLE_HISTORY];

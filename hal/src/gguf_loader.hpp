@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -187,6 +188,9 @@ public:
     // prev_tok_2 = token at pos-2 (or eos), prev_tok_1 = token at pos-1 (or eos).
     void gather_ple_fp16(const uint32_t *tokens, uint32_t n_tokens,
                          uint32_t prev_tok_2, uint32_t prev_tok_1, uint16_t *dst_fp16) const;
+    // Gathers raw 72-byte Q4_0/IQ4_NL PLE rows [M, 16, 72] for GPU-side dequantization.
+    void gather_ple_raw(const uint32_t *tokens, uint32_t n_tokens,
+                        uint32_t prev_tok_2, uint32_t prev_tok_1, uint8_t *dst_raw) const;
 
     static uint64_t tensor_bytes(GgmlType t, uint64_t n_elems);
 
@@ -220,6 +224,7 @@ private:
         uint64_t row_idx = UINT64_MAX;
         uint8_t data[72] = {};
     };
+    mutable std::mutex ple_mu_;
     mutable std::vector<PleCacheSlot> ple_cache_;
 
     MappedFile weight_map_;

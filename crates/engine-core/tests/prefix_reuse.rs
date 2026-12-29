@@ -222,3 +222,40 @@ fn one_long_prompt_does_not_flush_other_conversations() {
         "one 60k prompt left {kept} of 6 conversations cached"
     );
 }
+
+#[test]
+fn inline_checkpoint_avoids_tail_split_and_cleans_up_on_abort() {
+    let mut d = Driver::new(scheduler(config(4, 8, 512)), 0);
+    let prompt = tokens(11, 79);
+    let id = d.submit(submit(prompt.clone(), 2, Vec::new()));
+    assert!(d.run_until(50, |d| d.completed.contains_key(&id)));
+    let chunks: Vec<_> = d
+        .prefills
+        .iter()
+        .filter(|(req, _, _)| *req == id)
+        .copied()
+        .collect();
+    assert_eq!(chunks, vec![(id, 0, 79)], "expected single unsplit chunk");
+    let followup = with_suffix(&prompt[..64], 12, 20);
+    assert_eq!(d.sched.find_ram_prefix_match_len(&followup), 64);
+
+    // Aborting an in-flight prefill with an inline checkpoint must release the reserved slot.
+    let mut sched = scheduler(config(2, 4, 256));
+    let Ok(req) = sched.submit_request(submit(tokens(22, 108), 2, Vec::new()), 10) else {
+        panic!("submit failed");
+    };
+    let plan = match sched.next_action(20) {
+        SchedulerAction::RunPrefill(p) => p,
+        other => panic!("expected RunPrefill, got {other:?}"),
+    };
+    let Some(cp) = plan.inline_checkpoint else {
+        panic!("expected inline checkpoint");
+    };
+    assert_eq!(cp.token_offset, 96);
+    assert_eq!(plan.tokens.len(), 108);
+    assert!(sched.abort_request(req, 30).is_ok());
+    let snap = sched.snapshot_invariants();
+    assert_eq!(snap.gdn_stats.active_slots, 0);
+    assert_eq!(snap.gdn_stats.checkpoint_slots, 0);
+    assert_eq!(snap.gdn_stats.free_slots, 4);
+}

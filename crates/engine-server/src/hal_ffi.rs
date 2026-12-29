@@ -82,6 +82,10 @@ struct Q4PrefillReq {
     pub top_k: u32,
     pub top_p: f32,
     pub rng_seed: u64,
+    pub next_tokens: *const u32,
+    pub next_n_tokens: u32,
+    pub checkpoint_slot_id: u32,
+    pub checkpoint_offset: u32,
 }
 
 #[repr(C)]
@@ -297,6 +301,9 @@ pub(crate) struct PrefillArgs<'a> {
     pub top_k: u32,
     pub top_p: f32,
     pub rng_seed: u64,
+    pub next_tokens: &'a [u32],
+    pub checkpoint_slot_id: u32,
+    pub checkpoint_offset: u32,
 }
 
 pub(crate) struct DecodeLaneArgs<'a> {
@@ -460,6 +467,14 @@ impl HalHandle {
             top_k: args.top_k,
             top_p: args.top_p,
             rng_seed: args.rng_seed,
+            next_tokens: if args.next_tokens.is_empty() {
+                ptr::null()
+            } else {
+                args.next_tokens.as_ptr()
+            },
+            next_n_tokens: u32::try_from(args.next_tokens.len()).unwrap_or(0),
+            checkpoint_slot_id: args.checkpoint_slot_id,
+            checkpoint_offset: args.checkpoint_offset,
         };
         let mut out = Q4PrefillOut::default();
         let mut err_buf = [0 as c_char; ERR_BUF_CAP];

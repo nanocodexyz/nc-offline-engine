@@ -584,6 +584,9 @@ impl HardwareWorker {
             top_k: 1,
             top_p: 1.0,
             rng_seed: 0,
+            next_tokens: &[],
+            checkpoint_slot_id: 0,
+            checkpoint_offset: 0,
         };
         let _ = self.hal.prefill(&args);
         let _ = self.hal.reset_slot(0);
@@ -955,6 +958,45 @@ impl HardwareWorker {
 
     fn handle_prefill(&mut self, plan: &PrefillPlan) {
         let page_ids: Vec<u32> = plan.kv_pages.iter().map(|p| p.0).collect();
+        let next_tokens: Vec<u32> = if plan.want_logits {
+            Vec::new()
+        } else {
+            self.active
+                .get(&plan.request_id)
+                .map(|stream| {
+                    let end_pos = usize::try_from(plan.start_pos)
+                        .unwrap_or(0)
+                        .saturating_add(plan.tokens.len());
+                    let prompt = &stream.trace.prompt_ids;
+                    if end_pos >= prompt.len() {
+                        return Vec::new();
+                    }
+                    let chunk = usize::try_from(PREFILL_CHUNK_TOKENS).unwrap_or(1024);
+                    let mut next_end = end_pos.saturating_add(chunk).min(prompt.len());
+                    if let Some(&hint) = stream.trace.hints.iter().find(|&&h| {
+                        let hu = usize::try_from(h).unwrap_or(0);
+                        end_pos < hu && hu < next_end
+                    }) {
+                        next_end = usize::try_from(hint).unwrap_or(next_end);
+                    } else if stream.trace.hints.is_empty()
+                        && prompt.len() >= usize::try_from(MIN_SSD_PREFIX_TOKENS).unwrap_or(256)
+                        && !prompt
+                            .len()
+                            .is_multiple_of(usize::try_from(KV_PAGE_TOKENS).unwrap_or(32))
+                    {
+                        let page = usize::try_from(KV_PAGE_TOKENS).unwrap_or(32);
+                        let aligned = (prompt.len().saturating_sub(1)) & !(page - 1);
+                        if end_pos < aligned && aligned < next_end {
+                            next_end = aligned;
+                        }
+                    }
+                    prompt[end_pos..next_end].to_vec()
+                })
+                .unwrap_or_default()
+        };
+        let (checkpoint_slot_id, checkpoint_offset) = plan
+            .inline_checkpoint
+            .map_or((0, 0), |cp| (cp.slot_id.0, cp.token_offset));
         let args = PrefillArgs {
             slot_id: plan.slot_id.0,
             start_pos: plan.start_pos,
@@ -968,6 +1010,9 @@ impl HardwareWorker {
             top_k: plan.sampling.top_k,
             top_p: plan.sampling.top_p,
             rng_seed: plan.sampling.seed,
+            next_tokens: &next_tokens,
+            checkpoint_slot_id,
+            checkpoint_offset,
         };
         let _ = self.ensure_resident();
         let now = self.now_ms();

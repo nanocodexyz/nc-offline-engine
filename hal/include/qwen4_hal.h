@@ -71,6 +71,10 @@ typedef struct {
     uint32_t top_k;
     float top_p;
     uint64_t rng_seed;
+    const uint32_t *next_tokens;
+    uint32_t next_n_tokens;
+    uint32_t checkpoint_slot_id;
+    uint32_t checkpoint_offset;
 } q4_prefill_req_t;
 
 typedef struct {

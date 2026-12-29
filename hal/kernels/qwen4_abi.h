@@ -124,6 +124,8 @@ struct Q4PleParams {
     uint32_t n_lanes;
     uint32_t write_history; // 1 = directly update slot history (prefill / B=1); 0 = defer to commit
     float rms_eps;
+    uint32_t cp_slot_id;    // inline checkpoint destination slot (when cp_offset > 0)
+    uint32_t cp_offset;     // snapshot history after cp_offset tokens (0 = disabled)
     uint32_t pad0;
 };
 
@@ -156,8 +158,8 @@ struct Q4GdnParams {
     uint32_t total_rows;    // sum of n_tokens across lanes
     uint32_t max_spec_rows; // tape stride per lane
     float rms_eps;
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t cp_slot_id;    // inline checkpoint destination slot (when cp_offset > 0)
+    uint32_t cp_offset;     // snapshot conv & ssm state after cp_offset tokens (0 = disabled)
 };
 
 struct Q4QsaParams {

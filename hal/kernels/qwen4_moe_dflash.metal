@@ -2788,6 +2788,233 @@ kernel void moe_shared_down_add_q8_0_mma_m8(
 }
 
 // Prefill helper: branch[row, d] += sh_down[row, d] * shexp_gate[row]
+
+// Fused Shared Expert Gate+Up+SwiGLU for Prefill (Q8_0, BM=64, BN=32, 128 threads, FP32 acc):
+// Reads X ONCE for both Gate & Up and fuses SwiGLU -> eliminates 2 kernel launches + intermediate buffers!
+// Grid: (ceil(M / 64), 512 / 32) TGs of 128 threads
+kernel void moe_shared_gate_up_q8_0_prefill(
+    device const uchar *gate_w [[buffer(0)]],
+    device const uchar *up_w [[buffer(1)]],
+    device const float *X [[buffer(2)]],
+    device float *sh_inter [[buffer(3)]],
+    constant Q4MoeParams &p [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    const uint m0 = tg_id.x * 64u, n0 = tg_id.y * 32u;
+    if (m0 >= p.M || n0 >= p.ffn_dim) return;
+
+    threadgroup uint smem[2304]; // 9216 B: A[64][36] + Bg[32][36] + Bu[32][36]
+    threadgroup half *A  = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *Bg = A + 64u * 36u;
+    threadgroup half *Bu = Bg + 32u * 36u;
+
+    simdgroup_float8x8 ga[4][2], ua[4][2];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i)
+        #pragma unroll
+        for (uint j = 0u; j < 2u; ++j) {
+            ga[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            ua[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+
+    const uint sg_m = (sg >> 1) * 32u, sg_n = (sg & 1u) * 16u;
+    const uint a_r = tid >> 1, a_c = (tid & 1u) * 16u;
+    const bool is_up = (tid >= 64u);
+    const uint bt = tid & 63u;
+    const uint b_r = bt >> 1, b_c = (bt & 1u) * 16u;
+    const uint gm = m0 + a_r, gn = n0 + b_r;
+    const uint nb = p.hidden >> 5;
+    device const BlockQ8_0 *Wb = reinterpret_cast<device const BlockQ8_0 *>(is_up ? up_w : gate_w);
+    threadgroup half *bd = (is_up ? Bu : Bg) + b_r * 36u + b_c;
+
+    for (uint k0 = 0u; k0 < p.hidden; k0 += 32u) {
+        if (gm < p.M) {
+            device const float *xp = X + ulong(gm) * p.hidden + k0 + a_c;
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i)
+                *reinterpret_cast<threadgroup half4 *>(A + a_r * 36u + a_c + i * 4u) =
+                    half4(*reinterpret_cast<device const float4 *>(xp + i * 4u));
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) *reinterpret_cast<threadgroup half4 *>(A + a_r * 36u + a_c + i * 4u) = half4(0.0h);
+        }
+        if (gn < p.ffn_dim) {
+            device const BlockQ8_0 &blk = Wb[ulong(gn) * nb + (k0 >> 5)];
+            half d = blk.d;
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                packed_char4 q = *reinterpret_cast<device const packed_char4 *>(blk.qs + b_c + i * 4u);
+                *reinterpret_cast<threadgroup half4 *>(bd + i * 4u) = half4(q) * d;
+            }
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) *reinterpret_cast<threadgroup half4 *>(bd + i * 4u) = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 a0, a1, a2, a3;
+            simdgroup_load(a0, A + (sg_m +  0u) * 36u + ks, 36u);
+            simdgroup_load(a1, A + (sg_m +  8u) * 36u + ks, 36u);
+            simdgroup_load(a2, A + (sg_m + 16u) * 36u + ks, 36u);
+            simdgroup_load(a3, A + (sg_m + 24u) * 36u + ks, 36u);
+            #pragma unroll
+            for (uint j = 0u; j < 2u; ++j) {
+                simdgroup_half8x8 bg, bu;
+                simdgroup_load(bg, Bg + (sg_n + j * 8u) * 36u + ks, 36u, ulong2(0u, 0u), true);
+                simdgroup_multiply_accumulate(ga[0][j], a0, bg, ga[0][j]);
+                simdgroup_multiply_accumulate(ga[1][j], a1, bg, ga[1][j]);
+                simdgroup_multiply_accumulate(ga[2][j], a2, bg, ga[2][j]);
+                simdgroup_multiply_accumulate(ga[3][j], a3, bg, ga[3][j]);
+                simdgroup_load(bu, Bu + (sg_n + j * 8u) * 36u + ks, 36u, ulong2(0u, 0u), true);
+                simdgroup_multiply_accumulate(ua[0][j], a0, bu, ua[0][j]);
+                simdgroup_multiply_accumulate(ua[1][j], a1, bu, ua[1][j]);
+                simdgroup_multiply_accumulate(ua[2][j], a2, bu, ua[2][j]);
+                simdgroup_multiply_accumulate(ua[3][j], a3, bu, ua[3][j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *Cg = reinterpret_cast<threadgroup float *>(smem);
+    threadgroup float *Cu = Cg + 32u * 32u;
+    const uint cr = tid >> 2, cc = (tid & 3u) * 8u;
+    #pragma unroll
+    for (uint hm = 0u; hm < 2u; ++hm) {
+        if ((sg >> 1) == hm) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i)
+                #pragma unroll
+                for (uint j = 0u; j < 2u; ++j) {
+                    simdgroup_store(ga[i][j], Cg + (i * 8u) * 32u + (sg_n + j * 8u), 32u);
+                    simdgroup_store(ua[i][j], Cu + (i * 8u) * 32u + (sg_n + j * 8u), 32u);
+                }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint gm_c = m0 + hm * 32u + cr;
+        if (gm_c < p.M) {
+            ulong db = ulong(gm_c) * p.ffn_dim + n0 + cc;
+            #pragma unroll
+            for (uint i = 0u; i < 2u; ++i) {
+                float4 gv = *reinterpret_cast<threadgroup const float4 *>(Cg + cr * 32u + cc + i * 4u);
+                float4 uv = *reinterpret_cast<threadgroup const float4 *>(Cu + cr * 32u + cc + i * 4u);
+                *reinterpret_cast<device float4 *>(sh_inter + db + i * 4u) =
+                    float4(q4_silu(gv.x) * uv.x, q4_silu(gv.y) * uv.y, q4_silu(gv.z) * uv.z, q4_silu(gv.w) * uv.w);
+            }
+        }
+        if (hm == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Fused Shared Expert Down + Scale + Add to branch for Prefill (Q8_0, BM=64, BN=64, 128 threads, FP32 acc):
+// Eliminates moe_shared_scale_add + buf_moe_route_out round-trip!
+// Grid: (ceil(M / 64), 2048 / 64) TGs of 128 threads
+kernel void moe_shared_down_add_q8_0_prefill(
+    device const uchar *down_w [[buffer(0)]],
+    device const float *sh_inter [[buffer(1)]],
+    device const float *shexp_gate [[buffer(2)]],
+    device float *branch [[buffer(3)]],
+    constant Q4MoeParams &p [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    const uint m0 = tg_id.x * 64u, n0 = tg_id.y * 64u;
+    if (m0 >= p.M || n0 >= p.hidden) return;
+
+    threadgroup uint smem[2304]; // 9216 B: A[64][36] + B[64][36]
+    threadgroup half *A = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *B = A + 64u * 36u;
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i)
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint sg_m = (sg >> 1) * 32u, sg_n = (sg & 1u) * 32u;
+    const uint r = tid >> 1, c = (tid & 1u) * 16u;
+    const uint gm = m0 + r, gn = n0 + r;
+    const uint nb = p.ffn_dim >> 5;
+    device const BlockQ8_0 *Wb = reinterpret_cast<device const BlockQ8_0 *>(down_w);
+
+    for (uint k0 = 0u; k0 < p.ffn_dim; k0 += 32u) {
+        if (gm < p.M) {
+            device const float *xp = sh_inter + ulong(gm) * p.ffn_dim + k0 + c;
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i)
+                *reinterpret_cast<threadgroup half4 *>(A + r * 36u + c + i * 4u) =
+                    half4(*reinterpret_cast<device const float4 *>(xp + i * 4u));
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) *reinterpret_cast<threadgroup half4 *>(A + r * 36u + c + i * 4u) = half4(0.0h);
+        }
+        threadgroup half *bd = B + r * 36u + c;
+        if (gn < p.hidden) {
+            device const BlockQ8_0 &blk = Wb[ulong(gn) * nb + (k0 >> 5)];
+            half d = blk.d;
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                packed_char4 q = *reinterpret_cast<device const packed_char4 *>(blk.qs + c + i * 4u);
+                *reinterpret_cast<threadgroup half4 *>(bd + i * 4u) = half4(q) * d;
+            }
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) *reinterpret_cast<threadgroup half4 *>(bd + i * 4u) = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 a0, a1, a2, a3;
+            simdgroup_load(a0, A + (sg_m +  0u) * 36u + ks, 36u);
+            simdgroup_load(a1, A + (sg_m +  8u) * 36u + ks, 36u);
+            simdgroup_load(a2, A + (sg_m + 16u) * 36u + ks, 36u);
+            simdgroup_load(a3, A + (sg_m + 24u) * 36u + ks, 36u);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                simdgroup_half8x8 bj;
+                simdgroup_load(bj, B + (sg_n + j * 8u) * 36u + ks, 36u, ulong2(0u, 0u), true);
+                simdgroup_multiply_accumulate(acc[0][j], a0, bj, acc[0][j]);
+                simdgroup_multiply_accumulate(acc[1][j], a1, bj, acc[1][j]);
+                simdgroup_multiply_accumulate(acc[2][j], a2, bj, acc[2][j]);
+                simdgroup_multiply_accumulate(acc[3][j], a3, bj, acc[3][j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *C = reinterpret_cast<threadgroup float *>(smem);
+    const uint c_r = tid >> 2, c_col0 = (tid & 3u) * 16u;
+    #pragma unroll
+    for (uint hm = 0u; hm < 2u; ++hm) {
+        if ((sg >> 1) == hm) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i)
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j)
+                    simdgroup_store(acc[i][j], C + (i * 8u) * 64u + (sg_n + j * 8u), 64u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint gm_c = m0 + hm * 32u + c_r;
+        if (gm_c < p.M) {
+            float g = shexp_gate[gm_c];
+            ulong rb = ulong(gm_c) * p.hidden + n0 + c_col0;
+            threadgroup const float4 *src = reinterpret_cast<threadgroup const float4 *>(C + c_r * 64u + c_col0);
+            device float4 *dst = reinterpret_cast<device float4 *>(branch + rb);
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                dst[i] = fma(src[i], g, dst[i]);
+            }
+        }
+        if (hm == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 kernel void moe_shared_scale_add(
     device const float *sh_down [[buffer(0)]],
     device const float *shexp_gate [[buffer(1)]],

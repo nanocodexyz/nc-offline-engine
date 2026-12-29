@@ -343,7 +343,7 @@ kernel void qsa_indexer_select_top512(
     // Select top-512 blocks via 2-pass 256-bin histogram + 4-step refinement (2^20 precision in 6 passes vs 21!)
     threadgroup float s_lo, s_hi;
     threadgroup atomic_uint hist[256];
-    threadgroup atomic_uint out_cnt;
+    threadgroup uint sg_cnt[4];
     if (tid == 0u) {
         s_hi = max(max(red[0], red[1]), max(red[2], red[3]));
         s_lo = 0.0f;
@@ -412,31 +412,47 @@ kernel void qsa_indexer_select_top512(
 
     float thresh = s_hi;
     device uint32_t *dst = sel_blocks + ulong(row) * p.top_blocks;
-    if (tid == 0u) atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint out_written = 0u;
 
-    // Pass 1: collect strictly > thresh
-    for (uint b = tid; b < n_blocks; b += 128u) {
-        if (row_scores[b] > thresh) {
-            uint slot = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+    // Pass 1: collect strictly > thresh in deterministic ascending block order (no atomics)
+    for (uint base = 0u; base < n_blocks && out_written < p.top_blocks; base += 128u) {
+        uint b = base + tid;
+        uint take = (b < n_blocks && row_scores[b] > thresh) ? 1u : 0u;
+        uint sg_off = simd_prefix_exclusive_sum(take);
+        uint sg_tot = simd_sum(take);
+        if (lane == 0u) sg_cnt[sg] = sg_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint sg_base = 0u;
+        for (uint s = 0u; s < sg; ++s) sg_base += sg_cnt[s];
+        uint chunk_tot = sg_cnt[0] + sg_cnt[1] + sg_cnt[2] + sg_cnt[3];
+        if (take) {
+            uint slot = out_written + sg_base + sg_off;
             if (slot < p.top_blocks) dst[slot] = b;
         }
+        out_written += chunk_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pass 2: fill ties == thresh up to top_blocks
-    for (uint b = tid; b < n_blocks; b += 128u) {
-        if (row_scores[b] <= thresh && row_scores[b] >= s_lo) {
-            uint cur = atomic_load_explicit(&out_cnt, memory_order_relaxed);
-            if (cur < p.top_blocks) {
-                uint slot = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-                if (slot < p.top_blocks) dst[slot] = b;
-            }
+    // Pass 2: fill ties (<= thresh && >= s_lo) deterministically up to top_blocks
+    for (uint base = 0u; base < n_blocks && out_written < p.top_blocks; base += 128u) {
+        uint b = base + tid;
+        uint take = (b < n_blocks && row_scores[b] <= thresh && row_scores[b] >= s_lo) ? 1u : 0u;
+        uint sg_off = simd_prefix_exclusive_sum(take);
+        uint sg_tot = simd_sum(take);
+        if (lane == 0u) sg_cnt[sg] = sg_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint sg_base = 0u;
+        for (uint s = 0u; s < sg; ++s) sg_base += sg_cnt[s];
+        uint chunk_tot = sg_cnt[0] + sg_cnt[1] + sg_cnt[2] + sg_cnt[3];
+        if (take) {
+            uint slot = out_written + sg_base + sg_off;
+            if (slot < p.top_blocks) dst[slot] = b;
         }
+        out_written += chunk_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
-        sel_counts[row] = min(atomic_load_explicit(&out_cnt, memory_order_relaxed), p.top_blocks);
+        sel_counts[row] = min(out_written, p.top_blocks);
     }
 }
 
@@ -564,7 +580,7 @@ kernel void qsa_indexer_topk_from_scores(
     device const float *row_scores = score_scratch + ulong(row) * max_score_blocks;
     threadgroup float red[8];
     threadgroup float s_lo, s_hi;
-    threadgroup atomic_uint out_cnt;
+    threadgroup uint sg_cnt[8];
 
     float local_max = -INFINITY;
     for (uint b = tid; b < n_blocks; b += 256u) local_max = max(local_max, row_scores[b]);
@@ -599,29 +615,47 @@ kernel void qsa_indexer_topk_from_scores(
 
     float thresh = s_hi;
     device uint32_t *dst = sel_blocks + ulong(row) * p.top_blocks;
-    if (tid == 0u) atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint out_written = 0u;
 
-    for (uint b = tid; b < n_blocks; b += 256u) {
-        if (row_scores[b] > thresh) {
-            uint slot = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+    for (uint base = 0u; base < n_blocks && out_written < p.top_blocks; base += 256u) {
+        uint b = base + tid;
+        uint take = (b < n_blocks && row_scores[b] > thresh) ? 1u : 0u;
+        uint sg_off = simd_prefix_exclusive_sum(take);
+        uint sg_tot = simd_sum(take);
+        if (lane == 0u) sg_cnt[sg] = sg_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint sg_base = 0u;
+        for (uint s = 0u; s < sg; ++s) sg_base += sg_cnt[s];
+        uint chunk_tot = sg_cnt[0] + sg_cnt[1] + sg_cnt[2] + sg_cnt[3]
+                       + sg_cnt[4] + sg_cnt[5] + sg_cnt[6] + sg_cnt[7];
+        if (take) {
+            uint slot = out_written + sg_base + sg_off;
             if (slot < p.top_blocks) dst[slot] = b;
         }
+        out_written += chunk_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint b = tid; b < n_blocks; b += 256u) {
-        if (row_scores[b] <= thresh && row_scores[b] >= s_lo) {
-            uint cur = atomic_load_explicit(&out_cnt, memory_order_relaxed);
-            if (cur < p.top_blocks) {
-                uint slot = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-                if (slot < p.top_blocks) dst[slot] = b;
-            }
+    for (uint base = 0u; base < n_blocks && out_written < p.top_blocks; base += 256u) {
+        uint b = base + tid;
+        uint take = (b < n_blocks && row_scores[b] <= thresh && row_scores[b] >= s_lo) ? 1u : 0u;
+        uint sg_off = simd_prefix_exclusive_sum(take);
+        uint sg_tot = simd_sum(take);
+        if (lane == 0u) sg_cnt[sg] = sg_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint sg_base = 0u;
+        for (uint s = 0u; s < sg; ++s) sg_base += sg_cnt[s];
+        uint chunk_tot = sg_cnt[0] + sg_cnt[1] + sg_cnt[2] + sg_cnt[3]
+                       + sg_cnt[4] + sg_cnt[5] + sg_cnt[6] + sg_cnt[7];
+        if (take) {
+            uint slot = out_written + sg_base + sg_off;
+            if (slot < p.top_blocks) dst[slot] = b;
         }
+        out_written += chunk_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
-        sel_counts[row] = min(atomic_load_explicit(&out_cnt, memory_order_relaxed), p.top_blocks);
+        sel_counts[row] = min(out_written, p.top_blocks);
     }
 }
 
