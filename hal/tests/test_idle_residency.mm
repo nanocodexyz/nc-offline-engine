@@ -176,7 +176,8 @@ int main(int argc, char **argv) {
 
         map.base = ::mmap(nullptr, kSize, PROT_READ, MAP_SHARED, check_fd, 0);
         map.size = kSize;
-        CHECK(evict(15), "releasing the buffers leaves nothing wired");
+        // Metal usually unwires within 1 s but sometimes only after 30 s.
+        CHECK(evict(45), "releasing the buffers leaves nothing wired");
         ::munmap(map.base, kSize);
         ::close(check_fd);
     }
