@@ -18,6 +18,7 @@ use engine_core::types::{
     PageId, RequestId, SamplingParams, SlotId, WeightPhase, fnv1a_u32_slice,
 };
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 const MAX_TICKS_PER_SEED: u64 = 40_000;
 const EOS_TOKEN: u32 = 151_645;
@@ -94,7 +95,7 @@ impl Coverage {
     pub(crate) fn report(&self) -> String {
         let mut line = String::from("COVERAGE");
         for (name, value) in self.fields() {
-            line.push_str(&format!(" {name}={value}"));
+            let _ = write!(line, " {name}={value}");
         }
         line.push('\n');
         line

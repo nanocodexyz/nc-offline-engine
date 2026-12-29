@@ -7,7 +7,7 @@ use common::{Driver, PREFILL_OK, config, scheduler, submit, tokens, with_suffix}
 use engine_core::scheduler::{DecodeBatchResult, DecodeLaneResult, SchedulerAction};
 use engine_core::types::RequestId;
 
-/// The measured record: prompt 9106, hints [8960, 9056], ram_hit 9056 at submit, then all 9106
+/// The measured record: prompt 9106, hints [8960, 9056], `ram_hit` 9056 at submit, then all 9106
 /// tokens prefilled in 11 chunks because the checkpoint was evicted before admission.
 #[test]
 fn queued_request_keeps_the_prefix_hit_it_was_promised() {
