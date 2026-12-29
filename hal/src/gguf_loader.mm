@@ -1980,9 +1980,118 @@ bool GgufStore::try_mmap_weight_cache(void *mtl_device, const std::string &cache
     @autoreleasepool {
         MappedFile map;
         std::vector<void *> bufs;
-        if (!load_file_buffers(mtl_device, fd, file_size, hdr.n_metal_bufs, hdr.buf_file_offsets, hdr.buf_sizes, map, bufs)) {
-            err = "could not map or read weight cache '" + cache_path + "'";
-            return false;
+        std::vector<BufferSpan> spans;
+        bool mapped_granular = false;
+
+        // Partition tensors into granular page-aligned zero-copy MTLBuffer views (separating each MoE
+        // expert tensor, token_embd, output.weight, output.weight.cs2, and contiguous per-layer non-MoE
+        // spans). This keeps all pages clean & file-backed, eliminates temporary view double-wiring, and
+        // allows cold-start passes to bind only needed tensors without AGX wiring an entire 8 GiB buffer.
+        if (std::getenv("Q4_ANON_WEIGHTS") == nullptr) {
+            struct TEntry {
+                std::string name;
+                uint64_t abs_start;
+                uint64_t abs_end;
+                int32_t layer;
+                bool is_moe;
+                bool is_solo;
+                bool is_token_embd;
+                bool is_output;
+                bool is_cs2;
+            };
+            std::vector<TEntry> entries;
+            entries.reserve(parsed.size());
+            for (const auto &kv : parsed) {
+                const TensorView &tv = kv.second;
+                const uint64_t abs_s = hdr.buf_file_offsets[tv.buffer_idx] + tv.metal_offset;
+                const uint64_t abs_e = abs_s + tv.byte_size;
+                int32_t layer = -1;
+                if (tv.name.rfind("blk.", 0) == 0) {
+                    const size_t dot = tv.name.find('.', 4);
+                    if (dot != std::string::npos) {
+                        layer = std::atoi(tv.name.substr(4, dot - 4).c_str());
+                    }
+                }
+                const bool is_moe = (tv.name.find("_exps.") != std::string::npos);
+                const bool is_tok = (tv.name == "token_embd.weight");
+                const bool is_out = (tv.name == "output.weight");
+                const bool is_cs2 = (tv.name == "output.weight.cs2");
+                const bool is_solo = is_moe || is_tok || is_out || is_cs2;
+                entries.push_back(TEntry{tv.name, abs_s, abs_e, layer, is_moe, is_solo, is_tok, is_out, is_cs2});
+            }
+            std::sort(entries.begin(), entries.end(), [](const TEntry &a, const TEntry &b) {
+                return a.abs_start < b.abs_start;
+            });
+
+            std::vector<uint64_t> g_offs;
+            std::vector<uint64_t> g_sizes;
+            std::vector<std::vector<std::string>> g_names;
+            for (const auto &e : entries) {
+                const bool can_merge = !e.is_solo && !spans.empty() &&
+                                       !spans.back().is_moe && !spans.back().is_token_embd &&
+                                       !spans.back().is_output && !spans.back().is_cs2 &&
+                                       spans.back().layer == e.layer &&
+                                       e.abs_start >= spans.back().file_off &&
+                                       (e.abs_end - spans.back().file_off) <= (128ULL << 20);
+                if (can_merge) {
+                    spans.back().len = std::max(spans.back().len, e.abs_end - spans.back().file_off);
+                    g_names.back().push_back(e.name);
+                } else {
+                    BufferSpan sp;
+                    sp.file_off = e.abs_start;
+                    sp.len = e.abs_end - e.abs_start;
+                    sp.layer = e.layer;
+                    sp.is_moe = e.is_moe;
+                    sp.is_token_embd = e.is_token_embd;
+                    sp.is_output = e.is_output;
+                    sp.is_cs2 = e.is_cs2;
+                    spans.push_back(sp);
+                    g_names.push_back({e.name});
+                }
+            }
+            g_offs.reserve(spans.size());
+            g_sizes.reserve(spans.size());
+            for (auto &sp : spans) {
+                const uint64_t v_off = sp.file_off & ~(kPageAlign - 1ULL);
+                const uint64_t v_end = std::min(file_size, align_up(sp.file_off + sp.len, kPageAlign));
+                sp.file_off = v_off;
+                sp.len = v_end - v_off;
+                g_offs.push_back(v_off);
+                g_sizes.push_back(sp.len);
+            }
+            if (!g_offs.empty() &&
+                map.map(mtl_device, fd, file_size, static_cast<uint32_t>(g_offs.size()),
+                        g_offs.data(), g_sizes.data(), bufs)) {
+                mapped_granular = true;
+                for (size_t gi = 0; gi < g_names.size(); ++gi) {
+                    const uint64_t v_off = g_offs[gi];
+                    for (const std::string &tname : g_names[gi]) {
+                        TensorView &tv = parsed[tname];
+                        const uint64_t old_base = hdr.buf_file_offsets[tv.buffer_idx];
+                        const uint64_t abs_m = old_base + tv.metal_offset;
+                        tv.metal_offset = abs_m - v_off;
+                        if (tv.scale_offset != 0) tv.scale_offset = (old_base + tv.scale_offset) - v_off;
+                        if (tv.aux_offset != 0) tv.aux_offset = (old_base + tv.aux_offset) - v_off;
+                        if (tv.d_offset != 0) tv.d_offset = (old_base + tv.d_offset) - v_off;
+                        tv.buffer_idx = static_cast<uint32_t>(gi);
+                    }
+                }
+            } else {
+                spans.clear();
+            }
+        }
+
+        if (!mapped_granular) {
+            if (!load_file_buffers(mtl_device, fd, file_size, hdr.n_metal_bufs, hdr.buf_file_offsets, hdr.buf_sizes, map, bufs)) {
+                err = "could not map or read weight cache '" + cache_path + "'";
+                return false;
+            }
+            for (uint32_t b = 0; b < hdr.n_metal_bufs; ++b) {
+                BufferSpan sp;
+                sp.file_off = hdr.buf_file_offsets[b];
+                sp.len = hdr.buf_sizes[b];
+                spans.push_back(sp);
+            }
         }
 
         // Preserve shard 2 PLE fields if shard 2 was already mapped (e.g. reload_metal after unload_metal)
@@ -2001,6 +2110,7 @@ bool GgufStore::try_mmap_weight_cache(void *mtl_device, const std::string &cache
         }
         tensors_ = std::move(parsed);
         metal_buffers_ = std::move(bufs);
+        weight_spans_ = std::move(spans);
         weight_map_ = map;
         total_metal_bytes_ = sum_bytes;
         return true;
@@ -2460,6 +2570,7 @@ void GgufStore::unload_metal() {
             }
         }
         metal_buffers_.clear();
+        weight_spans_.clear();
         if (dflash_buf_) {
             id<MTLBuffer> buf = (__bridge_transfer id<MTLBuffer>)dflash_buf_;
             (void)buf;
@@ -3199,23 +3310,89 @@ uint64_t MappedFile::resident_bytes() const {
     return seen ? static_cast<uint64_t>(static_cast<double>(size) * static_cast<double>(hits) / static_cast<double>(seen)) : 0;
 }
 
+void MappedFile::page_in_range(uint64_t off, uint64_t len, const std::atomic<bool> *cancel,
+                               size_t max_workers, bool low_priority) const {
+    if (!base || fd < 0 || len == 0 || off >= size) return;
+    if (cancel && cancel->load(std::memory_order_acquire)) return;
+    const uint64_t end = std::min(off + len, size);
+    const uint64_t start = off & ~(kPageAlign - 1ULL);
+    if (end <= start) return;
+
+    // Collect non-resident 4 MiB chunks via mincore so already-resident pages skip F_RDADVISE completely.
+    constexpr uint64_t kChunk = 4ULL << 20;
+    constexpr uint64_t kSampleStep = 256ULL << 10; // check every 256 KiB inside a 4 MiB chunk
+    struct Span {
+        uint64_t off;
+        uint64_t len;
+    };
+    std::vector<Span> missing;
+    missing.reserve(static_cast<size_t>((end - start + kChunk - 1ULL) / kChunk));
+    const char *cbase = static_cast<const char *>(base);
+    for (uint64_t at = start; at < end; at += kChunk) {
+        if (cancel && cancel->load(std::memory_order_acquire)) return;
+        const uint64_t clen = std::min(kChunk, end - at);
+        bool any_missing = false;
+        for (uint64_t p = at; p < at + clen; p += kSampleStep) {
+            char st = 0;
+            if (::mincore(const_cast<char *>(cbase + p), 1, &st) != 0 || !(st & MINCORE_INCORE)) {
+                any_missing = true;
+                break;
+            }
+        }
+        if (!any_missing) {
+            const uint64_t last_p = (at + clen - 1ULL) & ~(kPageAlign - 1ULL);
+            char st = 0;
+            if (::mincore(const_cast<char *>(cbase + last_p), 1, &st) != 0 || !(st & MINCORE_INCORE)) {
+                any_missing = true;
+            }
+        }
+        if (any_missing) {
+            missing.push_back(Span{at, clen});
+        }
+    }
+    if (missing.empty()) return;
+
+    const size_t n = missing.size();
+    const int local_fd = fd;
+    const Span *mptr = missing.data();
+    if (n == 1u || max_workers <= 1u) {
+        for (size_t i = 0; i < n; ++i) {
+            if (cancel && cancel->load(std::memory_order_acquire)) return;
+            struct radvisory ra{};
+            ra.ra_offset = static_cast<off_t>(mptr[i].off);
+            ra.ra_count = static_cast<int>(mptr[i].len);
+            (void)::fcntl(local_fd, F_RDADVISE, &ra);
+        }
+        return;
+    }
+    const size_t n_workers = std::min<size_t>(max_workers, n);
+    std::atomic<size_t> next{0};
+    std::atomic<size_t> *np = &next;
+    dispatch_queue_t q = dispatch_get_global_queue(
+        low_priority ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0);
+    dispatch_apply(n_workers, q, ^(size_t) {
+        while (true) {
+            if (cancel && cancel->load(std::memory_order_acquire)) break;
+            const size_t i = np->fetch_add(1, std::memory_order_relaxed);
+            if (i >= n) break;
+            struct radvisory ra{};
+            ra.ra_offset = static_cast<off_t>(mptr[i].off);
+            ra.ra_count = static_cast<int>(mptr[i].len);
+            (void)::fcntl(local_fd, F_RDADVISE, &ra);
+        }
+    });
+}
+
 void MappedFile::page_in(void *mtl_device, void *residency_set) const {
+    if (!base || size == 0) return;
     id<MTLDevice> device = (__bridge id<MTLDevice>)mtl_device;
     id<MTLResidencySet> set = (__bridge id<MTLResidencySet>)residency_set;
-    // Sequential read-ahead fills the page cache at SSD speed; letting the GPU fault the same pages is 2 to 3x slower.
-    // Each slice is wired as soon as it is read. Reading everything first lets a busy system reclaim the early slices
-    // again, and refaulting those one page at a time tripled the cold start.
+    // Parallel read-ahead fills the page cache at peak SSD speed while wiring each slice directly.
     const uint64_t page = kPageAlign;
     const uint64_t slice = 1ULL << 30;
-    const uint64_t step = 256ULL << 20; // ra_count is an int
     for (uint64_t off = 0; off < size; off += slice) {
         const uint64_t end = std::min(off + slice, size);
-        for (uint64_t at = off; at < end; at += step) {
-            struct radvisory ra{};
-            ra.ra_offset = static_cast<off_t>(at);
-            ra.ra_count = static_cast<int>(std::min(step, end - at));
-            (void)::fcntl(fd, F_RDADVISE, &ra);
-        }
+        page_in_range(off, end - off);
         const uint64_t len = (end - off) / page * page;
         id<MTLBuffer> view = len == 0 ? nil
                                       : [device newBufferWithBytesNoCopy:static_cast<char *>(base) + off
@@ -3309,17 +3486,284 @@ uint64_t GgufStore::mapped_bytes() const { return weight_map_.size + dflash_map_
 uint64_t GgufStore::resident_bytes() const { return weight_map_.resident_bytes() + dflash_map_.resident_bytes(); }
 
 void GgufStore::wire(void *mtl_device, void *weight_set) const {
+    const std::atomic<bool> never_cancel{false};
+    (void)wire_cancellable(mtl_device, weight_set, never_cancel, 8u, false);
+}
+
+bool GgufStore::wire_cancellable(void *mtl_device, void *weight_set, const std::atomic<bool> &cancel,
+                                 size_t max_workers, bool low_priority) const {
     @autoreleasepool {
-        // Temporary views over the same pages as the real buffers. They only hold the pages until those are wired.
-        id<MTLDevice> device = (__bridge id<MTLDevice>)mtl_device;
-        id<MTLResidencySet> views = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
-        weight_map_.page_in(mtl_device, (__bridge void *)views);
-        dflash_map_.page_in(mtl_device, (__bridge void *)views);
-        [(__bridge id<MTLResidencySet>)weight_set requestResidency];
-        [views endResidency];
-        [views removeAllAllocations];
-        [views commit];
+        id<MTLResidencySet> set = (__bridge id<MTLResidencySet>)weight_set;
+        if (!weight_map_.base && !dflash_map_.base) {
+            [set requestResidency];
+            return true;
+        }
+        if (cancel.load(std::memory_order_acquire)) return false;
+
+        struct Batch {
+            uint64_t off = 0;
+            uint64_t end = 0;
+            bool is_dflash = false;
+            std::vector<void *> bufs;
+        };
+        std::vector<Batch> batches;
+        constexpr uint64_t kBatchBytes = 4ULL << 30;
+        if (weight_map_.base && weight_spans_.size() == metal_buffers_.size()) {
+            for (size_t i = 0; i < metal_buffers_.size(); ++i) {
+                const auto &sp = weight_spans_[i];
+                if (batches.empty() || batches.back().is_dflash ||
+                    (sp.file_off + sp.len - batches.back().off) > kBatchBytes) {
+                    Batch b;
+                    b.off = sp.file_off;
+                    b.end = sp.file_off + sp.len;
+                    b.is_dflash = false;
+                    b.bufs.push_back(metal_buffers_[i]);
+                    batches.push_back(std::move(b));
+                } else {
+                    batches.back().end = std::max(batches.back().end, sp.file_off + sp.len);
+                    batches.back().bufs.push_back(metal_buffers_[i]);
+                }
+            }
+        }
+        if (dflash_map_.base && dflash_buf_) {
+            Batch b;
+            b.off = 0;
+            b.end = dflash_map_.size;
+            b.is_dflash = true;
+            b.bufs.push_back(dflash_buf_);
+            batches.push_back(std::move(b));
+        }
+        if (batches.empty()) {
+            [set requestResidency];
+            return true;
+        }
+
+        const uint64_t total_mapped = mapped_bytes();
+        if (resident_bytes() >= total_mapped) {
+            if (cancel.load(std::memory_order_acquire)) return false;
+            // Ensure every allocation is present in set before requestResidency.
+            [set removeAllAllocations];
+            for (const auto &b : batches) {
+                for (void *p : b.bufs) [set addAllocation:(__bridge id<MTLBuffer>)p];
+            }
+            [set commit];
+            [set requestResidency];
+            return true;
+        }
+
+        [set removeAllAllocations];
+        dispatch_queue_t io_q = dispatch_get_global_queue(
+            low_priority ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0);
+        dispatch_group_t grp = dispatch_group_create();
+        const std::atomic<bool> *cancel_ptr = &cancel;
+        const auto start_read = [&](size_t idx) {
+            const Batch &b = batches[idx];
+            const MappedFile *mf = b.is_dflash ? &dflash_map_ : &weight_map_;
+            const uint64_t boff = b.off;
+            const uint64_t blen = b.end - b.off;
+            dispatch_group_async(grp, io_q, ^{
+                mf->page_in_range(boff, blen, cancel_ptr, max_workers, low_priority);
+            });
+        };
+
+        start_read(0);
+        for (size_t i = 0; i < batches.size(); ++i) {
+            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+            if (cancel.load(std::memory_order_acquire)) {
+                [set endResidency];
+                [set removeAllAllocations];
+                [set commit];
+                return false;
+            }
+            if (i + 1 < batches.size()) {
+                start_read(i + 1);
+            }
+            for (void *p : batches[i].bufs) {
+                [set addAllocation:(__bridge id<MTLBuffer>)p];
+            }
+            [set commit];
+            [set requestResidency];
+        }
+        (void)mtl_device;
+        return true;
     }
+}
+
+void GgufStore::page_in_layer_non_moe(uint32_t layer, const std::atomic<bool> *cancel) const {
+    if (!weight_map_.base) return;
+    const int32_t target = static_cast<int32_t>(layer);
+    for (const auto &sp : weight_spans_) {
+        if (cancel && cancel->load(std::memory_order_acquire)) return;
+        if (sp.layer == target && !sp.is_moe) {
+            weight_map_.page_in_range(sp.file_off, sp.len, cancel, 8u, false);
+        }
+    }
+}
+
+void GgufStore::page_in_layer_full(uint32_t layer, const std::atomic<bool> *cancel) const {
+    if (!weight_map_.base) return;
+    const int32_t target = static_cast<int32_t>(layer);
+    uint64_t lo = UINT64_MAX;
+    uint64_t hi = 0;
+    for (const auto &sp : weight_spans_) {
+        if (sp.layer == target) {
+            lo = std::min(lo, sp.file_off);
+            hi = std::max(hi, sp.file_off + sp.len);
+        }
+    }
+    if (lo < hi) {
+        weight_map_.page_in_range(lo, hi - lo, cancel, 8u, false);
+    }
+}
+
+void GgufStore::page_in_tail(bool include_output_weight, const std::atomic<bool> *cancel) const {
+    if (weight_map_.base) {
+        for (const auto &sp : weight_spans_) {
+            if (cancel && cancel->load(std::memory_order_acquire)) return;
+            if (sp.layer != -1 || sp.is_token_embd) continue;
+            if (sp.is_output && !include_output_weight) continue;
+            weight_map_.page_in_range(sp.file_off, sp.len, cancel, 8u, false);
+        }
+    }
+    if (dflash_map_.base && (!cancel || !cancel->load(std::memory_order_acquire))) {
+        dflash_map_.page_in_range(0, dflash_map_.size, cancel, 8u, false);
+    }
+}
+
+bool GgufStore::gather_token_embd_rows(const TensorView *tv_embd, const uint32_t *tokens, uint32_t n_tokens,
+                                       uint8_t *dst, uint64_t dst_cap) const {
+    if (!tv_embd || !tokens || !dst || n_tokens == 0 || !weight_map_.base || weight_map_.fd < 0) return false;
+    if (tv_embd->buffer_idx >= weight_spans_.size()) return false;
+    const uint64_t K = tv_embd->dims[0];
+    const uint64_t V = tv_embd->dims[1];
+    uint64_t row_bytes = 0;
+    if (tv_embd->type == GgmlType::Q8_0) row_bytes = (K / 32ULL) * 34ULL;
+    else if (tv_embd->type == GgmlType::Q5_K) row_bytes = (K / 256ULL) * 176ULL;
+    else return false;
+    if (static_cast<uint64_t>(n_tokens) * row_bytes > dst_cap) return false;
+
+    const uint64_t base_off = weight_spans_[tv_embd->buffer_idx].file_off + tv_embd->metal_offset;
+    const int fd = weight_map_.fd;
+    // Direct cached pread avoids mmap minor page faults while still populating clean UBC file pages.
+    if (n_tokens >= 8u) {
+        const size_t nw = std::min<size_t>(16u, n_tokens);
+        dispatch_apply(nw, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+            const size_t lo = (w * n_tokens) / nw;
+            const size_t hi = ((w + 1u) * n_tokens) / nw;
+            for (size_t i = lo; i < hi; ++i) {
+                const uint64_t tid = std::min<uint64_t>(tokens[i], V - 1ULL);
+                const uint64_t off = base_off + tid * row_bytes;
+                uint64_t done = 0;
+                while (done < row_bytes) {
+                    ssize_t got = ::pread(fd, dst + i * row_bytes + done,
+                                          static_cast<size_t>(row_bytes - done),
+                                          static_cast<off_t>(off + done));
+                    if (got < 0 && errno == EINTR) continue;
+                    if (got <= 0) break;
+                    done += static_cast<uint64_t>(got);
+                }
+            }
+        });
+    } else {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const uint64_t tid = std::min<uint64_t>(tokens[i], V - 1ULL);
+            const uint64_t off = base_off + tid * row_bytes;
+            uint64_t done = 0;
+            while (done < row_bytes) {
+                ssize_t got = ::pread(fd, dst + static_cast<uint64_t>(i) * row_bytes + done,
+                                      static_cast<size_t>(row_bytes - done),
+                                      static_cast<off_t>(off + done));
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) break;
+                done += static_cast<uint64_t>(got);
+            }
+        }
+    }
+    return true;
+}
+
+uint64_t GgufStore::gather_moe_experts(const TensorView *tv_gate, const TensorView *tv_up, const TensorView *tv_down,
+                                       const uint32_t *unique_eids, uint32_t K, uint8_t *dst_base,
+                                       uint64_t gate_d_off, uint64_t gate_s_off,
+                                       uint64_t up_d_off, uint64_t up_s_off,
+                                       uint64_t down_d_off, uint64_t down_s_off) const {
+    if (!weight_map_.base || weight_map_.fd < 0 || K == 0) return 0;
+    const uint64_t exp_elems = tv_gate->dims[0] * tv_gate->dims[1]; // 2048 * 512 = 1M
+    const uint64_t d_sz = exp_elems / 2ULL;                         // 524,288 B
+    const uint64_t iq4_s_sz = (exp_elems / 32ULL) * 2ULL;           //  65,536 B
+    const uint64_t down_s_sz = (tv_down->type == GgmlType::Q4_SOA32) ? ((exp_elems / 32ULL) * 4ULL) : iq4_s_sz;
+
+    const uint64_t g_dbase = weight_spans_[tv_gate->buffer_idx].file_off + tv_gate->metal_offset;
+    const uint64_t g_sbase = weight_spans_[tv_gate->buffer_idx].file_off + tv_gate->scale_offset;
+    const uint64_t u_dbase = weight_spans_[tv_up->buffer_idx].file_off   + tv_up->metal_offset;
+    const uint64_t u_sbase = weight_spans_[tv_up->buffer_idx].file_off   + tv_up->scale_offset;
+    const uint64_t d_dbase = weight_spans_[tv_down->buffer_idx].file_off + tv_down->metal_offset;
+    const uint64_t d_sbase = weight_spans_[tv_down->buffer_idx].file_off + tv_down->scale_offset;
+
+    // Coalesce contiguous runs of active expert IDs into single pread calls (both file_off and dst are
+    // contiguous for adjacent unique_eids[ci..ci+run-1]), then execute direct cached pread across 16 threads.
+    // Direct cached pread avoids 16 KiB mmap minor page faults (~40-55 GB/s on UBC hits, ~6.5-7 GB/s on SSD misses)
+    // while still populating the exact same clean UBC file pages for later Metal wiring.
+    struct SliceCopy {
+        uint64_t file_off;
+        uint8_t *dst;
+        uint64_t len;
+    };
+    std::vector<SliceCopy> copies;
+    copies.reserve(static_cast<size_t>(K) * 6u);
+    auto push_plane = [&](uint64_t fbase_off, uint64_t dst_off, uint64_t stride) {
+        uint32_t ci = 0;
+        while (ci < K) {
+            uint32_t run = 1u;
+            while (ci + run < K && unique_eids[ci + run] == unique_eids[ci] + run &&
+                   static_cast<uint64_t>(run + 1u) * stride <= (4ULL << 20)) {
+                ++run;
+            }
+            copies.push_back(SliceCopy{
+                fbase_off + static_cast<uint64_t>(unique_eids[ci]) * stride,
+                dst_base + dst_off + static_cast<uint64_t>(ci) * stride,
+                static_cast<uint64_t>(run) * stride,
+            });
+            ci += run;
+        }
+    };
+    push_plane(g_dbase, gate_d_off, d_sz);
+    push_plane(g_sbase, gate_s_off, iq4_s_sz);
+    push_plane(u_dbase, up_d_off,   d_sz);
+    push_plane(u_sbase, up_s_off,   iq4_s_sz);
+    push_plane(d_dbase, down_d_off, d_sz);
+    push_plane(d_sbase, down_s_off, down_s_sz);
+
+    // Sort by file offset for optimal NVMe locality.
+    std::sort(copies.begin(), copies.end(), [](const SliceCopy &a, const SliceCopy &b) {
+        return a.file_off < b.file_off;
+    });
+
+    uint64_t total_bytes = 0;
+    for (const auto &c : copies) total_bytes += c.len;
+
+    const int fd = weight_map_.fd;
+    const size_t nc = copies.size();
+    const SliceCopy *cptr = copies.data();
+    const size_t nw = std::min<size_t>(16u, nc);
+    std::atomic<size_t> next{0};
+    std::atomic<size_t> *np = &next;
+    dispatch_apply(nw, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t) {
+        while (true) {
+            const size_t i = np->fetch_add(1, std::memory_order_relaxed);
+            if (i >= nc) break;
+            uint64_t done = 0;
+            while (done < cptr[i].len) {
+                ssize_t got = ::pread(fd, cptr[i].dst + done,
+                                      static_cast<size_t>(cptr[i].len - done),
+                                      static_cast<off_t>(cptr[i].file_off + done));
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) break;
+                done += static_cast<uint64_t>(got);
+            }
+        }
+    });
+    return total_bytes;
 }
 
 std::vector<void *> GgufStore::all_buffers() const {

@@ -205,6 +205,9 @@ fn handle_chat_completions(
         let _ = write_error_response(stream, 503, "model is still loading");
         return;
     }
+    if !shared.residency_held.load(Ordering::Acquire) {
+        let _ = cmd_tx.try_send(WorkerCommand::Prefetch);
+    }
     let chat_req: ChatCompletionRequest = match serde_json::from_slice(&req.body) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -243,6 +246,9 @@ fn handle_responses(
     if !shared.ready.load(Ordering::Acquire) {
         let _ = write_error_response(stream, 503, "model is still loading");
         return;
+    }
+    if !shared.residency_held.load(Ordering::Acquire) {
+        let _ = cmd_tx.try_send(WorkerCommand::Prefetch);
     }
     let resp_req: ResponsesRequest = match serde_json::from_slice(&req.body) {
         Ok(parsed) => parsed,

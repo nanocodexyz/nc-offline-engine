@@ -118,6 +118,21 @@ int main(int argc, char **argv) {
         CHECK(evict(15), "idle weights can be reclaimed without a write");
         CHECK(map.resident_bytes() == 0, "resident_bytes reports the eviction");
 
+        // Selective partial page_in_range must bring back only the requested slice and respect cancellation.
+        {
+            const std::atomic<bool> cancelled{true};
+            map.page_in_range(64ULL << 20, 64ULL << 20, &cancelled);
+            CHECK(pages_with(map, MINCORE_INCORE) == 0, "cancelled page_in_range reads nothing");
+
+            map.page_in_range(64ULL << 20, 64ULL << 20);
+            const uint64_t partial = pages_with(map, MINCORE_INCORE);
+            const uint64_t want_pages = (64ULL << 20) / kPage;
+            CHECK(partial >= want_pages && partial <= want_pages + 256,
+                  "selective page_in_range brought back %llu pages (expected ~%llu of %llu)",
+                  partial, want_pages, n_pages);
+            CHECK(evict(15), "selective page_in_range pages stay clean and evictable");
+        }
+
         id<MTLResidencySet> set = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
         map.page_in((__bridge void *)device, (__bridge void *)set);
         CHECK(pages_with(map, MINCORE_INCORE) == n_pages && map.resident_bytes() == kSize, "page_in brings every page back");
@@ -141,6 +156,24 @@ int main(int argc, char **argv) {
         end_hold();
         for (void *b : bufs) CFRelease(b);
         map.close();
+
+        // Granular multi-buffer views (including overlapping 16 KiB boundary pages) stay clean and evictable.
+        {
+            const int gfd = ::dup(check_fd);
+            q4hal::MappedFile gmap;
+            std::vector<void *> gbufs;
+            const uint64_t goffs[3] = {0, (64ULL << 20) - kPage, 128ULL << 20};
+            const uint64_t gsizes[3] = {64ULL << 20, (64ULL << 20) + kPage, 128ULL << 20};
+            const bool gok = gmap.map((__bridge void *)device, gfd, kSize, 3, goffs, gsizes, gbufs);
+            CHECK(gok && gbufs.size() == 3, "granular overlapping views map cleanly");
+            if (gok) {
+                for (void *b : gbufs) CFRelease(b);
+                gmap.close();
+            } else {
+                ::close(gfd);
+            }
+        }
+
         map.base = ::mmap(nullptr, kSize, PROT_READ, MAP_SHARED, check_fd, 0);
         map.size = kSize;
         CHECK(evict(15), "releasing the buffers leaves nothing wired");

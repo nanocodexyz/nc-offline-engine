@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -139,8 +140,21 @@ struct MappedFile {
     void close();
     // Estimate from sampled pages.
     uint64_t resident_bytes() const;
+    // Reads missing pages in [off, off + len) back into the page cache in parallel.
+    void page_in_range(uint64_t off, uint64_t len, const std::atomic<bool> *cancel = nullptr,
+                       size_t max_workers = 8u, bool low_priority = false) const;
     // Reads missing pages back and adds a wired view of each slice to the residency set.
     void page_in(void *mtl_device, void *residency_set) const;
+};
+
+struct BufferSpan {
+    uint64_t file_off = 0;
+    uint64_t len = 0;
+    int32_t layer = -1;
+    bool is_moe = false;
+    bool is_token_embd = false;
+    bool is_output = false;
+    bool is_cs2 = false;
 };
 
 // Maps fd, or reads it into anonymous buffers if mapping fails. Always consumes fd.
@@ -170,9 +184,31 @@ public:
     // Bytes backed by clean file pages, and how many of them are in memory now. Both are 0 for the anonymous fallback.
     uint64_t mapped_bytes() const;
     uint64_t resident_bytes() const;
-    // Pages the mapped files in and wires weight_set, the id<MTLResidencySet> holding all_buffers().
+    // Pages the mapped files in and wires weight_set directly without temporary view double-wiring.
     void wire(void *mtl_device, void *weight_set) const;
+    // Cancellable background version of wire(); returns true if fully wired, false if cancelled.
+    bool wire_cancellable(void *mtl_device, void *weight_set, const std::atomic<bool> &cancel,
+                          size_t max_workers = 4u, bool low_priority = true) const;
     std::vector<void *> all_buffers() const; // unretained id<MTLBuffer>: weights and DFlash2
+    bool has_granular_buffers() const {
+        return weight_map_.base != nullptr && weight_spans_.size() == metal_buffers_.size() && weight_spans_.size() > 16u;
+    }
+    const MappedFile &weight_map() const { return weight_map_; }
+    const MappedFile &dflash_map() const { return dflash_map_; }
+    const std::vector<BufferSpan> &weight_spans() const { return weight_spans_; }
+
+    // Selective / layer-order cold page-in helpers (operate on clean MAP_SHARED file pages).
+    void page_in_layer_non_moe(uint32_t layer, const std::atomic<bool> *cancel = nullptr) const;
+    void page_in_layer_full(uint32_t layer, const std::atomic<bool> *cancel = nullptr) const;
+    void page_in_tail(bool include_output_weight, const std::atomic<bool> *cancel = nullptr) const;
+    bool gather_token_embd_rows(const TensorView *tv_embd, const uint32_t *tokens, uint32_t n_tokens,
+                                uint8_t *dst, uint64_t dst_cap) const;
+    // Pages in (only missing) and copies K unique experts into a compact scratch buffer; returns bytes advised from SSD.
+    uint64_t gather_moe_experts(const TensorView *tv_gate, const TensorView *tv_up, const TensorView *tv_down,
+                                const uint32_t *unique_eids, uint32_t K, uint8_t *dst_base,
+                                uint64_t gate_d_off, uint64_t gate_s_off,
+                                uint64_t up_d_off, uint64_t up_s_off,
+                                uint64_t down_d_off, uint64_t down_s_off) const;
 
     const TensorView *find(const std::string &name) const;
     const TensorView &require(const std::string &name) const;
@@ -226,6 +262,7 @@ private:
     std::unordered_map<std::string, TensorView> tensors_;
     std::unordered_map<std::string, RawTensorMeta> raw_meta_;
     std::vector<void *> metal_buffers_; // retained id<MTLBuffer>
+    std::vector<BufferSpan> weight_spans_;
 
     int ple_fd_ = -1;
     uint64_t ple_file_size_ = 0;

@@ -53,6 +53,7 @@ pub(crate) struct SharedState {
     pub load_failed: AtomicBool,
     pub ane_ready: AtomicBool,
     pub dflash_ready: AtomicBool,
+    pub residency_held: AtomicBool,
     pub context_window: AtomicU32,
     pub request_seq: AtomicU64,
     /// Requests whose response has not been written completely.
@@ -74,6 +75,7 @@ impl SharedState {
             load_failed: AtomicBool::new(false),
             ane_ready: AtomicBool::new(false),
             dflash_ready: AtomicBool::new(false),
+            residency_held: AtomicBool::new(false),
             context_window: AtomicU32::new(initial_context_window),
             request_seq: AtomicU64::new(1),
             open_requests: Arc::new(AtomicU32::new(0)),
@@ -315,6 +317,7 @@ pub(crate) enum WorkerCommand {
     Abort {
         request_id: RequestId,
     },
+    Prefetch,
     Status {
         reply_tx: SyncSender<StatusSnapshot>,
     },
@@ -439,6 +442,7 @@ struct HardwareWorker {
     trace_tx: Sender<TraceLogJob>,
     hold: ResidencyHold,
     residency: ResidencyStatus,
+    prefetched_cold: Option<(u64, u64)>,
     restore_failed: bool,
 }
 
@@ -465,7 +469,6 @@ pub(crate) fn run_worker_thread(
         .context_window
         .store(worker.context_window, Ordering::Release);
     shared.ready.store(true, Ordering::Release);
-    worker.warm_metal_tables();
     worker.run_loop(cmd_rx);
     Ok(())
 }
@@ -496,9 +499,15 @@ impl HardwareWorker {
             enable_fp16_ane: false,
             metal_budget_bytes: cfg.metal_budget_bytes(),
         };
-        let hal = HalHandle::create(&hal_cfg)?;
+        let (hal, tokenizer) = std::thread::scope(|s| {
+            let tok_job = s.spawn(|| load_tokenizer(paths));
+            let hal_res = HalHandle::create(&hal_cfg);
+            let tok_res = tok_job
+                .join()
+                .map_err(|_| "tokenizer loader thread panicked".to_owned())?;
+            Ok::<_, String>((hal_res?, Arc::new(tok_res?)))
+        })?;
         let info = hal.info();
-        let tokenizer = Arc::new(load_tokenizer(paths)?);
         let stop_filter = StopFilter::new(&tokenizer, &info);
         let dflash_ready = cfg.dflash_enabled && info.dflash_ready != 0;
         let kv_context = cfg.max_kv_pages.saturating_mul(KV_PAGE_TOKENS);
@@ -539,6 +548,7 @@ impl HardwareWorker {
             trace_tx,
             hold: ResidencyHold::new(residency_hold_ms()),
             residency: ResidencyStatus::default(),
+            prefetched_cold: None,
             restore_failed: false,
         })
     }
@@ -554,6 +564,7 @@ impl HardwareWorker {
             return (0, 0);
         };
         self.hold.on_compute(self.now_ms());
+        self.shared.residency_held.store(true, Ordering::Release);
         let cold_ms = res.elapsed_us / 1000;
         if res.paged_in_bytes > 0 {
             self.residency.cold_starts_total = self.residency.cold_starts_total.saturating_add(1);
@@ -566,11 +577,21 @@ impl HardwareWorker {
     fn step_residency_hold(&mut self) {
         match self.hold.on_idle(self.now_ms()) {
             HoldStep::None => {}
-            HoldStep::Beat => self.hold.held = self.hal.keep_residency(),
-            HoldStep::Drop => self.hal.drop_residency(),
+            HoldStep::Beat => {
+                self.hold.held = self.hal.keep_residency();
+                self.shared
+                    .residency_held
+                    .store(self.hold.held, Ordering::Release);
+            }
+            HoldStep::Drop => {
+                self.hal.drop_residency();
+                self.shared.residency_held.store(false, Ordering::Release);
+                self.prefetched_cold = None;
+            }
         }
     }
 
+    #[cfg(all(test, stub_hal))]
     fn warm_metal_tables(&mut self) {
         let _ = self.ensure_resident();
         let tok = [self.stop_filter.pad];
@@ -665,6 +686,15 @@ impl HardwareWorker {
                 self.handle_abort(request_id);
                 false
             }
+            WorkerCommand::Prefetch => {
+                if !self.hold.held && self.weights_loaded() {
+                    let (cold_ms, cold_bytes) = self.ensure_resident();
+                    if cold_bytes > 0 || cold_ms > 0 {
+                        self.prefetched_cold = Some((cold_ms, cold_bytes));
+                    }
+                }
+                false
+            }
             WorkerCommand::Status { reply_tx } => {
                 let snap = self.build_status_snapshot();
                 let _ = reply_tx.try_send(snap);
@@ -689,7 +719,17 @@ impl HardwareWorker {
         let prompt_ids = submit.prompt_tokens.clone();
         let now = self.now_ms();
         // Released weights are restored by the scheduler, which charges the cost to this request.
-        let (cold_ms, cold_bytes) = if self.weights_loaded() {
+        let (cold_ms, cold_bytes) = if let Some(pre) = self.prefetched_cold.take() {
+            let (extra_ms, extra_bytes) = if self.weights_loaded() {
+                self.ensure_resident()
+            } else {
+                (0, 0)
+            };
+            (
+                pre.0.saturating_add(extra_ms),
+                pre.1.saturating_add(extra_bytes),
+            )
+        } else if self.weights_loaded() {
             self.ensure_resident()
         } else {
             (0, 0)
@@ -923,6 +963,8 @@ impl HardwareWorker {
     fn handle_release_weights(&mut self) {
         if self.hal.release_weights().is_ok() {
             self.hold.held = false;
+            self.shared.residency_held.store(false, Ordering::Release);
+            self.prefetched_cold = None;
             let _ = self.scheduler.apply_weights_released(self.now_ms());
         }
     }
@@ -2007,6 +2049,25 @@ mod idle_cycle_tests {
             assert!(status_when(tx, |s| !s.weights_loaded).is_some());
             assert!(!outcome(&submit(tx)));
             assert!(outcome(&submit(tx)));
+        });
+    }
+
+    #[test]
+    fn early_prefetch_warms_residency_and_preserves_cold_accounting() {
+        with_worker(100, 0, "stub", |tx| {
+            assert!(outcome(&submit(tx)));
+            let idle = status_when(tx, |s| !s.residency.residency_held);
+            assert!(idle.is_some_and(|s| s.residency.weights_resident_bytes == 0));
+
+            let _ = tx.send(WorkerCommand::Prefetch);
+            let warmed = status_when(tx, |s| {
+                s.residency.residency_held && s.residency.cold_starts_total == 1
+            });
+            assert!(warmed.is_some_and(|s| s.residency.last_cold_start_bytes > 0));
+
+            assert!(outcome(&submit(tx)));
+            let after = status_when(tx, |_| true);
+            assert!(after.is_some_and(|s| s.residency.cold_starts_total == 1));
         });
     }
 }

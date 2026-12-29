@@ -5,16 +5,20 @@
 #include "../kernels/qwen4_abi.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
+#include <functional>
 #include <memory>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <thread>
 #include <unistd.h>
 
 namespace q4hal {
@@ -540,7 +544,30 @@ struct Qwen4Engine::Impl {
     uint64_t scratch_bytes = 0;
     id<MTLResidencySet> state_set = nil;  // KV pages, lane state, scratch: anonymous memory
     id<MTLResidencySet> weight_set = nil; // clean file pages; nil until first use or when unsupported
+    id<MTLResidencySet> core_set = nil;   // non-MoE core buffers wired early during cold streaming
     bool residency_held = false;
+
+    // Cold-start selective / layer-pipelined streaming state + background full wiring
+    static constexpr uint32_t kColdCompactMaxExperts = 160u;
+    id<MTLBuffer> cold_embd_buf = nil;
+    id<MTLBuffer> cold_moe_scratch = nil;
+    uint32_t cold_moe_scratch_cap_experts = 0;
+    std::atomic<bool> cold_streaming_mode{false};
+    std::atomic<bool> weight_set_partial{false};
+    std::atomic<bool> core_prefetch_cancel{false};
+    std::atomic<bool> core_prefetch_active{false};
+    std::atomic<bool> core_prefetch_full{false};
+    std::atomic<bool> core_full_done{false};
+    std::atomic<int32_t> core_layer_ready{-1};
+    std::atomic<bool> core_tail_ready{false};
+    std::mutex core_cv_mu;
+    std::condition_variable core_cv;
+    std::thread core_prefetch_thread;
+
+    std::atomic<bool> bg_wire_cancel{false};
+    std::atomic<bool> bg_wire_running{false};
+    std::atomic<bool> bg_wire_done{false};
+    std::thread bg_wire_thread;
     bool weights_loaded = false;
     bool ane_loaded = false;
     bool ane_requested = false;
@@ -764,10 +791,12 @@ struct Qwen4Engine::Impl {
         NSError *nserr = nil;
         state_set = [device newResidencySetWithDescriptor:desc error:&nserr];
         weight_set = [device newResidencySetWithDescriptor:desc error:&nserr];
+        core_set = [device newResidencySetWithDescriptor:desc error:&nserr];
         for (void *p : store.all_buffers()) [weight_set addAllocation:(__bridge id<MTLBuffer>)p];
         [weight_set commit];
         const id<MTLAllocation> state[] = {kv_pool, idx_pool, gdn_conv_state, gdn_ssm_state, ple_history,
-                                           qsa_pending_k, df_ring_k, df_ring_v, scratch_heap};
+                                           qsa_pending_k, df_ring_k, df_ring_v, scratch_heap, buf_exp_ids,
+                                           buf_splitk_part};
         for (id<MTLAllocation> a : state) {
             if (a) [state_set addAllocation:a];
         }
@@ -826,23 +855,315 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    void stop_core_prefetch() {
+        core_prefetch_cancel.store(true, std::memory_order_release);
+        core_cv.notify_all();
+        if (core_prefetch_thread.joinable()) {
+            core_prefetch_thread.join();
+        }
+        core_prefetch_active.store(false, std::memory_order_release);
+        core_prefetch_cancel.store(false, std::memory_order_release);
+    }
+
+    void ensure_weight_set_complete() {
+        if (!weight_set || !weight_set_partial.load(std::memory_order_acquire)) return;
+        drain_async();
+        [weight_set removeAllAllocations];
+        for (void *p : store.all_buffers()) {
+            [weight_set addAllocation:(__bridge id<MTLBuffer>)p];
+        }
+        [weight_set commit];
+        weight_set_partial.store(false, std::memory_order_release);
+    }
+
+    void start_core_prefetch(bool full_layers) {
+        stop_core_prefetch();
+        discard_preencoded();
+        core_prefetch_full.store(full_layers, std::memory_order_release);
+        core_full_done.store(false, std::memory_order_release);
+        core_layer_ready.store(-1, std::memory_order_release);
+        core_tail_ready.store(false, std::memory_order_release);
+        core_prefetch_cancel.store(false, std::memory_order_release);
+        core_prefetch_active.store(true, std::memory_order_release);
+        const bool wire_full_ws = (full_layers && weight_set != nil && !bg_wire_running.load(std::memory_order_acquire));
+        if (wire_full_ws) {
+            drain_async();
+            release_cold_scratch();
+            if (core_set) {
+                [core_set endResidency];
+                [core_set removeAllAllocations];
+                [core_set commit];
+            }
+            [weight_set removeAllAllocations];
+            [weight_set commit];
+            weight_set_partial.store(true, std::memory_order_release);
+        } else if (!full_layers && core_set) {
+            [core_set removeAllAllocations];
+        }
+        core_prefetch_thread = std::thread([this, full_layers, wire_full_ws]() {
+            @autoreleasepool {
+                const uint32_t nl = store.dims().num_layers;
+                const auto &spans = store.weight_spans();
+                auto wire_core_layers = [&](uint32_t l_lo, uint32_t l_hi, bool add_tail) {
+                    if (!core_set || core_prefetch_cancel.load(std::memory_order_acquire)) return;
+                    for (size_t i = 0; i < spans.size(); ++i) {
+                        const auto &sp = spans[i];
+                        const bool is_layer_core = (!sp.is_moe && sp.layer >= static_cast<int32_t>(l_lo) &&
+                                                    sp.layer <= static_cast<int32_t>(l_hi));
+                        const bool is_tail_core = (add_tail && sp.layer == -1 && !sp.is_token_embd);
+                        if (is_layer_core || is_tail_core) {
+                            void *p = store.metal_buffer(static_cast<uint32_t>(i));
+                            if (p) [core_set addAllocation:(__bridge id<MTLBuffer>)p];
+                        }
+                    }
+                    if (add_tail && store.dflash_buffer()) {
+                        [core_set addAllocation:(__bridge id<MTLBuffer>)store.dflash_buffer()];
+                    }
+                    [core_set commit];
+                    [core_set requestResidency];
+                };
+                auto wire_ws_layers = [&](uint32_t l_lo, uint32_t l_hi) {
+                    if (!wire_full_ws || core_prefetch_cancel.load(std::memory_order_acquire)) return;
+                    for (size_t i = 0; i < spans.size(); ++i) {
+                        const auto &sp = spans[i];
+                        if (sp.layer >= static_cast<int32_t>(l_lo) && sp.layer <= static_cast<int32_t>(l_hi)) {
+                            void *p = store.metal_buffer(static_cast<uint32_t>(i));
+                            if (p) [weight_set addAllocation:(__bridge id<MTLBuffer>)p];
+                        }
+                    }
+                    [weight_set commit];
+                    [weight_set requestResidency];
+                };
+
+                uint32_t batch_start = 0u;
+                for (uint32_t L = 0; L < nl; ++L) {
+                    if (core_prefetch_cancel.load(std::memory_order_acquire)) break;
+                    if (full_layers) {
+                        store.page_in_layer_full(L, &core_prefetch_cancel);
+                        // Wire full layers incrementally directly into weight_set so GPU prefill runs on
+                        // wired buffers with zero AGX per-CB re-wiring and no post-prefill bg_wire pass.
+                        if (L == 0u || ((L + 1u) % 4u == 0u) || L == nl - 1u) {
+                            wire_ws_layers(batch_start, L);
+                            batch_start = L + 1u;
+                            {
+                                std::lock_guard<std::mutex> lk(core_cv_mu);
+                                core_layer_ready.store(static_cast<int32_t>(L), std::memory_order_release);
+                            }
+                            core_cv.notify_all();
+                        }
+                    } else {
+                        store.page_in_layer_non_moe(L, &core_prefetch_cancel);
+                        // Wire non-MoE core layers into core_set BEFORE signaling them ready so AGX never
+                        // re-wires non-MoE buffers across the 41 command buffers or cold decode steps.
+                        if (L == 0u || L == 7u || L == 15u || L == 23u || L == 31u || L == nl - 1u) {
+                            wire_core_layers(batch_start, L, false);
+                            batch_start = L + 1u;
+                            {
+                                std::lock_guard<std::mutex> lk(core_cv_mu);
+                                core_layer_ready.store(static_cast<int32_t>(L), std::memory_order_release);
+                            }
+                            core_cv.notify_all();
+                        }
+                    }
+                }
+                if (!core_prefetch_cancel.load(std::memory_order_acquire)) {
+                    store.page_in_tail(true, &core_prefetch_cancel);
+                    if (wire_full_ws && !core_prefetch_cancel.load(std::memory_order_acquire)) {
+                        for (size_t i = 0; i < spans.size(); ++i) {
+                            const auto &sp = spans[i];
+                            if (sp.layer == -1 && !sp.is_token_embd) {
+                                void *p = store.metal_buffer(static_cast<uint32_t>(i));
+                                if (p) [weight_set addAllocation:(__bridge id<MTLBuffer>)p];
+                            }
+                        }
+                        if (store.dflash_buffer()) {
+                            [weight_set addAllocation:(__bridge id<MTLBuffer>)store.dflash_buffer()];
+                        }
+                        [weight_set commit];
+                        [weight_set requestResidency];
+                    } else if (!full_layers) {
+                        wire_core_layers(batch_start, nl - 1u, true);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(core_cv_mu);
+                    core_tail_ready.store(true, std::memory_order_release);
+                }
+                core_cv.notify_all();
+                // Finish wiring token_embd into weight_set while the GPU computes the tail/LM head,
+                // so subsequent prefill chunks and decode run immediately on the warm 1-CB path.
+                if (wire_full_ws && !core_prefetch_cancel.load(std::memory_order_acquire)) {
+                    for (size_t i = 0; i < spans.size(); ++i) {
+                        if (core_prefetch_cancel.load(std::memory_order_acquire)) break;
+                        const auto &sp = spans[i];
+                        if (sp.layer == -1 && sp.is_token_embd) {
+                            store.weight_map().page_in_range(sp.file_off, sp.len, &core_prefetch_cancel, 8u, false);
+                        }
+                    }
+                    if (!core_prefetch_cancel.load(std::memory_order_acquire)) {
+                        for (size_t i = 0; i < spans.size(); ++i) {
+                            const auto &sp = spans[i];
+                            if (sp.layer == -1 && sp.is_token_embd) {
+                                void *p = store.metal_buffer(static_cast<uint32_t>(i));
+                                if (p) [weight_set addAllocation:(__bridge id<MTLBuffer>)p];
+                            }
+                        }
+                        [weight_set commit];
+                        [weight_set requestResidency];
+                        weight_set_partial.store(false, std::memory_order_release);
+                        cold_streaming_mode.store(false, std::memory_order_release);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(core_cv_mu);
+                    if (full_layers && !core_prefetch_cancel.load(std::memory_order_acquire)) {
+                        core_full_done.store(true, std::memory_order_release);
+                    }
+                    core_prefetch_active.store(false, std::memory_order_release);
+                }
+                core_cv.notify_all();
+            }
+        });
+    }
+
+    void wait_core_layer(int32_t L) {
+        if (core_layer_ready.load(std::memory_order_acquire) >= L) return;
+        std::unique_lock<std::mutex> lk(core_cv_mu);
+        core_cv.wait(lk, [&]() {
+            return core_layer_ready.load(std::memory_order_acquire) >= L ||
+                   !core_prefetch_active.load(std::memory_order_acquire);
+        });
+    }
+
+    void wait_core_tail() {
+        if (core_tail_ready.load(std::memory_order_acquire)) return;
+        std::unique_lock<std::mutex> lk(core_cv_mu);
+        core_cv.wait(lk, [&]() {
+            return core_tail_ready.load(std::memory_order_acquire) ||
+                   !core_prefetch_active.load(std::memory_order_acquire);
+        });
+    }
+
+    void release_cold_scratch() {
+        if (cold_moe_scratch && state_set) {
+            [state_set removeAllocation:cold_moe_scratch];
+            [state_set commit];
+        }
+        cold_moe_scratch = nil;
+        cold_moe_scratch_cap_experts = 0;
+    }
+
+    void reap_bg_wire() {
+        if (bg_wire_done.load(std::memory_order_acquire)) {
+            if (bg_wire_thread.joinable()) bg_wire_thread.join();
+            bg_wire_done.store(false, std::memory_order_release);
+            if (!cold_streaming_mode.load(std::memory_order_acquire)) {
+                discard_preencoded();
+                release_cold_scratch();
+                cold_embd_buf = nil;
+                if (core_set) {
+                    [core_set endResidency];
+                    [core_set removeAllAllocations];
+                    [core_set commit];
+                }
+            }
+        }
+    }
+
+    void stop_bg_wire() {
+        bg_wire_cancel.store(true, std::memory_order_release);
+        if (bg_wire_thread.joinable()) {
+            bg_wire_thread.join();
+        }
+        bg_wire_running.store(false, std::memory_order_release);
+        bg_wire_done.store(false, std::memory_order_release);
+        bg_wire_cancel.store(false, std::memory_order_release);
+        stop_core_prefetch();
+        cold_streaming_mode.store(false, std::memory_order_release);
+        core_full_done.store(false, std::memory_order_release);
+        release_cold_scratch();
+        cold_embd_buf = nil;
+    }
+
+    void start_bg_wire() {
+        reap_bg_wire();
+        if (bg_wire_running.load(std::memory_order_acquire) ||
+            !cold_streaming_mode.load(std::memory_order_acquire) ||
+            !weight_set) {
+            return;
+        }
+        discard_preencoded();
+        stop_core_prefetch();
+        ensure_weight_set_complete();
+        // Drop the large prefill scratch buffer before wiring 22 GB so anonymous memory stays minimal (0 swapouts).
+        release_cold_scratch();
+        bg_wire_cancel.store(false, std::memory_order_release);
+        bg_wire_done.store(false, std::memory_order_release);
+        bg_wire_running.store(true, std::memory_order_release);
+        void *dev_ptr = (__bridge void *)device;
+        void *ws_ptr = (__bridge void *)weight_set;
+        bg_wire_thread = std::thread([this, dev_ptr, ws_ptr]() {
+            const bool ok = store.wire_cancellable(dev_ptr, ws_ptr, bg_wire_cancel, 8u, false);
+            if (ok) {
+                cold_streaming_mode.store(false, std::memory_order_release);
+            }
+            bg_wire_running.store(false, std::memory_order_release);
+            bg_wire_done.store(true, std::memory_order_release);
+        });
+    }
+
+    id<MTLBuffer> ensure_cold_embd_buf() {
+        if (!cold_embd_buf) {
+            const uint64_t bytes = static_cast<uint64_t>(max_prefill_tile) * 2176ULL;
+            cold_embd_buf = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        }
+        return cold_embd_buf;
+    }
+
+    id<MTLBuffer> ensure_cold_moe_scratch(uint32_t need_experts) {
+        const uint32_t target = std::min(kColdCompactMaxExperts, ((need_experts + 15u) & ~15u));
+        if (!cold_moe_scratch || cold_moe_scratch_cap_experts < target) {
+            if (cold_moe_scratch && state_set) {
+                [state_set removeAllocation:cold_moe_scratch];
+            }
+            const uint64_t kE = std::max(16u, target);
+            const uint64_t bytes = kE * (3ULL * 524288ULL + 2ULL * 65536ULL + 131072ULL);
+            cold_moe_scratch = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            cold_moe_scratch_cap_experts = cold_moe_scratch ? static_cast<uint32_t>(kE) : 0u;
+            if (cold_moe_scratch && state_set) {
+                [state_set addAllocation:cold_moe_scratch];
+                [state_set commit];
+                [state_set requestResidency];
+            }
+        }
+        return cold_moe_scratch;
+    }
+
     void unwire() {
         drain_async();
+        stop_bg_wire();
+        if (core_set) {
+            [core_set endResidency];
+            [core_set removeAllAllocations];
+            [core_set commit];
+        }
         if (residency_held) {
             [weight_set endResidency];
             [state_set endResidency];
         }
+        ensure_weight_set_complete();
         residency_held = false;
     }
 
     void clear_residency_sets() {
         unwire();
-        for (id<MTLResidencySet> set : {weight_set, state_set}) {
+        for (id<MTLResidencySet> set : {weight_set, state_set, core_set}) {
             [set removeAllAllocations];
             [set commit];
         }
         weight_set = nil;
         state_set = nil;
+        core_set = nil;
     }
 
     std::atomic<uint64_t> stat_ane_calls{0};
@@ -1165,12 +1486,14 @@ struct Qwen4Engine::Impl {
         return (__bridge id<MTLBuffer>)store.dflash_buffer();
     }
 
-    void encode_embed_hc_init(id<MTLComputeCommandEncoder> enc, uint32_t M) {
+    void encode_embed_hc_init(id<MTLComputeCommandEncoder> enc, uint32_t M,
+                              id<MTLBuffer> custom_embd = nil, uint64_t custom_off = 0) {
         uint32_t hidden = Q4_HIDDEN;
         id<MTLComputePipelineState> st = (tv_token_embd->type == GgmlType::Q8_0)
             ? pso.embed_q8_0_hc_init : pso.embed_q5_k_hc_init;
         [enc setComputePipelineState:st];
-        [enc setBuffer:tv_buf(tv_token_embd) offset:tv_token_embd->metal_offset atIndex:0];
+        [enc setBuffer:(custom_embd ? custom_embd : tv_buf(tv_token_embd))
+                offset:(custom_embd ? custom_off : tv_token_embd->metal_offset) atIndex:0];
         [enc setBuffer:buf_token_ids offset:0 atIndex:1];
         [enc setBuffer:buf_streams offset:0 atIndex:2];
         [enc setBytes:&M length:sizeof(M) atIndex:3];
@@ -1179,12 +1502,14 @@ struct Qwen4Engine::Impl {
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    void encode_embed_f32(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> dst_buf, uint32_t M) {
+    void encode_embed_f32(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> dst_buf, uint32_t M,
+                          id<MTLBuffer> custom_embd = nil, uint64_t custom_off = 0) {
         uint32_t hidden = Q4_HIDDEN;
         id<MTLComputePipelineState> st = (tv_token_embd->type == GgmlType::Q8_0)
             ? pso.embed_q8_0_f32 : pso.embed_q5_k_f32;
         [enc setComputePipelineState:st];
-        [enc setBuffer:tv_buf(tv_token_embd) offset:tv_token_embd->metal_offset atIndex:0];
+        [enc setBuffer:(custom_embd ? custom_embd : tv_buf(tv_token_embd))
+                offset:(custom_embd ? custom_off : tv_token_embd->metal_offset) atIndex:0];
         [enc setBuffer:buf_token_ids offset:0 atIndex:1];
         [enc setBuffer:dst_buf offset:0 atIndex:2];
         [enc setBytes:&M length:sizeof(M) atIndex:3];
@@ -2068,7 +2393,11 @@ struct Qwen4Engine::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    void encode_moe_routed(id<MTLComputeCommandEncoder> enc, const LayerViews &lv, uint32_t M) {
+    void encode_moe_routed(id<MTLComputeCommandEncoder> enc, const LayerViews &lv, uint32_t M,
+                           id<MTLBuffer> custom_scratch = nil,
+                           uint64_t cg_doff = 0, uint64_t cg_soff = 0,
+                           uint64_t cu_doff = 0, uint64_t cu_soff = 0,
+                           uint64_t cd_doff = 0, uint64_t cd_soff = 0) {
         Q4MoeParams mp{};
         mp.M = M;
         mp.hidden = Q4_HIDDEN;
@@ -2081,15 +2410,21 @@ struct Qwen4Engine::Impl {
                               lv.ffn_up_exps->type == GgmlType::IQ4_SOA32 &&
                               (lv.ffn_down_exps->type == GgmlType::Q4_SOA32 || down_is_iq4));
         if (use_soa) {
-            id<MTLBuffer> gbuf = tv_buf(lv.ffn_gate_exps);
-            id<MTLBuffer> ubuf = tv_buf(lv.ffn_up_exps);
-            id<MTLBuffer> dbuf = tv_buf(lv.ffn_down_exps);
+            id<MTLBuffer> gbuf = custom_scratch ? custom_scratch : tv_buf(lv.ffn_gate_exps);
+            id<MTLBuffer> ubuf = custom_scratch ? custom_scratch : tv_buf(lv.ffn_up_exps);
+            id<MTLBuffer> dbuf = custom_scratch ? custom_scratch : tv_buf(lv.ffn_down_exps);
+            const uint64_t g_doff = custom_scratch ? cg_doff : lv.ffn_gate_exps->metal_offset;
+            const uint64_t g_soff = custom_scratch ? cg_soff : lv.ffn_gate_exps->scale_offset;
+            const uint64_t u_doff = custom_scratch ? cu_doff : lv.ffn_up_exps->metal_offset;
+            const uint64_t u_soff = custom_scratch ? cu_soff : lv.ffn_up_exps->scale_offset;
+            const uint64_t d_doff = custom_scratch ? cd_doff : lv.ffn_down_exps->metal_offset;
+            const uint64_t d_soff = custom_scratch ? cd_soff : lv.ffn_down_exps->scale_offset;
             if (M == 1u) {
                 [enc setComputePipelineState:pso.moe_decode_gate_up_swiglu_iq4_soa32];
-                [enc setBuffer:gbuf offset:lv.ffn_gate_exps->metal_offset atIndex:0];
-                [enc setBuffer:gbuf offset:lv.ffn_gate_exps->scale_offset atIndex:1];
-                [enc setBuffer:ubuf offset:lv.ffn_up_exps->metal_offset atIndex:2];
-                [enc setBuffer:ubuf offset:lv.ffn_up_exps->scale_offset atIndex:3];
+                [enc setBuffer:gbuf offset:g_doff atIndex:0];
+                [enc setBuffer:gbuf offset:g_soff atIndex:1];
+                [enc setBuffer:ubuf offset:u_doff atIndex:2];
+                [enc setBuffer:ubuf offset:u_soff atIndex:3];
                 [enc setBuffer:buf_mixed offset:0 atIndex:4];
                 [enc setBuffer:buf_exp_ids offset:0 atIndex:5];
                 [enc setBuffer:buf_moe_inter offset:0 atIndex:6];
@@ -2099,8 +2434,8 @@ struct Qwen4Engine::Impl {
 
                 [enc setComputePipelineState:(down_is_iq4 ? pso.moe_decode_down_weighted_iq4_soa32
                                                           : pso.moe_decode_down_weighted_q4_soa32)];
-                [enc setBuffer:dbuf offset:lv.ffn_down_exps->metal_offset atIndex:0];
-                [enc setBuffer:dbuf offset:lv.ffn_down_exps->scale_offset atIndex:1];
+                [enc setBuffer:dbuf offset:d_doff atIndex:0];
+                [enc setBuffer:dbuf offset:d_soff atIndex:1];
                 [enc setBuffer:buf_moe_inter offset:0 atIndex:2];
                 [enc setBuffer:buf_exp_ids offset:0 atIndex:3];
                 [enc setBuffer:buf_exp_weights offset:0 atIndex:4];
@@ -2126,10 +2461,10 @@ struct Qwen4Engine::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 [enc setComputePipelineState:pso.moe_batch_gate_up_iq4_soa32];
-                [enc setBuffer:gbuf offset:lv.ffn_gate_exps->metal_offset atIndex:0];
-                [enc setBuffer:gbuf offset:lv.ffn_gate_exps->scale_offset atIndex:1];
-                [enc setBuffer:ubuf offset:lv.ffn_up_exps->metal_offset atIndex:2];
-                [enc setBuffer:ubuf offset:lv.ffn_up_exps->scale_offset atIndex:3];
+                [enc setBuffer:gbuf offset:g_doff atIndex:0];
+                [enc setBuffer:gbuf offset:g_soff atIndex:1];
+                [enc setBuffer:ubuf offset:u_doff atIndex:2];
+                [enc setBuffer:ubuf offset:u_soff atIndex:3];
                 [enc setBuffer:buf_mixed offset:0 atIndex:4];
                 [enc setBuffer:buf_moe_offsets offset:0 atIndex:5];
                 [enc setBuffer:buf_moe_sorted offset:0 atIndex:6];
@@ -2142,8 +2477,8 @@ struct Qwen4Engine::Impl {
 
                 [enc setComputePipelineState:(down_is_iq4 ? pso.moe_batch_down_iq4_soa32
                                                           : pso.moe_batch_down_q4_soa32)];
-                [enc setBuffer:dbuf offset:lv.ffn_down_exps->metal_offset atIndex:0];
-                [enc setBuffer:dbuf offset:lv.ffn_down_exps->scale_offset atIndex:1];
+                [enc setBuffer:dbuf offset:d_doff atIndex:0];
+                [enc setBuffer:dbuf offset:d_soff atIndex:1];
                 [enc setBuffer:buf_moe_inter offset:0 atIndex:2];
                 [enc setBuffer:buf_moe_offsets offset:0 atIndex:3];
                 [enc setBuffer:buf_moe_sorted offset:0 atIndex:4];
@@ -2168,10 +2503,10 @@ struct Qwen4Engine::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 [enc setComputePipelineState:pso.moe_prefill_gate_up_iq4_soa32];
-                [enc setBuffer:gbuf offset:lv.ffn_gate_exps->metal_offset atIndex:0];
-                [enc setBuffer:gbuf offset:lv.ffn_gate_exps->scale_offset atIndex:1];
-                [enc setBuffer:ubuf offset:lv.ffn_up_exps->metal_offset atIndex:2];
-                [enc setBuffer:ubuf offset:lv.ffn_up_exps->scale_offset atIndex:3];
+                [enc setBuffer:gbuf offset:g_doff atIndex:0];
+                [enc setBuffer:gbuf offset:g_soff atIndex:1];
+                [enc setBuffer:ubuf offset:u_doff atIndex:2];
+                [enc setBuffer:ubuf offset:u_soff atIndex:3];
                 [enc setBuffer:buf_mixed offset:0 atIndex:4];
                 [enc setBuffer:buf_moe_sorted offset:0 atIndex:5];
                 [enc setBuffer:buf_moe_tiles offset:0 atIndex:6];
@@ -2183,8 +2518,8 @@ struct Qwen4Engine::Impl {
 
                 [enc setComputePipelineState:(down_is_iq4 ? pso.moe_prefill_down_iq4_soa32
                                                           : pso.moe_prefill_down_q4_soa32)];
-                [enc setBuffer:dbuf offset:lv.ffn_down_exps->metal_offset atIndex:0];
-                [enc setBuffer:dbuf offset:lv.ffn_down_exps->scale_offset atIndex:1];
+                [enc setBuffer:dbuf offset:d_doff atIndex:0];
+                [enc setBuffer:dbuf offset:d_soff atIndex:1];
                 [enc setBuffer:buf_moe_inter offset:0 atIndex:2];
                 [enc setBuffer:buf_moe_sorted offset:0 atIndex:3];
                 [enc setBuffer:buf_moe_tiles offset:0 atIndex:4];
@@ -2723,27 +3058,22 @@ struct Qwen4Engine::Impl {
         }
     }
 
-    // Encode a single full GPU-only layer L (used by both decode_batch and GPU prefill path)
-    void encode_layer_gpu(id<MTLComputeCommandEncoder> enc, uint32_t L, uint32_t M,
-                          uint32_t n_lanes, uint32_t max_lane_toks,
-                          bool use_sparse, bool commit_direct, bool use_raw_ple = false,
-                          uint32_t cp_slot_id = 0u, uint32_t cp_offset = 0u) {
+    // First half of layer L: PLE + HC attn + GDN/QSA mixer + HC ffn + MoE router (touches only non-MoE weights).
+    void encode_layer_pre_moe(id<MTLComputeCommandEncoder> enc, uint32_t L, uint32_t M,
+                              uint32_t n_lanes, uint32_t max_lane_toks,
+                              bool use_sparse, bool commit_direct, bool use_raw_ple = false,
+                              uint32_t cp_slot_id = 0u, uint32_t cp_offset = 0u) {
         const LayerViews &lv = layers[L];
 
-        // PLE runs at start of layer 1 (before layer 1 hc_attn mix, after layer 0 FFN combine)
         if (lv.has_ple) {
             encode_ple_layer(enc, lv, M, n_lanes, max_lane_toks, commit_direct, use_raw_ple, cp_slot_id, cp_offset);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
 
-        // Previous layer FFN combine is deferred & fused into this layer's hc_attn mix
-        // EXCEPT when L == 0 (no prev layer) or L == 1 (layer 0 FFN combine already ran before PLE!)
         const bool fuse_prev_ffn = (L > 0u && !lv.has_ple);
         encode_hc_mix(enc, lv.hc_attn_norm, lv.hc_attn_down_inject, lv.hc_attn_up,
                       M, fuse_prev_ffn, true, buf_mixed);
 
-        // Qwen4-35B-A3B DFlash2 target hidden tap (draftReadsNextMix = true):
-        // layers 20,24,28,32,36 capture the mixed input corresponding to target layers [19,23,27,31,35]
         if (dflash_ready && (L == 20u || L == 24u || L == 28u || L == 32u || L == 36u)) {
             Q4HcParams tp{};
             tp.M = M;
@@ -2759,7 +3089,6 @@ struct Qwen4Engine::Impl {
         }
 
         if (!lv.is_qsa) {
-            // GDN input projections
             encode_linear(enc, lv.attn_qkv_gate, buf_mixed, 0, buf_qkv_gate, 0, M, 12288u, Q4_HIDDEN);
             encode_linear(enc, lv.ssm_beta_alpha, buf_mixed, 0, buf_beta_alpha, 0, M, 64u, Q4_HIDDEN);
             // GDN conv + recurrence + RMSNorm*sigmoid(z)
@@ -2767,39 +3096,248 @@ struct Qwen4Engine::Impl {
             // GDN output projection
             encode_linear(enc, lv.ssm_out, buf_mixer_out, 0, buf_branch, 0, M, Q4_HIDDEN, 4096u);
         } else {
-            // QSA Q/K/V projections
             encode_linear(enc, lv.attn_q, buf_mixed, 0, buf_qkv_gate, 0, M, 8192u, Q4_HIDDEN);
             encode_linear(enc, lv.attn_k, buf_mixed, 0, buf_qsa_k, 0, M, 512u, Q4_HIDDEN);
             encode_linear(enc, lv.attn_v, buf_mixed, 0, buf_qsa_v, 0, M, 512u, Q4_HIDDEN);
-            // QSA indexer projections (skip Q when dense fast-path!)
             id<MTLBuffer> idx_k_buf = commit_direct ? buf_idx_k : buf_qsa_idxk_tape;
             uint64_t idx_k_off = commit_direct ? 0 : (static_cast<uint64_t>(lv.qsa_idx) * max_decode_rows * Q4_INDEXER_DIM * sizeof(float));
             encode_linear(enc, lv.idx_k_proj, buf_mixed, 0, idx_k_buf, idx_k_off, M, Q4_INDEXER_DIM, Q4_HIDDEN);
             if (use_sparse) {
                 encode_linear(enc, lv.idx_q_proj, buf_mixed, 0, buf_idx_q, 0, M, Q4_INDEXER_HEADS * Q4_INDEXER_DIM, Q4_HIDDEN);
             }
-            // QSA QKV norm/RoPE/NVFP4 store + indexer pool/select + FlashAttention * sigmoid(gate)
             encode_qsa_mixer_core(enc, lv, M, n_lanes, use_sparse, commit_direct);
-            // QSA output projection
             encode_linear(enc, lv.attn_output, buf_mixer_out, 0, buf_branch, 0, M, Q4_HIDDEN, 4096u);
         }
 
-        // Phase barrier between aliased Mixer (GDN/QSA) and HC/MoE scratch regions
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // FFN HC mix (fuses mixer branch combine!)
         encode_hc_mix(enc, lv.hc_ffn_norm, lv.hc_ffn_down_inject, lv.hc_ffn_up,
                       M, true, true, buf_mixed);
+        encode_moe_route(enc, lv, M);
+    }
 
-        // MoE FFN (routed + shared expert -> buf_branch)
-        encode_moe_ffn(enc, lv, M);
+    // Second half of layer L: MoE routed + shared expert + optional L=0/39 combine.
+    void encode_layer_post_moe(id<MTLComputeCommandEncoder> enc, uint32_t L, uint32_t M,
+                               id<MTLBuffer> custom_scratch = nil,
+                               uint64_t cg_doff = 0, uint64_t cg_soff = 0,
+                               uint64_t cu_doff = 0, uint64_t cu_soff = 0,
+                               uint64_t cd_doff = 0, uint64_t cd_soff = 0) {
+        const LayerViews &lv = layers[L];
+        encode_moe_routed(enc, lv, M, custom_scratch, cg_doff, cg_soff, cu_doff, cu_soff, cd_doff, cd_soff);
+        encode_moe_shared(enc, lv, M);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-        // Explicitly combine FFN branch after layer 0 (because PLE reads streams at start of layer 1)
-        // and after layer 39 (before output_hc)
         if (L == 0u || L == 39u) {
             encode_hc_combine(enc, M);
         }
+    }
+
+    // Encode a single full GPU-only layer L (used by both decode_batch and GPU prefill path)
+    void encode_layer_gpu(id<MTLComputeCommandEncoder> enc, uint32_t L, uint32_t M,
+                          uint32_t n_lanes, uint32_t max_lane_toks,
+                          bool use_sparse, bool commit_direct, bool use_raw_ple = false,
+                          uint32_t cp_slot_id = 0u, uint32_t cp_offset = 0u) {
+        encode_layer_pre_moe(enc, L, M, n_lanes, max_lane_toks, use_sparse, commit_direct,
+                             use_raw_ple, cp_slot_id, cp_offset);
+        encode_layer_post_moe(enc, L, M);
+    }
+
+    // Cold-start forward pass (shared by prefill and decode while full weight_set is not yet wired):
+    // - M < 128: expert-selective pass that reads only non-MoE weights + the K active experts per layer.
+    // - M >= 128: full layer-order pipelined streaming that incrementally wires weight_set.
+    bool run_cold_forward(uint32_t M, uint32_t n_lanes, uint32_t max_lane_toks,
+                          bool use_sparse, bool commit_direct,
+                          bool use_raw_ple, uint32_t cp_slot_id, uint32_t cp_offset,
+                          const std::function<void(id<MTLCommandBuffer>, __strong id<MTLComputeCommandEncoder> &)> &encode_tail,
+                          std::string &err) {
+        drain_async();
+        const auto t_all0 = Clock::now();
+        id<MTLBuffer> embd_buf = ensure_cold_embd_buf();
+        uint32_t *tok_ids = static_cast<uint32_t *>([buf_token_ids contents]);
+        const bool gathered_embd = embd_buf != nil &&
+            store.gather_token_embd_rows(tv_token_embd, tok_ids, M,
+                                         static_cast<uint8_t *>([embd_buf contents]), [embd_buf length]);
+        if (gathered_embd) {
+            for (uint32_t i = 0; i < M; ++i) tok_ids[i] = i;
+        } else {
+            const auto &sp = store.weight_spans()[tv_token_embd->buffer_idx];
+            store.weight_map().page_in_range(sp.file_off, sp.len);
+        }
+
+        // Long tiles (M >= 128) activate nearly all 256 experts per layer: pipeline 4-layer batches with incremental weight_set wiring!
+        if (M >= 128u) {
+            if (!core_full_done.load(std::memory_order_acquire)) {
+                if (!core_prefetch_active.load(std::memory_order_acquire) ||
+                    !core_prefetch_full.load(std::memory_order_acquire)) {
+                    start_core_prefetch(true);
+                }
+            }
+            id<MTLCommandBuffer> last_cb = nil;
+            for (uint32_t b_start = 0u; b_start < 40u; ) {
+                const uint32_t b_end = (b_start == 0u) ? 0u : std::min(39u, ((b_start / 4u) + 1u) * 4u - 1u);
+                if (!core_full_done.load(std::memory_order_acquire)) {
+                    wait_core_layer(static_cast<int32_t>(b_end));
+                }
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (b_start == 0u) {
+                    encode_embed_hc_init(enc, M, gathered_embd ? embd_buf : nil, 0);
+                }
+                for (uint32_t L = b_start; L <= b_end; ++L) {
+                    encode_layer_gpu(enc, L, M, n_lanes, max_lane_toks, use_sparse, commit_direct,
+                                     use_raw_ple, cp_slot_id, cp_offset);
+                }
+                if (b_end == 39u) {
+                    if (!core_full_done.load(std::memory_order_acquire)) {
+                        wait_core_tail();
+                    }
+                    encode_tail(cb, enc);
+                }
+                [enc endEncoding];
+                [cb commit];
+                last_cb = cb;
+                b_start = b_end + 1u;
+            }
+            [last_cb waitUntilCompleted];
+            if ([last_cb status] == MTLCommandBufferStatusError) {
+                err = "Metal cold pipelined forward failed: " +
+                      std::string([[[last_cb error] localizedDescription] UTF8String]);
+                return false;
+            }
+            if (core_prefetch_full.load(std::memory_order_acquire) &&
+                core_prefetch_active.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> lk(core_cv_mu);
+                core_cv.wait(lk, [&]() { return !core_prefetch_active.load(std::memory_order_acquire); });
+            }
+            if (!cold_streaming_mode.load(std::memory_order_acquire)) {
+                cold_embd_buf = nil;
+            }
+            if (profile_enabled) {
+                const double tot_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_all0).count();
+                fprintf(stderr, "[Q4_COLD_FWD mode=pipelined M=%u] total=%.1fms\n", M, tot_ms);
+            }
+            return true;
+        }
+
+        // Short/medium tiles (M < 128): expert-selective fused 41-CB pass!
+        if (!core_tail_ready.load(std::memory_order_acquire) &&
+            !core_prefetch_active.load(std::memory_order_acquire)) {
+            start_core_prefetch(false);
+        }
+        uint64_t total_k = 0;
+        uint64_t total_adv_bytes = 0;
+        double io_ms = 0.0;
+        double gpu_ms = 0.0;
+
+        wait_core_layer(0);
+        {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            encode_embed_hc_init(enc, M, gathered_embd ? embd_buf : nil, 0);
+            encode_layer_pre_moe(enc, 0u, M, n_lanes, max_lane_toks, use_sparse, commit_direct,
+                                 use_raw_ple, cp_slot_id, cp_offset);
+            [enc endEncoding];
+            const auto tg0 = Clock::now();
+            [cb commit];
+            [cb waitUntilCompleted];
+            gpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - tg0).count();
+            if ([cb status] == MTLCommandBufferStatusError) {
+                err = "Metal cold selective CB0 failed: " +
+                      std::string([[[cb error] localizedDescription] UTF8String]);
+                return false;
+            }
+        }
+
+        uint32_t uniq[256];
+        uint32_t remap[256];
+        const uint32_t n_routes = M * Q4_TOP_K;
+
+        for (uint32_t L = 0; L < 40u; ++L) {
+            const LayerViews &lv = layers[L];
+            const bool down_is_iq4 = (lv.ffn_down_exps->type == GgmlType::IQ4_SOA32);
+            const bool use_soa = (lv.ffn_gate_exps->type == GgmlType::IQ4_SOA32 &&
+                                  lv.ffn_up_exps->type == GgmlType::IQ4_SOA32 &&
+                                  (lv.ffn_down_exps->type == GgmlType::Q4_SOA32 || down_is_iq4));
+
+            uint32_t *eids = static_cast<uint32_t *>([buf_exp_ids contents]);
+            uint8_t seen[256] = {};
+            for (uint32_t i = 0; i < n_routes; ++i) {
+                const uint32_t e = eids[i];
+                if (e < 256u) seen[e] = 1u;
+            }
+            uint32_t K = 0u;
+            for (uint32_t e = 0; e < 256u; ++e) {
+                if (seen[e]) {
+                    remap[e] = K;
+                    uniq[K++] = e;
+                }
+            }
+            total_k += K;
+
+            id<MTLBuffer> use_scratch = nil;
+            uint64_t g_doff = 0, g_soff = 0, u_doff = 0, u_soff = 0, d_doff = 0, d_soff = 0;
+            const auto tio0 = Clock::now();
+            id<MTLBuffer> moe_scratch = (use_soa && K > 0u && K <= kColdCompactMaxExperts)
+                                            ? ensure_cold_moe_scratch(K)
+                                            : nil;
+            if (use_soa && moe_scratch != nil && K > 0u && K <= kColdCompactMaxExperts) {
+                const uint64_t exp_elems = lv.ffn_gate_exps->dims[0] * lv.ffn_gate_exps->dims[1];
+                const uint64_t d_sz = exp_elems / 2ULL;
+                const uint64_t iq4_s_sz = (exp_elems / 32ULL) * 2ULL;
+                g_doff = 0;
+                g_soff = g_doff + static_cast<uint64_t>(K) * d_sz;
+                u_doff = g_soff + static_cast<uint64_t>(K) * iq4_s_sz;
+                u_soff = u_doff + static_cast<uint64_t>(K) * d_sz;
+                d_doff = u_soff + static_cast<uint64_t>(K) * iq4_s_sz;
+                d_soff = d_doff + static_cast<uint64_t>(K) * d_sz;
+
+                total_adv_bytes += store.gather_moe_experts(
+                    lv.ffn_gate_exps, lv.ffn_up_exps, lv.ffn_down_exps,
+                    uniq, K, static_cast<uint8_t *>([moe_scratch contents]),
+                    g_doff, g_soff, u_doff, u_soff, d_doff, d_soff);
+                for (uint32_t i = 0; i < n_routes; ++i) {
+                    const uint32_t e = eids[i];
+                    if (e < 256u) eids[i] = remap[e];
+                }
+                use_scratch = moe_scratch;
+            } else {
+                store.page_in_layer_full(L);
+            }
+            io_ms += std::chrono::duration<double, std::milli>(Clock::now() - tio0).count();
+
+            if (L + 1u < 40u) {
+                wait_core_layer(static_cast<int32_t>(L + 1u));
+            } else {
+                wait_core_tail();
+            }
+
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            encode_layer_post_moe(enc, L, M, use_scratch, g_doff, g_soff, u_doff, u_soff, d_doff, d_soff);
+            if (L + 1u < 40u) {
+                encode_layer_pre_moe(enc, L + 1u, M, n_lanes, max_lane_toks, use_sparse, commit_direct,
+                                     use_raw_ple, cp_slot_id, cp_offset);
+            } else {
+                encode_tail(cb, enc);
+            }
+            [enc endEncoding];
+            const auto tg0 = Clock::now();
+            [cb commit];
+            [cb waitUntilCompleted];
+            gpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - tg0).count();
+            if ([cb status] == MTLCommandBufferStatusError) {
+                err = "Metal cold selective layer CB failed at L=" + std::to_string(L) + ": " +
+                      std::string([[[cb error] localizedDescription] UTF8String]);
+                return false;
+            }
+        }
+
+        if (profile_enabled) {
+            const double tot_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_all0).count();
+            fprintf(stderr, "[Q4_COLD_FWD mode=selective M=%u] total=%.1fms io=%.1fms gpu=%.1fms avg_K=%.1f/256 adv_mb=%.1f\n",
+                    M, tot_ms, io_ms, gpu_ms, static_cast<double>(total_k) / 40.0,
+                    static_cast<double>(total_adv_bytes) / 1e6);
+        }
+        return true;
     }
 
     // Encode transpose helpers for zero-copy ANE IOSurface <-> Metal
@@ -3087,7 +3625,7 @@ q4_status_t Qwen4Engine::init(const q4_hal_config_t &cfg, q4_model_info_t *info,
         const uint64_t o_moe_route_out = plan_off(cur_c, kM * Q4_TOP_K * Q4_HIDDEN * sizeof(float));
         const uint64_t o_moe_inter     = plan_off(cur_c, kM * Q4_TOP_K * Q4_EXPERT_FFN * sizeof(float));
         const uint64_t o_moe_sh_inter  = plan_off(cur_c, kM * Q4_EXPERT_FFN * sizeof(float));
-        const uint64_t o_exp_ids       = plan_off(cur_c, kM * Q4_TOP_K * sizeof(uint32_t));
+        // buf_exp_ids is allocated as a small shared buffer (32 KiB) so cold selective loading reads active experts with zero blit.
         const uint64_t o_exp_weights   = plan_off(cur_c, kM * Q4_TOP_K * sizeof(float));
         const uint64_t o_shexp_gate    = plan_off(cur_c, kM * sizeof(float));
         const uint64_t o_moe_sorted    = plan_off(cur_c, kM * Q4_TOP_K * 12ULL);
@@ -3136,7 +3674,7 @@ q4_status_t Qwen4Engine::init(const q4_hal_config_t &cfg, q4_model_info_t *info,
         ALLOC_H(buf_moe_route_out, kM * Q4_TOP_K * Q4_HIDDEN * sizeof(float), o_moe_route_out);
         ALLOC_H(buf_moe_inter, kM * Q4_TOP_K * Q4_EXPERT_FFN * sizeof(float), o_moe_inter);
         ALLOC_H(buf_moe_sh_inter, kM * Q4_EXPERT_FFN * sizeof(float), o_moe_sh_inter);
-        ALLOC_H(buf_exp_ids, kM * Q4_TOP_K * sizeof(uint32_t), o_exp_ids);
+        ALLOC_S(buf_exp_ids, kM * Q4_TOP_K * sizeof(uint32_t));
         ALLOC_H(buf_exp_weights, kM * Q4_TOP_K * sizeof(float), o_exp_weights);
         ALLOC_H(buf_shexp_gate, kM * sizeof(float), o_shexp_gate);
         ALLOC_H(buf_moe_sorted, kM * Q4_TOP_K * 12ULL, o_moe_sorted);
@@ -3279,14 +3817,26 @@ q4_status_t Qwen4Engine::acquire_residency(q4_residency_t *out, std::string &err
     }
     @autoreleasepool {
         impl_->discard_preencoded();
+        impl_->reap_bg_wire();
         const auto t0 = Clock::now();
         if (!impl_->weight_set) impl_->build_residency_sets();
-        // State first: reading 22 GB of weights would otherwise push it into the compressor just before it is needed.
+        // State first: reading weights would otherwise push it into the compressor just before it is needed.
         [impl_->state_set requestResidency];
         if (!impl_->residency_held) {
             const uint64_t mapped = impl_->store.mapped_bytes();
-            out->paged_in_bytes = mapped - std::min(mapped, impl_->store.resident_bytes());
-            impl_->store.wire((__bridge void *)impl_->device, (__bridge void *)impl_->weight_set);
+            const uint64_t missing = mapped - std::min(mapped, impl_->store.resident_bytes());
+            out->paged_in_bytes = missing;
+            if (mapped > 0 && missing > (256ULL << 20) && impl_->store.has_granular_buffers() &&
+                std::getenv("Q4_DISABLE_COLD_STREAM") == nullptr) {
+                // Start prefetching non-MoE layer weights immediately while prefill runs selectively;
+                // full weight_set wiring finishes asynchronously after the first token is emitted.
+                impl_->cold_streaming_mode.store(true, std::memory_order_release);
+                impl_->start_core_prefetch(false);
+            } else {
+                impl_->ensure_weight_set_complete();
+                impl_->cold_streaming_mode.store(false, std::memory_order_release);
+                impl_->store.wire((__bridge void *)impl_->device, (__bridge void *)impl_->weight_set);
+            }
         }
         impl_->residency_held = impl_->weight_set != nil && impl_->state_set != nil;
         out->elapsed_us = elapsed_us(t0);
@@ -3296,6 +3846,7 @@ q4_status_t Qwen4Engine::acquire_residency(q4_residency_t *out, std::string &err
 
 q4_status_t Qwen4Engine::keep_residency(uint32_t *held) {
     std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->reap_bg_wire();
     int level = 0;
     size_t len = sizeof(level);
     constexpr int kPressureCritical = 4; // DISPATCH_MEMORYPRESSURE_CRITICAL
@@ -3304,7 +3855,10 @@ q4_status_t Qwen4Engine::keep_residency(uint32_t *held) {
     }
     if (impl_->residency_held) {
         [impl_->state_set requestResidency];
-        [impl_->weight_set requestResidency];
+        if (!impl_->bg_wire_running.load(std::memory_order_acquire) &&
+            !impl_->cold_streaming_mode.load(std::memory_order_acquire)) {
+            [impl_->weight_set requestResidency];
+        }
     }
     *held = impl_->residency_held ? 1u : 0u;
     return Q4_OK;
@@ -3772,7 +4326,9 @@ q4_status_t Qwen4Engine::prefill(const q4_prefill_req_t &req, q4_prefill_out_t *
                 std::memcpy([impl_->buf_page_tables contents], req.kv_pages, req.n_kv_pages * sizeof(uint32_t));
             }
 
-            const bool want_ane = (req.use_ane != 0u) && (req.checkpoint_offset == 0u) &&
+            const bool cold_tile = impl_->cold_streaming_mode.load(std::memory_order_acquire) &&
+                                   !impl_->core_full_done.load(std::memory_order_acquire);
+            const bool want_ane = !cold_tile && (req.use_ane != 0u) && (req.checkpoint_offset == 0u) &&
                                   impl_->ane_loaded && !ane_faulted &&
                                   ((req.n_tokens - processed) >= ane_min);
             const uint32_t tile_cap = want_ane ? AnePrefillEngine::kBucketS : impl_->max_prefill_tile;
@@ -3808,7 +4364,7 @@ q4_status_t Qwen4Engine::prefill(const q4_prefill_req_t &req, q4_prefill_out_t *
                 prev1 = req.tokens[processed];
             }
 
-            const bool try_ane = (req.use_ane != 0u) && (req.checkpoint_offset == 0u) && impl_->ane_loaded && !ane_faulted && (tile_n >= ane_min);
+            const bool try_ane = !cold_tile && (req.use_ane != 0u) && (req.checkpoint_offset == 0u) && impl_->ane_loaded && !ane_faulted && (tile_n >= ane_min);
             auto kickoff_next_ple_prefetch = [&]() {
                 const uint32_t next_off = processed + tile_n;
                 if (next_off < req.n_tokens) {
@@ -3821,18 +4377,12 @@ q4_status_t Qwen4Engine::prefill(const q4_prefill_req_t &req, q4_prefill_out_t *
             };
 
             if (!try_ane) {
+                impl_->reap_bg_wire();
                 const auto t_ple0 = Clock::now();
                 // stage_slots[stage_s].ple_raw is idle (acquire_stage_slot waited for any prior CB on stage_s).
                 uint8_t *raw_dst = static_cast<uint8_t *>([impl_->buf_ple_raw contents]);
                 const bool pf_hit = impl_->consume_ple_prefetch(
                     req.tokens + processed, tile_n, tile_prev2, tile_prev1, raw_dst);
-                const bool need_profile = (impl_->profile_enabled && !impl_->profiled_prefill && tile_n >= 256u);
-                const bool overlap_l0 = (!pf_hit && !need_profile && !impl_->layers[0].has_ple &&
-                                         impl_->ple_bg_queue && impl_->ple_bg_group);
-                double ple_ms = 0.0;
-                id<MTLCommandBuffer> cb_head = nil;
-                id<MTLCommandBuffer> cb_body = nil;
-                const auto t_gpu0 = Clock::now();
 
                 auto encode_dflash_and_tail = [&](id<MTLCommandBuffer> cb, __strong id<MTLComputeCommandEncoder> &enc) {
                     if (impl_->dflash_ready && tile_cp_off > 0u) {
@@ -3859,84 +4409,107 @@ q4_status_t Qwen4Engine::prefill(const q4_prefill_req_t &req, q4_prefill_out_t *
                     }
                 };
 
-                if (overlap_l0) {
-                    // Overlap cold raw PLE reads with Embed + Layer 0 encoding & GPU execution (PLE is only read at Layer 1).
-                    GgufStore *store_ptr = &impl_->store;
-                    const uint32_t *tptr = req.tokens + processed;
-                    dispatch_group_async(impl_->ple_bg_group, impl_->ple_bg_queue, ^{
-                        store_ptr->gather_ple_raw(tptr, tile_n, tile_prev2, tile_prev1, raw_dst);
-                    });
-
-                    cb_head = [impl_->queue commandBuffer];
-                    id<MTLComputeCommandEncoder> enc0 = [cb_head computeCommandEncoder];
-                    impl_->encode_embed_hc_init(enc0, tile_n);
-                    impl_->encode_layer_gpu(enc0, 0u, tile_n, 1u, tile_n, use_sparse, true, true, tile_cp_slot, tile_cp_off);
-                    [enc0 endEncoding];
-                    [cb_head commit];
-
-                    // Wait for PLE raw gather into stage_slots[stage_s].ple_raw before committing Layer 1..39.
-                    impl_->wait_ple_bg();
-                    ple_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ple0).count();
-
-                    cb_body = [impl_->queue commandBuffer];
-                    id<MTLComputeCommandEncoder> enc = [cb_body computeCommandEncoder];
-                    for (uint32_t L = 1u; L < 40u; ++L) {
-                        impl_->encode_layer_gpu(enc, L, tile_n, 1u, tile_n, use_sparse, true, true, tile_cp_slot, tile_cp_off);
-                    }
-                    encode_dflash_and_tail(cb_body, enc);
-                    [enc endEncoding];
-                    [cb_body commit];
-                } else {
+                if (impl_->cold_streaming_mode.load(std::memory_order_acquire) &&
+                    !impl_->core_full_done.load(std::memory_order_acquire)) {
                     if (!pf_hit) {
                         impl_->store.gather_ple_raw(req.tokens + processed, tile_n, tile_prev2, tile_prev1, raw_dst);
                     }
-                    ple_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ple0).count();
-
-                    if (need_profile) {
-                        impl_->drain_async();
-                        impl_->profiled_prefill = true;
-                        char ptag[48];
-                        std::snprintf(ptag, sizeof(ptag), "PREFILL_%u_GPU", tile_n);
-                        impl_->store.gather_ple_fp16(req.tokens + processed, tile_n, tile_prev2, tile_prev1,
-                                                     static_cast<uint16_t *>([impl_->buf_ple_fp16 contents]));
-                        impl_->profile_40_layers(ptag, tile_n, 1u, tile_n, use_sparse, true, false, 0, 0);
-                    }
-
-                    cb_body = [impl_->queue commandBuffer];
-                    id<MTLComputeCommandEncoder> enc = [cb_body computeCommandEncoder];
-                    impl_->encode_embed_hc_init(enc, tile_n);
-                    for (uint32_t L = 0u; L < 40u; ++L) {
-                        impl_->encode_layer_gpu(enc, L, tile_n, 1u, tile_n, use_sparse, true, true, tile_cp_slot, tile_cp_off);
-                    }
-                    encode_dflash_and_tail(cb_body, enc);
-                    [enc endEncoding];
-                    [cb_body commit];
-                }
-
-                impl_->stage_slots[stage_s].in_flight_head_cb = cb_head;
-                impl_->stage_slots[stage_s].in_flight_cb = cb_body;
-                impl_->last_async_cb = cb_body;
-                kickoff_next_ple_prefetch();
-
-                const bool must_wait = (is_last_tile && want_logits) || impl_->profile_enabled;
-                if (must_wait) {
-                    [cb_body waitUntilCompleted];
-                    impl_->stage_slots[stage_s].in_flight_head_cb = nil;
-                    impl_->stage_slots[stage_s].in_flight_cb = nil;
-                    const double gpu_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_gpu0).count();
-                    if (impl_->profile_enabled) {
-                        const double hw0 = cb_head ? ([cb_head GPUEndTime] - [cb_head GPUStartTime]) * 1000.0 : 0.0;
-                        const double hw1 = ([cb_body GPUEndTime] - [cb_body GPUStartTime]) * 1000.0;
-                        fprintf(stderr, "[Q4_PF_TILE] pos=%u n=%u ple=%.2fms (%s) gpu=%.2fms gpu_hw=%.2fms\n",
-                                tile_pos, tile_n, ple_ms, overlap_l0 ? "ovl" : (pf_hit ? "pfhit" : "sync"),
-                                gpu_wall_ms, hw0 + hw1);
-                    }
-                    if ((cb_head && [cb_head status] == MTLCommandBufferStatusError) ||
-                        [cb_body status] == MTLCommandBufferStatusError) {
-                        id<MTLCommandBuffer> bad = (cb_head && [cb_head status] == MTLCommandBufferStatusError) ? cb_head : cb_body;
-                        err = "Metal prefill command buffer failed: " +
-                              std::string([[[bad error] localizedDescription] UTF8String]);
+                    if (!impl_->run_cold_forward(tile_n, 1u, tile_n, use_sparse, true,
+                                                 true, tile_cp_slot, tile_cp_off, encode_dflash_and_tail, err)) {
                         return Q4_ERR_METAL;
+                    }
+                    kickoff_next_ple_prefetch();
+                    if (is_last_tile || impl_->core_full_done.load(std::memory_order_acquire)) {
+                        impl_->start_bg_wire();
+                    }
+                } else {
+                    const bool need_profile = (impl_->profile_enabled && !impl_->profiled_prefill && tile_n >= 256u);
+                    const bool overlap_l0 = (!pf_hit && !need_profile && !impl_->layers[0].has_ple &&
+                                             impl_->ple_bg_queue && impl_->ple_bg_group);
+                    double ple_ms = 0.0;
+                    id<MTLCommandBuffer> cb_head = nil;
+                    id<MTLCommandBuffer> cb_body = nil;
+                    const auto t_gpu0 = Clock::now();
+
+                    if (overlap_l0) {
+                        // Overlap cold raw PLE reads with Embed + Layer 0 encoding & GPU execution (PLE is only read at Layer 1).
+                        GgufStore *store_ptr = &impl_->store;
+                        const uint32_t *tptr = req.tokens + processed;
+                        dispatch_group_async(impl_->ple_bg_group, impl_->ple_bg_queue, ^{
+                            store_ptr->gather_ple_raw(tptr, tile_n, tile_prev2, tile_prev1, raw_dst);
+                        });
+
+                        cb_head = [impl_->queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc0 = [cb_head computeCommandEncoder];
+                        impl_->encode_embed_hc_init(enc0, tile_n);
+                        impl_->encode_layer_gpu(enc0, 0u, tile_n, 1u, tile_n, use_sparse, true, true, tile_cp_slot, tile_cp_off);
+                        [enc0 endEncoding];
+                        [cb_head commit];
+
+                        // Wait for PLE raw gather into stage_slots[stage_s].ple_raw before committing Layer 1..39.
+                        impl_->wait_ple_bg();
+                        ple_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ple0).count();
+
+                        cb_body = [impl_->queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb_body computeCommandEncoder];
+                        for (uint32_t L = 1u; L < 40u; ++L) {
+                            impl_->encode_layer_gpu(enc, L, tile_n, 1u, tile_n, use_sparse, true, true, tile_cp_slot, tile_cp_off);
+                        }
+                        encode_dflash_and_tail(cb_body, enc);
+                        [enc endEncoding];
+                        [cb_body commit];
+                    } else {
+                        if (!pf_hit) {
+                            impl_->store.gather_ple_raw(req.tokens + processed, tile_n, tile_prev2, tile_prev1, raw_dst);
+                        }
+                        ple_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ple0).count();
+
+                        if (need_profile) {
+                            impl_->drain_async();
+                            impl_->profiled_prefill = true;
+                            char ptag[48];
+                            std::snprintf(ptag, sizeof(ptag), "PREFILL_%u_GPU", tile_n);
+                            impl_->store.gather_ple_fp16(req.tokens + processed, tile_n, tile_prev2, tile_prev1,
+                                                         static_cast<uint16_t *>([impl_->buf_ple_fp16 contents]));
+                            impl_->profile_40_layers(ptag, tile_n, 1u, tile_n, use_sparse, true, false, 0, 0);
+                        }
+
+                        cb_body = [impl_->queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb_body computeCommandEncoder];
+                        impl_->encode_embed_hc_init(enc, tile_n);
+                        for (uint32_t L = 0u; L < 40u; ++L) {
+                            impl_->encode_layer_gpu(enc, L, tile_n, 1u, tile_n, use_sparse, true, true, tile_cp_slot, tile_cp_off);
+                        }
+                        encode_dflash_and_tail(cb_body, enc);
+                        [enc endEncoding];
+                        [cb_body commit];
+                    }
+
+                    impl_->stage_slots[stage_s].in_flight_head_cb = cb_head;
+                    impl_->stage_slots[stage_s].in_flight_cb = cb_body;
+                    impl_->last_async_cb = cb_body;
+                    kickoff_next_ple_prefetch();
+
+                    const bool must_wait = (is_last_tile && want_logits) || impl_->profile_enabled;
+                    if (must_wait) {
+                        [cb_body waitUntilCompleted];
+                        impl_->stage_slots[stage_s].in_flight_head_cb = nil;
+                        impl_->stage_slots[stage_s].in_flight_cb = nil;
+                        const double gpu_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_gpu0).count();
+                        if (impl_->profile_enabled) {
+                            const double hw0 = cb_head ? ([cb_head GPUEndTime] - [cb_head GPUStartTime]) * 1000.0 : 0.0;
+                            const double hw1 = ([cb_body GPUEndTime] - [cb_body GPUStartTime]) * 1000.0;
+                            fprintf(stderr, "[Q4_PF_TILE] pos=%u n=%u ple=%.2fms (%s) gpu=%.2fms gpu_hw=%.2fms\n",
+                                    tile_pos, tile_n, ple_ms, overlap_l0 ? "ovl" : (pf_hit ? "pfhit" : "sync"),
+                                    gpu_wall_ms, hw0 + hw1);
+                        }
+                        if ((cb_head && [cb_head status] == MTLCommandBufferStatusError) ||
+                            [cb_body status] == MTLCommandBufferStatusError) {
+                            id<MTLCommandBuffer> bad = (cb_head && [cb_head status] == MTLCommandBufferStatusError) ? cb_head : cb_body;
+                            err = "Metal prefill command buffer failed: " +
+                                  std::string([[[bad error] localizedDescription] UTF8String]);
+                            return Q4_ERR_METAL;
+                        }
                     }
                 }
             } else {
@@ -4197,9 +4770,17 @@ q4_status_t Qwen4Engine::decode_batch(const q4_decode_lane_t *lanes, uint32_t n_
             return Q4_ERR_ARG;
         }
 
+        impl_->reap_bg_wire();
+        const bool is_cold_stream = impl_->cold_streaming_mode.load(std::memory_order_acquire) &&
+                                    !impl_->core_full_done.load(std::memory_order_acquire);
+        const bool residency_stable = !is_cold_stream &&
+                                      !impl_->cold_streaming_mode.load(std::memory_order_acquire) &&
+                                      !impl_->bg_wire_running.load(std::memory_order_acquire) &&
+                                      !impl_->core_prefetch_active.load(std::memory_order_acquire) &&
+                                      !impl_->weight_set_partial.load(std::memory_order_acquire);
         const bool commit_direct = !has_spec;
         const bool overlap_l0 = !impl_->layers[0].has_ple;
-        const bool can_use_pre = overlap_l0 && total_M <= 8u && !impl_->profile_enabled &&
+        const bool can_use_pre = residency_stable && overlap_l0 && total_M <= 8u && !impl_->profile_enabled &&
                                  impl_->pre_dec.valid &&
                                  impl_->pre_dec.total_M == total_M &&
                                  impl_->pre_dec.n_lanes == n_lanes &&
@@ -4250,128 +4831,155 @@ q4_status_t Qwen4Engine::decode_batch(const q4_decode_lane_t *lanes, uint32_t n_
             impl_->profiled_m8 = true;
             impl_->profile_40_layers("VERIFY_M8", 8u, 1u, 8u, use_sparse, false, true, 0, 8u);
         }
-
-        // ====================================================================
-        // Overlapped Batched Decode / Speculative Verify:
-        //   1. Commit Embed + Layer 0 (pre-encoded when steady-state!)
-        //   2. Gather PLE across all lanes in one parallel NVMe batch while GPU runs L0
-        //   3. Commit Layers 1..39 + output_hc + LM head (pre-encoded!)
-        //   4. Commit non-spec DFlash context ingest asynchronously (no wait!)
-        //   5. While GPU runs Layers 1..39, pre-encode the NEXT step's CBs!
-        // ====================================================================
-        if (can_use_pre) {
-            [cb_head commit];
+        if (is_cold_stream) {
             impl_->store.gather_ple_fp16_batch(ple_spans, n_lanes);
-            [cb_body commit];
-        } else if (overlap_l0) {
-            cb_head = [impl_->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc0 = [cb_head computeCommandEncoder];
-            impl_->encode_embed_hc_init(enc0, total_M);
-            impl_->encode_layer_gpu(enc0, 0u, total_M, n_lanes, max_lane_toks, use_sparse, commit_direct);
-            [enc0 endEncoding];
-            [cb_head commit];
-
-            impl_->store.gather_ple_fp16_batch(ple_spans, n_lanes);
-
-            cb_body = [impl_->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb_body computeCommandEncoder];
-            for (uint32_t L = 1u; L < 40u; ++L) {
-                impl_->encode_layer_gpu(enc, L, total_M, n_lanes, max_lane_toks, use_sparse, commit_direct);
-            }
-            impl_->encode_hc_mix(enc, impl_->tv_output_hc_norm, impl_->tv_output_hc_down,
-                                 impl_->tv_output_hc_up, total_M, false, false, impl_->buf_mixed);
-            if (total_M <= 8u) {
-                impl_->encode_lm_head_chunk(enc, impl_->buf_mixed, 0u, total_M, any_stochastic);
-            }
-
-            [enc endEncoding];
-            [cb_body commit];
-        } else {
-            impl_->store.gather_ple_fp16_batch(ple_spans, n_lanes);
-            cb_body = [impl_->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb_body computeCommandEncoder];
-            impl_->encode_embed_hc_init(enc, total_M);
-            for (uint32_t L = 0u; L < 40u; ++L) {
-                impl_->encode_layer_gpu(enc, L, total_M, n_lanes, max_lane_toks, use_sparse, commit_direct);
-            }
-            impl_->encode_hc_mix(enc, impl_->tv_output_hc_norm, impl_->tv_output_hc_down,
-                                 impl_->tv_output_hc_up, total_M, false, false, impl_->buf_mixed);
-            if (total_M <= 8u) {
-                impl_->encode_lm_head_chunk(enc, impl_->buf_mixed, 0u, total_M, any_stochastic);
-            }
-            [enc endEncoding];
-            [cb_body commit];
-        }
-
-        // Submit non-spec DFlash context ingest asynchronously right after LM head so GPU stays
-        // busy while CPU wakes from cb_body, runs scheduler, and commits next step's Layer 0!
-        const bool async_df_ingest = (!has_spec && impl_->dflash_ready);
-        if (async_df_ingest) {
-            id<MTLCommandBuffer> cb_df = [impl_->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc_df = [cb_df computeCommandEncoder];
-            if (n_lanes > 1u) {
-                impl_->encode_dflash_context_ingest_lanes(enc_df, n_lanes);
-                for (uint32_t l = 0; l < n_lanes; ++l) {
-                    impl_->slot_df_ctx_len[lanes[l].slot_id] = lanes[l].pos + descs[l].n_tokens;
+            const bool fused_df_ingest = (!has_spec && impl_->dflash_ready);
+            const auto tail_fn = [&](id<MTLCommandBuffer> /*cb*/, __strong id<MTLComputeCommandEncoder> &enc) {
+                impl_->encode_hc_mix(enc, impl_->tv_output_hc_norm, impl_->tv_output_hc_down,
+                                     impl_->tv_output_hc_up, total_M, false, false, impl_->buf_mixed);
+                if (total_M <= 8u) {
+                    impl_->encode_lm_head_chunk(enc, impl_->buf_mixed, 0u, total_M, any_stochastic);
                 }
-            } else {
-                impl_->encode_dflash_context_ingest(enc_df, lanes[0].slot_id, lanes[0].pos,
-                                                    descs[0].row_offset, descs[0].n_tokens);
-                impl_->slot_df_ctx_len[lanes[0].slot_id] = lanes[0].pos + descs[0].n_tokens;
+                if (fused_df_ingest) {
+                    if (n_lanes > 1u) {
+                        impl_->encode_dflash_context_ingest_lanes(enc, n_lanes);
+                        for (uint32_t l = 0; l < n_lanes; ++l) {
+                            impl_->slot_df_ctx_len[lanes[l].slot_id] = lanes[l].pos + descs[l].n_tokens;
+                        }
+                    } else {
+                        impl_->encode_dflash_context_ingest(enc, lanes[0].slot_id, lanes[0].pos,
+                                                            descs[0].row_offset, descs[0].n_tokens);
+                        impl_->slot_df_ctx_len[lanes[0].slot_id] = lanes[0].pos + descs[0].n_tokens;
+                    }
+                }
+            };
+            if (!impl_->run_cold_forward(total_M, n_lanes, max_lane_toks, use_sparse, commit_direct,
+                                         false, 0u, 0u, tail_fn, err)) {
+                return Q4_ERR_METAL;
             }
-            [enc_df endEncoding];
-            [cb_df commit];
-            impl_->stage_slots[stage_s].in_flight_cb = cb_df;
-            impl_->last_async_cb = cb_df;
         } else {
-            impl_->stage_slots[stage_s].in_flight_cb = cb_body;
-        }
+            // ====================================================================
+            // Overlapped Batched Decode / Speculative Verify:
+            //   1. Commit Embed + Layer 0 (pre-encoded when steady-state!)
+            //   2. Gather PLE across all lanes in one parallel NVMe batch while GPU runs L0
+            //   3. Commit Layers 1..39 + output_hc + LM head (pre-encoded!)
+            //   4. Commit non-spec DFlash context ingest asynchronously (no wait!)
+            //   5. While GPU runs Layers 1..39, pre-encode the NEXT step's CBs!
+            // ====================================================================
+            if (can_use_pre) {
+                [cb_head commit];
+                impl_->store.gather_ple_fp16_batch(ple_spans, n_lanes);
+                [cb_body commit];
+            } else if (overlap_l0) {
+                cb_head = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc0 = [cb_head computeCommandEncoder];
+                impl_->encode_embed_hc_init(enc0, total_M);
+                impl_->encode_layer_gpu(enc0, 0u, total_M, n_lanes, max_lane_toks, use_sparse, commit_direct);
+                [enc0 endEncoding];
+                [cb_head commit];
 
-        // While GPU runs Layers 1..39 + LM head, pre-encode the next steady-state decode step
-        // referencing the alternate staging slot (without mutating its contents yet).
-        if (!has_spec && total_M <= 8u && overlap_l0 && !impl_->profile_enabled) {
-            const uint32_t next_s = stage_s ^ 1u;
-            impl_->bind_stage_slot(next_s);
+                impl_->store.gather_ple_fp16_batch(ple_spans, n_lanes);
 
-            id<MTLCommandBuffer> next_head = [impl_->queue commandBuffer];
-            id<MTLComputeCommandEncoder> nenc0 = [next_head computeCommandEncoder];
-            impl_->encode_embed_hc_init(nenc0, total_M);
-            impl_->encode_layer_gpu(nenc0, 0u, total_M, n_lanes, max_lane_toks, next_use_sparse, true);
-            [nenc0 endEncoding];
+                cb_body = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb_body computeCommandEncoder];
+                for (uint32_t L = 1u; L < 40u; ++L) {
+                    impl_->encode_layer_gpu(enc, L, total_M, n_lanes, max_lane_toks, use_sparse, commit_direct);
+                }
+                impl_->encode_hc_mix(enc, impl_->tv_output_hc_norm, impl_->tv_output_hc_down,
+                                     impl_->tv_output_hc_up, total_M, false, false, impl_->buf_mixed);
+                if (total_M <= 8u) {
+                    impl_->encode_lm_head_chunk(enc, impl_->buf_mixed, 0u, total_M, any_stochastic);
+                }
 
-            id<MTLCommandBuffer> next_body = [impl_->queue commandBuffer];
-            id<MTLComputeCommandEncoder> nenc = [next_body computeCommandEncoder];
-            for (uint32_t L = 1u; L < 40u; ++L) {
-                impl_->encode_layer_gpu(nenc, L, total_M, n_lanes, max_lane_toks, next_use_sparse, true);
+                [enc endEncoding];
+                [cb_body commit];
+            } else {
+                impl_->store.gather_ple_fp16_batch(ple_spans, n_lanes);
+                cb_body = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb_body computeCommandEncoder];
+                impl_->encode_embed_hc_init(enc, total_M);
+                for (uint32_t L = 0u; L < 40u; ++L) {
+                    impl_->encode_layer_gpu(enc, L, total_M, n_lanes, max_lane_toks, use_sparse, commit_direct);
+                }
+                impl_->encode_hc_mix(enc, impl_->tv_output_hc_norm, impl_->tv_output_hc_down,
+                                     impl_->tv_output_hc_up, total_M, false, false, impl_->buf_mixed);
+                if (total_M <= 8u) {
+                    impl_->encode_lm_head_chunk(enc, impl_->buf_mixed, 0u, total_M, any_stochastic);
+                }
+                [enc endEncoding];
+                [cb_body commit];
             }
-            impl_->encode_hc_mix(nenc, impl_->tv_output_hc_norm, impl_->tv_output_hc_down,
-                                 impl_->tv_output_hc_up, total_M, false, false, impl_->buf_mixed);
-            impl_->encode_lm_head_chunk(nenc, impl_->buf_mixed, 0u, total_M, any_stochastic);
-            [nenc endEncoding];
 
-            impl_->bind_stage_slot(stage_s);
-            impl_->pre_dec.valid = true;
-            impl_->pre_dec.stage_idx = next_s;
-            impl_->pre_dec.total_M = total_M;
-            impl_->pre_dec.n_lanes = n_lanes;
-            impl_->pre_dec.max_lane_toks = max_lane_toks;
-            impl_->pre_dec.use_sparse = next_use_sparse;
-            impl_->pre_dec.commit_direct = true;
-            impl_->pre_dec.any_stochastic = any_stochastic;
-            impl_->pre_dec.cb_head = next_head;
-            impl_->pre_dec.cb_body = next_body;
-        }
+            // Submit non-spec DFlash context ingest asynchronously right after LM head so GPU stays
+            // busy while CPU wakes from cb_body, runs scheduler, and commits next step's Layer 0!
+            const bool async_df_ingest = (!has_spec && impl_->dflash_ready);
+            if (async_df_ingest) {
+                id<MTLCommandBuffer> cb_df = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc_df = [cb_df computeCommandEncoder];
+                if (n_lanes > 1u) {
+                    impl_->encode_dflash_context_ingest_lanes(enc_df, n_lanes);
+                    for (uint32_t l = 0; l < n_lanes; ++l) {
+                        impl_->slot_df_ctx_len[lanes[l].slot_id] = lanes[l].pos + descs[l].n_tokens;
+                    }
+                } else {
+                    impl_->encode_dflash_context_ingest(enc_df, lanes[0].slot_id, lanes[0].pos,
+                                                        descs[0].row_offset, descs[0].n_tokens);
+                    impl_->slot_df_ctx_len[lanes[0].slot_id] = lanes[0].pos + descs[0].n_tokens;
+                }
+                [enc_df endEncoding];
+                [cb_df commit];
+                impl_->stage_slots[stage_s].in_flight_cb = cb_df;
+                impl_->last_async_cb = cb_df;
+            } else {
+                impl_->stage_slots[stage_s].in_flight_cb = cb_body;
+            }
 
-        [cb_body waitUntilCompleted];
-        if (!async_df_ingest) {
-            impl_->stage_slots[stage_s].in_flight_cb = nil;
-        }
-        if ((cb_head && [cb_head status] == MTLCommandBufferStatusError) ||
-            [cb_body status] == MTLCommandBufferStatusError) {
-            id<MTLCommandBuffer> bad = (cb_head && [cb_head status] == MTLCommandBufferStatusError) ? cb_head : cb_body;
-            err = "Metal decode_batch command buffer failed: " +
-                  std::string([[[bad error] localizedDescription] UTF8String]);
-            return Q4_ERR_METAL;
+            // While GPU runs Layers 1..39 + LM head, pre-encode the next steady-state decode step
+            // referencing the alternate staging slot (without mutating its contents yet).
+            if (residency_stable && !has_spec && total_M <= 8u && overlap_l0 && !impl_->profile_enabled) {
+                const uint32_t next_s = stage_s ^ 1u;
+                impl_->bind_stage_slot(next_s);
+
+                id<MTLCommandBuffer> next_head = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> nenc0 = [next_head computeCommandEncoder];
+                impl_->encode_embed_hc_init(nenc0, total_M);
+                impl_->encode_layer_gpu(nenc0, 0u, total_M, n_lanes, max_lane_toks, next_use_sparse, true);
+                [nenc0 endEncoding];
+
+                id<MTLCommandBuffer> next_body = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> nenc = [next_body computeCommandEncoder];
+                for (uint32_t L = 1u; L < 40u; ++L) {
+                    impl_->encode_layer_gpu(nenc, L, total_M, n_lanes, max_lane_toks, next_use_sparse, true);
+                }
+                impl_->encode_hc_mix(nenc, impl_->tv_output_hc_norm, impl_->tv_output_hc_down,
+                                     impl_->tv_output_hc_up, total_M, false, false, impl_->buf_mixed);
+                impl_->encode_lm_head_chunk(nenc, impl_->buf_mixed, 0u, total_M, any_stochastic);
+                [nenc endEncoding];
+
+                impl_->bind_stage_slot(stage_s);
+                impl_->pre_dec.valid = true;
+                impl_->pre_dec.stage_idx = next_s;
+                impl_->pre_dec.total_M = total_M;
+                impl_->pre_dec.n_lanes = n_lanes;
+                impl_->pre_dec.max_lane_toks = max_lane_toks;
+                impl_->pre_dec.use_sparse = next_use_sparse;
+                impl_->pre_dec.commit_direct = true;
+                impl_->pre_dec.any_stochastic = any_stochastic;
+                impl_->pre_dec.cb_head = next_head;
+                impl_->pre_dec.cb_body = next_body;
+            }
+
+            [cb_body waitUntilCompleted];
+            if (!async_df_ingest) {
+                impl_->stage_slots[stage_s].in_flight_cb = nil;
+            }
+            if ((cb_head && [cb_head status] == MTLCommandBufferStatusError) ||
+                [cb_body status] == MTLCommandBufferStatusError) {
+                id<MTLCommandBuffer> bad = (cb_head && [cb_head status] == MTLCommandBufferStatusError) ? cb_head : cb_body;
+                err = "Metal decode_batch command buffer failed: " +
+                      std::string([[[bad error] localizedDescription] UTF8String]);
+                return Q4_ERR_METAL;
+            }
         }
 
         // Collect sampled tokens for every row (chunking LM head by 8 if total_M > 8)
@@ -4554,6 +5162,10 @@ q4_status_t Qwen4Engine::decode_batch(const q4_decode_lane_t *lanes, uint32_t n_
             impl_->last_async_cb = cb;
         }
 
+        if (is_cold_stream) {
+            impl_->start_bg_wire();
+        }
+
         out->gpu_us = elapsed_us(t0);
         impl_->stat_decode_tokens.fetch_add(total_emitted, std::memory_order_relaxed);
         return Q4_OK;
@@ -4577,6 +5189,11 @@ q4_status_t Qwen4Engine::dflash_draft(uint32_t slot_id, uint32_t last_token, uin
 
     @autoreleasepool {
         impl_->discard_preencoded();
+        impl_->reap_bg_wire();
+        if (impl_->cold_streaming_mode.load(std::memory_order_acquire) &&
+            !impl_->core_full_done.load(std::memory_order_acquire)) {
+            impl_->wait_core_tail();
+        }
         const uint32_t stage_s = impl_->stage_cur ^ 1u;
         if (!impl_->acquire_stage_slot(stage_s, err)) return Q4_ERR_METAL;
         impl_->stage_cur = stage_s;
@@ -4593,7 +5210,20 @@ q4_status_t Qwen4Engine::dflash_draft(uint32_t slot_id, uint32_t last_token, uin
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
         // 1. Embed draft block tokens via target token_embd (Q5_K or Q8_0) -> buf_df_x0
-        impl_->encode_embed_f32(enc, impl_->buf_df_x0, block_size);
+        id<MTLBuffer> draft_embd = nil;
+        if (impl_->cold_streaming_mode.load(std::memory_order_acquire)) {
+            id<MTLBuffer> eb = impl_->ensure_cold_embd_buf();
+            if (eb && impl_->store.gather_token_embd_rows(
+                    impl_->tv_token_embd, toks, block_size,
+                    static_cast<uint8_t *>([eb contents]), [eb length])) {
+                for (uint32_t i = 0; i < block_size; ++i) toks[i] = i;
+                draft_embd = eb;
+            } else {
+                const auto &sp = impl_->store.weight_spans()[impl_->tv_token_embd->buffer_idx];
+                impl_->store.weight_map().page_in_range(sp.file_off, sp.len);
+            }
+        }
+        impl_->encode_embed_f32(enc, impl_->buf_df_x0, block_size, draft_embd, 0);
 
         Q4DFlashParams dp{};
         dp.slot_id = slot_id;
@@ -4792,7 +5422,9 @@ q4_status_t Qwen4Engine::stats(q4_hal_stats_t *out) const {
     out->ane_loaded = impl_->ane_loaded ? 1u : 0u;
     out->residency_held = impl_->residency_held ? 1u : 0u;
     out->weights_mapped_bytes = impl_->store.mapped_bytes();
-    out->weights_resident_bytes = impl_->residency_held ? out->weights_mapped_bytes : impl_->store.resident_bytes();
+    out->weights_resident_bytes = (impl_->residency_held && !impl_->cold_streaming_mode.load(std::memory_order_acquire))
+                                      ? out->weights_mapped_bytes
+                                      : impl_->store.resident_bytes();
     return Q4_OK;
 }
 
