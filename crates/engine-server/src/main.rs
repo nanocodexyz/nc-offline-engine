@@ -8,27 +8,30 @@ mod http;
 #[forbid(unsafe_code)]
 mod worker;
 
+use std::collections::VecDeque;
 use std::env;
 use std::io::{ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use engine_core::types::KV_PAGE_TOKENS;
 
 use crate::cli::{ParseOutcome, ServerConfig, parse_args};
-use crate::hal_ffi::{install_signal_handlers, shutdown_requested};
+use crate::hal_ffi::{install_signal_handlers, poll_readable, shutdown_requested};
 use crate::handlers::handle_connection;
 use crate::http::{close_gracefully, write_error_response};
 use crate::worker::{SharedState, WorkerCommand, run_worker_thread};
 
 const CMD_CHANNEL_CAP: usize = 256;
 const MAX_ACTIVE_CONNS: u32 = 128;
-const ACCEPT_POLL_MS: u64 = 10;
+const CONN_POOL_THREADS: usize = 16;
+const ACCEPT_POLL_MS: i32 = 50;
+const SHUTDOWN_POLL_MS: u64 = 10;
 const REJECT_QUEUE_CAP: usize = 64;
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(2);
 
@@ -101,7 +104,7 @@ fn run_server(cfg: ServerConfig) -> Result<(), String> {
     // The worker has told every request that it is over. Let the handlers pass that on.
     let start = Instant::now();
     while shared.open_requests.load(Ordering::Acquire) > 0 && start.elapsed() < SHUTDOWN_DRAIN {
-        thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));
+        thread::sleep(Duration::from_millis(SHUTDOWN_POLL_MS));
     }
 
     if worker_result.is_err() {
@@ -128,6 +131,100 @@ fn spawn_rejecter() -> mpsc::SyncSender<TcpStream> {
     tx
 }
 
+struct ConnQueue {
+    items: VecDeque<(TcpStream, CountGuard)>,
+    idle_workers: usize,
+    closed: bool,
+}
+
+struct ConnPool {
+    state: Arc<(Mutex<ConnQueue>, Condvar)>,
+}
+
+impl ConnPool {
+    fn new(shared: &Arc<SharedState>, cmd_tx: &mpsc::SyncSender<WorkerCommand>) -> Self {
+        let state = Arc::new((
+            Mutex::new(ConnQueue {
+                items: VecDeque::with_capacity(CONN_POOL_THREADS),
+                idle_workers: 0,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        for _ in 0..CONN_POOL_THREADS {
+            let q = Arc::clone(&state);
+            let conn_shared = Arc::clone(shared);
+            let conn_tx = cmd_tx.clone();
+            let _ = thread::Builder::new()
+                .name("http-conn".to_owned())
+                .spawn(move || {
+                    let (lock, cv) = &*q;
+                    loop {
+                        let job = {
+                            let Ok(mut guard) = lock.lock() else {
+                                break;
+                            };
+                            guard.idle_workers = guard.idle_workers.saturating_add(1);
+                            while guard.items.is_empty() && !guard.closed {
+                                guard = match cv.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                            }
+                            guard.idle_workers = guard.idle_workers.saturating_sub(1);
+                            guard.items.pop_front()
+                        };
+                        let Some((stream, _active_guard)) = job else {
+                            break;
+                        };
+                        handle_connection(stream, &conn_shared, &conn_tx);
+                    }
+                });
+        }
+        Self { state }
+    }
+
+    fn dispatch(
+        &self,
+        stream: TcpStream,
+        guard: CountGuard,
+        shared: &Arc<SharedState>,
+        cmd_tx: &mpsc::SyncSender<WorkerCommand>,
+    ) {
+        let (lock, cv) = &*self.state;
+        let queued = if let Ok(mut q) = lock.lock() {
+            if !q.closed && q.idle_workers > 0 {
+                q.items.push_back((stream, guard));
+                cv.notify_one();
+                return;
+            }
+            Some((stream, guard))
+        } else {
+            Some((stream, guard))
+        };
+        if let Some((stream, guard)) = queued {
+            let conn_shared = Arc::clone(shared);
+            let conn_tx = cmd_tx.clone();
+            let _ = thread::Builder::new()
+                .name("http-conn".to_owned())
+                .spawn(move || {
+                    let _guard = guard;
+                    handle_connection(stream, &conn_shared, &conn_tx);
+                });
+        }
+    }
+}
+
+impl Drop for ConnPool {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        if let Ok(mut q) = lock.lock() {
+            q.closed = true;
+            cv.notify_all();
+        }
+    }
+}
+
 fn accept_loop(
     listener: &TcpListener,
     shared: &Arc<SharedState>,
@@ -136,6 +233,8 @@ fn accept_loop(
 ) {
     let active_conns = Arc::new(AtomicU32::new(0));
     let rejecter = spawn_rejecter();
+    let pool = ConnPool::new(shared, cmd_tx);
+    let listener_fd = listener.as_raw_fd();
     // Without its worker the server can only return errors. Exit, so that a supervisor restarts it.
     while !shutdown_requested() && !worker.is_finished() {
         match listener.accept() {
@@ -147,20 +246,13 @@ fn accept_loop(
                     continue;
                 }
                 let guard = CountGuard::new(&active_conns);
-                let conn_shared = Arc::clone(shared);
-                let conn_tx = cmd_tx.clone();
-                let _ = thread::Builder::new()
-                    .name("http-conn".to_owned())
-                    .spawn(move || {
-                        let _guard = guard;
-                        handle_connection(stream, &conn_shared, &conn_tx);
-                    });
+                pool.dispatch(stream, guard, shared, cmd_tx);
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));
+                let _ = poll_readable(listener_fd, ACCEPT_POLL_MS);
             }
             Err(_) => {
-                thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));
+                let _ = poll_readable(listener_fd, ACCEPT_POLL_MS);
             }
         }
     }

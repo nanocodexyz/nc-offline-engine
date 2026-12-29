@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use engine_codec::chat_template::{
-    ReasoningEffort, TemplateOptions, encode_chat_prompt_with_hints,
+    PromptTokenCache, ReasoningEffort, TemplateOptions, encode_chat_prompt_cached,
 };
 use engine_codec::gguf_vocab::{GgufVocab, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
 use engine_codec::openai::{ChatCompletionRequest, FinishReason as CodecFinishReason};
@@ -58,6 +58,7 @@ pub(crate) struct SharedState {
     /// Requests whose response has not been written completely.
     pub open_requests: Arc<AtomicU32>,
     pub tokenizer: OnceLock<Arc<Tokenizer>>,
+    pub prompt_cache: PromptTokenCache,
     pub stop_tokens: OnceLock<Vec<u32>>,
     pub started_at: Instant,
     pub created_epoch_secs: u64,
@@ -77,6 +78,7 @@ impl SharedState {
             request_seq: AtomicU64::new(1),
             open_requests: Arc::new(AtomicU32::new(0)),
             tokenizer: OnceLock::new(),
+            prompt_cache: PromptTokenCache::new(),
             stop_tokens: OnceLock::new(),
             started_at: Instant::now(),
             created_epoch_secs,
@@ -155,8 +157,14 @@ pub(crate) fn prepare_submit_request(
         add_generation_prompt: true,
         preserve_thinking: true,
     };
-    let encoded = encode_chat_prompt_with_hints(&tokenizer, &req.messages, tools, opts)
-        .map_err(|e| RequestError::new(400, &e))?;
+    let encoded = encode_chat_prompt_cached(
+        &tokenizer,
+        Some(&shared.prompt_cache),
+        &req.messages,
+        tools,
+        opts,
+    )
+    .map_err(|e| RequestError::new(400, &e))?;
     let tokenize_ms = u64::try_from(tok_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let prompt_tokens = encoded.tokens;
     let prefix_hints = encoded.checkpoint_hints;
@@ -383,9 +391,6 @@ struct RequestTrace {
     idle_ms: u64,
     cold_ms: u64,
     cold_bytes: u64,
-    prev_lcp_tok: u32,
-    prev_full_lcp_tok: u32,
-    diff_snippet: String,
     hints: Vec<u32>,
     prefill_tok: u32,
     prefill_chunks: u32,
@@ -431,8 +436,7 @@ struct HardwareWorker {
     ssd_index: BTreeMap<(u32, u64), PathBuf>,
     ssd_prefix_hits: u64,
     started_at: Instant,
-    last_prompt_tokens: Vec<u32>,
-    last_full_tokens: Vec<u32>,
+    trace_tx: Sender<TraceLogJob>,
     hold: ResidencyHold,
     residency: ResidencyStatus,
     restore_failed: bool,
@@ -516,6 +520,7 @@ impl HardwareWorker {
         let started_at = Instant::now();
         let scheduler = Scheduler::new(engine_cfg, ane_cfg, dflash_ready, CanaryFlags::none(), 0)
             .map_err(|e| format!("scheduler init failed: {e}"))?;
+        let trace_tx = spawn_trace_logger(Arc::clone(&tokenizer));
 
         Ok(Self {
             hal,
@@ -531,8 +536,7 @@ impl HardwareWorker {
             ssd_index,
             ssd_prefix_hits: 0,
             started_at,
-            last_prompt_tokens: Vec::new(),
-            last_full_tokens: Vec::new(),
+            trace_tx,
             hold: ResidencyHold::new(residency_hold_ms()),
             residency: ResidencyStatus::default(),
             restore_failed: false,
@@ -683,14 +687,7 @@ impl HardwareWorker {
         let prompt_len = u32::try_from(submit.prompt_tokens.len()).unwrap_or(u32::MAX);
         let hints = submit.prefix_hints.clone();
         let prompt_ids = submit.prompt_tokens.clone();
-        let prev_lcp = longest_common_prefix(&self.last_prompt_tokens, &prompt_ids);
-        let prev_full_lcp = longest_common_prefix(&self.last_full_tokens, &prompt_ids);
-        let diff_snippet =
-            format_diff_snippet(&self.tokenizer, &prompt_ids, prev_lcp, prev_full_lcp);
         let now = self.now_ms();
-        let ram_hit_before = self
-            .scheduler
-            .find_ram_prefix_match_len(&submit.prompt_tokens);
         // Released weights are restored by the scheduler, which charges the cost to this request.
         let (cold_ms, cold_bytes) = if self.weights_loaded() {
             self.ensure_resident()
@@ -698,7 +695,6 @@ impl HardwareWorker {
             (0, 0)
         };
         let (ssd_hit_tok, ssd_load_ms) = self.try_hydrate_ssd_prefix(&submit.prompt_tokens, now);
-        let ram_hit_tok = if ssd_hit_tok > 0 { 0 } else { ram_hit_before };
         let req_id = match self.scheduler.submit_request(submit, now) {
             Ok(id) => id,
             Err(err) => {
@@ -721,16 +717,13 @@ impl HardwareWorker {
             submitted_at,
             first_token_at: None,
             first_visible_at: None,
-            ram_hit_tok,
+            ram_hit_tok: 0,
             ssd_hit_tok,
             ssd_load_ms,
             ssd_save_ms: 0,
             idle_ms,
             cold_ms,
             cold_bytes,
-            prev_lcp_tok: u32::try_from(prev_lcp).unwrap_or(u32::MAX),
-            prev_full_lcp_tok: u32::try_from(prev_full_lcp).unwrap_or(u32::MAX),
-            diff_snippet,
             hints,
             prefill_tok: 0,
             prefill_chunks: 0,
@@ -1028,6 +1021,9 @@ impl HardwareWorker {
             Ok(out) => {
                 let pf_ms = u64::try_from(pf_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
                 if let Some(stream) = self.active.get_mut(&plan.request_id) {
+                    if stream.trace.prefill_chunks == 0 && stream.trace.ssd_hit_tok == 0 {
+                        stream.trace.ram_hit_tok = plan.start_pos;
+                    }
                     stream.trace.prefill_tok = stream
                         .trace
                         .prefill_tok
@@ -1274,7 +1270,8 @@ impl HardwareWorker {
                 prompt_tokens: stream.prompt_tokens,
                 completion_tokens: stream.completion_tokens,
             });
-            self.record_and_log_trace(request_id, &stream, stream.completion_tokens, "early_stop");
+            let comp_tok = stream.completion_tokens;
+            self.record_and_log_trace(request_id, stream, comp_tok, "early_stop");
         }
         let now = self.now_ms();
         if let Ok(ops) = self.scheduler.abort_request(request_id, now) {
@@ -1321,23 +1318,26 @@ impl HardwareWorker {
             CodecFinishReason::Length => "length",
             CodecFinishReason::Stop => "stop",
         };
-        self.record_and_log_trace(request_id, &stream, generated_tokens, label);
+        self.record_and_log_trace(request_id, stream, generated_tokens, label);
     }
 
     fn record_and_log_trace(
-        &mut self,
+        &self,
         request_id: RequestId,
-        stream: &ActiveStream,
+        stream: ActiveStream,
         gen_tok: u32,
-        finish: &str,
+        finish: &'static str,
     ) {
-        let t = &stream.trace;
-        let entry = build_trace_json(request_id, stream.prompt_tokens, t, gen_tok, finish);
-        let _ = writeln!(std::io::stderr(), "{entry}");
-        self.last_prompt_tokens.clone_from(&t.prompt_ids);
-        self.last_full_tokens.clear();
-        self.last_full_tokens.extend_from_slice(&t.prompt_ids);
-        self.last_full_tokens.extend_from_slice(&t.emitted_ids);
+        let total_ms =
+            u64::try_from(stream.trace.submitted_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let _ = self.trace_tx.send(TraceLogJob {
+            request_id,
+            prompt_tokens: stream.prompt_tokens,
+            trace: stream.trace,
+            total_ms,
+            gen_tok,
+            finish,
+        });
     }
 
     fn fail_request(&mut self, request_id: RequestId, message: String) {
@@ -1663,14 +1663,52 @@ fn touch_file_mtime(path: &Path) {
     }
 }
 
-fn build_trace_json(
+struct TraceLogJob {
     request_id: RequestId,
     prompt_tokens: u32,
-    t: &RequestTrace,
+    trace: RequestTrace,
+    total_ms: u64,
     gen_tok: u32,
-    finish: &str,
+    finish: &'static str,
+}
+
+fn spawn_trace_logger(tokenizer: Arc<Tokenizer>) -> Sender<TraceLogJob> {
+    let (tx, rx) = std::sync::mpsc::channel::<TraceLogJob>();
+    let _ = std::thread::Builder::new()
+        .name("trace-log".to_owned())
+        .spawn(move || {
+            let mut last_prompt_tokens: Vec<u32> = Vec::new();
+            let mut last_full_tokens: Vec<u32> = Vec::new();
+            for job in rx {
+                let prev_lcp = longest_common_prefix(&last_prompt_tokens, &job.trace.prompt_ids);
+                let prev_full_lcp = longest_common_prefix(&last_full_tokens, &job.trace.prompt_ids);
+                let diff_snippet =
+                    format_diff_snippet(&tokenizer, &job.trace.prompt_ids, prev_lcp, prev_full_lcp);
+                let entry = build_trace_json(
+                    &job,
+                    u32::try_from(prev_lcp).unwrap_or(u32::MAX),
+                    u32::try_from(prev_full_lcp).unwrap_or(u32::MAX),
+                    &diff_snippet,
+                );
+                let _ = writeln!(std::io::stderr(), "{entry}");
+                last_full_tokens.clear();
+                last_full_tokens.extend_from_slice(&job.trace.prompt_ids);
+                last_full_tokens.extend_from_slice(&job.trace.emitted_ids);
+                last_prompt_tokens = job.trace.prompt_ids;
+            }
+        });
+    tx
+}
+
+fn build_trace_json(
+    job: &TraceLogJob,
+    prev_lcp_tok: u32,
+    prev_full_lcp_tok: u32,
+    diff_snippet: &str,
 ) -> serde_json::Value {
-    let total_ms = u64::try_from(t.submitted_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let t = &job.trace;
+    let total_ms = job.total_ms;
+    let gen_tok = job.gen_tok;
     let ttft_ms = t.first_token_at.map_or(total_ms, |ft| {
         u64::try_from(ft.duration_since(t.submitted_at).as_millis()).unwrap_or(0)
     });
@@ -1681,10 +1719,10 @@ fn build_trace_json(
     let decode_tok_s = rate_tok_s(gen_tok.saturating_sub(1), decode_ms);
     let pf_tok_s = rate_tok_s(t.prefill_tok, t.prefill_wall_ms);
     let mut entry = serde_json::json!({
-        "event": "req_done", "req_id": request_id.0, "n_msgs": t.meta.n_msgs,
+        "event": "req_done", "req_id": job.request_id.0, "n_msgs": t.meta.n_msgs,
         "n_tools": t.meta.n_tools, "effort": t.meta.effort, "temp": t.meta.temperature,
-        "max_tok": t.meta.max_tokens, "prompt_tok": prompt_tokens, "ram_hit": t.ram_hit_tok,
-        "ssd_hit": t.ssd_hit_tok, "prev_lcp": t.prev_lcp_tok, "prev_full_lcp": t.prev_full_lcp_tok,
+        "max_tok": t.meta.max_tokens, "prompt_tok": job.prompt_tokens, "ram_hit": t.ram_hit_tok,
+        "ssd_hit": t.ssd_hit_tok, "prev_lcp": prev_lcp_tok, "prev_full_lcp": prev_full_lcp_tok,
         "hints": t.hints, "suffix_pre": t.prefill_tok, "pre_chunks": t.prefill_chunks,
         "tok_ms": t.meta.tokenize_ms, "ssd_load_ms": t.ssd_load_ms, "ssd_save_ms": t.ssd_save_ms,
         "pre_ms": t.prefill_wall_ms, "pre_gpu_ms": t.prefill_gpu_us / 1000,
@@ -1693,8 +1731,8 @@ fn build_trace_json(
         "decode_tok_s": decode_tok_s, "dec_steps": t.decode_steps, "max_batch": t.max_batch,
         "df_steps": t.dflash_steps, "df_drafted": t.dflash_drafted, "df_acc": t.dflash_acc,
         "pld_steps": t.pld_steps, "pld_acc": t.pld_acc, "think_ch": t.think_chars,
-        "content_ch": t.content_chars, "tools_out": t.tool_calls, "finish": finish,
-        "diff_at": t.diff_snippet,
+        "content_ch": t.content_chars, "tools_out": t.tool_calls, "finish": job.finish,
+        "diff_at": diff_snippet,
     });
     // Added separately: one more key in the literal above exceeds the macro recursion limit.
     if let Some(map) = entry.as_object_mut() {

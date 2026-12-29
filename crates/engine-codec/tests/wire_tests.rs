@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use engine_codec::chat_template::{ReasoningEffort, TemplateOptions, render_chat_prompt};
 use engine_codec::error::CodecError;
 use engine_codec::gguf_vocab::{GgufVocab, TOKEN_TYPE_NORMAL};
-use engine_codec::openai::{ChatCompletionRequest, ResponsesRequest, ToolDefinition};
+use engine_codec::openai::{
+    ChatCompletionDelta, ChatCompletionRequest, ResponsesRequest, SseChatChunkWriter,
+    ToolDefinition, format_sse_delta, format_sse_from_stream_delta,
+};
 use engine_codec::stop::StopMatcher;
 use engine_codec::stream_parser::{StreamDelta, StreamParser};
 use engine_codec::tokenizer::{StreamingDecoder, Tokenizer, build_gpt2_tables};
@@ -349,5 +352,50 @@ fn every_split_of_multibyte_text_decodes_to_the_same_string() -> Result<(), Code
     }
     out.push_str(&decoder.finish());
     assert_eq!(out, text);
+    Ok(())
+}
+
+#[test]
+fn sse_chat_chunk_writer_matches_serde_format_byte_for_byte() -> Result<(), CodecError> {
+    let writer = SseChatChunkWriter::new("chatcmpl-42", 1_700_000_001, "offline")?;
+    let mut buf = Vec::new();
+    writer.write_role_assistant(&mut buf);
+    let expected_role = format_sse_delta(
+        "chatcmpl-42",
+        1_700_000_001,
+        "offline",
+        ChatCompletionDelta {
+            role: Some("assistant".to_owned()),
+            ..ChatCompletionDelta::default()
+        },
+        None,
+        None,
+    )?;
+    assert_eq!(buf, expected_role.as_bytes());
+
+    let deltas = [
+        StreamDelta::Reasoning("step 1: \"quote\"\n\t🦀".to_owned()),
+        StreamDelta::Content("hello \\ world </script> 日本語".to_owned()),
+        StreamDelta::ToolCall {
+            id: "call_1".to_owned(),
+            name: "read".to_owned(),
+            arguments_json: r#"{"path":"a.rs"}"#.to_owned(),
+        },
+    ];
+    let mut idx_a = 0_u32;
+    let mut idx_b = 0_u32;
+    for delta in &deltas {
+        buf.clear();
+        writer.write_stream_delta(&mut buf, &mut idx_a, delta)?;
+        let expected = format_sse_from_stream_delta(
+            "chatcmpl-42",
+            1_700_000_001,
+            "offline",
+            &mut idx_b,
+            delta,
+        )?;
+        assert_eq!(buf, expected.as_bytes());
+        assert_eq!(idx_a, idx_b);
+    }
     Ok(())
 }

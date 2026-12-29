@@ -10,6 +10,19 @@ pub(crate) const Q4_DFLASH_BLOCK_SIZE: u32 = 8;
 const ERR_BUF_CAP: usize = 512;
 const SIGINT_NUM: c_int = 2;
 const SIGTERM_NUM: c_int = 15;
+const POLLIN: i16 = 0x0001;
+
+#[cfg(target_os = "macos")]
+type PollNfds = u32;
+#[cfg(not(target_os = "macos"))]
+type PollNfds = usize;
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
+}
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -233,6 +246,7 @@ unsafe extern "C" {
     ) -> Q4Status;
     fn q4_hal_stats(hal: *const Q4HalOpaque, out: *mut Q4HalStats) -> Q4Status;
     fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+    fn poll(fds: *mut PollFd, nfds: PollNfds, timeout: c_int) -> c_int;
 }
 
 #[cfg(not(stub_hal))]
@@ -272,6 +286,21 @@ pub(crate) fn install_signal_handlers() {
 
 pub(crate) fn shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
+}
+
+/// Waits up to `timeout_ms` for `fd` to become readable or report hangup/error.
+pub(crate) fn poll_readable(fd: c_int, timeout_ms: c_int) -> bool {
+    let mut pfd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    #[expect(
+        unsafe_code,
+        reason = "POSIX poll for immediate socket wake and zero-wait disconnect probe"
+    )]
+    let ret = unsafe { poll(&raw mut pfd, 1, timeout_ms) };
+    ret > 0 && pfd.revents != 0
 }
 
 pub(crate) struct HalInitConfig {

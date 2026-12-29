@@ -1,5 +1,7 @@
 //! What a real HAL keeps between calls: recurrent state per GDN slot and tokens per KV page. It only
 //! does what it is told, so a scheduler that reuses the wrong slot or page is caught by content.
+use std::collections::VecDeque;
+
 use engine_core::types::{FNV1A_OFFSET_BASIS, KV_PAGE_TOKENS, PageId, SlotId, fnv1a_u32_slice};
 
 const PAGE_LEN: usize = KV_PAGE_TOKENS as usize;
@@ -24,9 +26,25 @@ struct PageState {
     tokens: Vec<u32>,
 }
 
+enum AsyncOp {
+    ResetSlot(SlotId),
+    CopySlot {
+        src: SlotId,
+        dst: SlotId,
+    },
+    Run {
+        slot: SlotId,
+        kv_pages: Vec<PageId>,
+        tokens: Vec<u32>,
+    },
+}
+
 pub(crate) struct Device {
     slots: Vec<SlotState>,
     pages: Vec<PageState>,
+    pending: VecDeque<AsyncOp>,
+    async_ops_queued: u64,
+    max_async_depth: usize,
 }
 
 fn index(raw: u32) -> usize {
@@ -61,26 +79,69 @@ impl Device {
                 };
                 index(pages)
             ],
+            pending: VecDeque::new(),
+            async_ops_queued: 0,
+            max_async_depth: 0,
         }
     }
 
+    fn push_async(&mut self, op: AsyncOp) {
+        self.pending.push_back(op);
+        self.async_ops_queued = self.async_ops_queued.saturating_add(1);
+        self.max_async_depth = self.max_async_depth.max(self.pending.len());
+    }
+
+    pub(crate) fn drain(&mut self) -> Result<(), String> {
+        while let Some(op) = self.pending.pop_front() {
+            match op {
+                AsyncOp::ResetSlot(slot) => self.slots[index(slot.0)] = EMPTY_SLOT,
+                AsyncOp::CopySlot { src, dst } => {
+                    self.slots[index(dst.0)] = self.slots[index(src.0)];
+                }
+                AsyncOp::Run {
+                    slot,
+                    kv_pages,
+                    tokens,
+                } => self.apply_run(slot, &kv_pages, &tokens)?,
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn async_ops_queued(&self) -> u64 {
+        self.async_ops_queued
+    }
+
+    pub(crate) fn max_async_depth(&self) -> usize {
+        self.max_async_depth
+    }
+
     pub(crate) fn reset_slot(&mut self, slot: SlotId) {
-        self.slots[index(slot.0)] = EMPTY_SLOT;
+        self.push_async(AsyncOp::ResetSlot(slot));
     }
 
     pub(crate) fn copy_slot(&mut self, src: SlotId, dst: SlotId) {
-        self.slots[index(dst.0)] = self.slots[index(src.0)];
+        self.push_async(AsyncOp::CopySlot { src, dst });
+    }
+
+    pub(crate) fn enqueue_run(&mut self, slot: SlotId, kv_pages: &[PageId], tokens: &[u32]) {
+        self.push_async(AsyncOp::Run {
+            slot,
+            kv_pages: kv_pages.to_vec(),
+            tokens: tokens.to_vec(),
+        });
     }
 
     /// The slot and pages must hold exactly `tokens[..len]`.
     pub(crate) fn check(
-        &self,
+        &mut self,
         slot: SlotId,
         kv_pages: &[PageId],
         tokens: &[u32],
         chains: &[u64],
         len: usize,
     ) -> Result<(), String> {
+        self.drain()?;
         let state = self.slots[index(slot.0)];
         if state.len != len || state.hash != hash_of(chains, tokens, len) {
             return Err(format!(
@@ -109,8 +170,18 @@ impl Device {
         Ok(())
     }
 
-    /// Runs `tokens` through the model starting where the slot's history ends.
+    /// Runs `tokens` through the model starting where the slot's history ends (draining queued async ops first).
     pub(crate) fn run(
+        &mut self,
+        slot: SlotId,
+        kv_pages: &[PageId],
+        tokens: &[u32],
+    ) -> Result<(), String> {
+        self.drain()?;
+        self.apply_run(slot, kv_pages, tokens)
+    }
+
+    fn apply_run(
         &mut self,
         slot: SlotId,
         kv_pages: &[PageId],
@@ -139,6 +210,7 @@ impl Device {
 
     /// A HAL call that failed partway leaves garbage in everything it was writing.
     pub(crate) fn poison(&mut self, slot: SlotId, kv_pages: &[PageId], first_block: usize) {
+        let _ = self.drain();
         self.slots[index(slot.0)].hash = POISON;
         for page_id in kv_pages.iter().skip(first_block) {
             self.pages[index(page_id.0)].after = POISON;
@@ -146,7 +218,30 @@ impl Device {
     }
 
     pub(crate) fn load(&mut self, slot: SlotId, kv_pages: &[PageId], tokens: &[u32]) {
-        self.reset_slot(slot);
-        let _ = self.run(slot, kv_pages, tokens);
+        let _ = self.drain();
+        self.slots[index(slot.0)] = EMPTY_SLOT;
+        let _ = self.apply_run(slot, kv_pages, tokens);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_fifo_preserves_reset_run_copy_order() {
+        let mut dev = Device::new(4, 4);
+        let tokens: Vec<u32> = (1..=64).collect();
+        let h32 = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &tokens[..32]);
+        let h64 = fnv1a_u32_slice(h32, &tokens[32..64]);
+        let chains = [FNV1A_OFFSET_BASIS, h32, h64];
+        let pages = [PageId(0), PageId(1)];
+        dev.reset_slot(SlotId(0));
+        dev.enqueue_run(SlotId(0), &pages, &tokens[..32]);
+        dev.copy_slot(SlotId(0), SlotId(1));
+        dev.enqueue_run(SlotId(0), &pages, &tokens[32..]);
+        assert!(dev.max_async_depth() >= 4);
+        assert!(dev.check(SlotId(1), &pages, &tokens, &chains, 32).is_ok());
+        assert!(dev.check(SlotId(0), &pages, &tokens, &chains, 64).is_ok());
     }
 }

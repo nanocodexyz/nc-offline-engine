@@ -108,6 +108,7 @@ struct RadixNode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RadixKvPool {
     max_pages: u32,
+    allocated_pages: u32,
     pages: Vec<PageEntry>,
     free_stack: Vec<PageId>,
     nodes: Vec<RadixNode>,
@@ -145,6 +146,7 @@ impl RadixKvPool {
         };
         let pool = Self {
             max_pages,
+            allocated_pages: 0,
             pages,
             free_stack,
             nodes: vec![root],
@@ -163,6 +165,50 @@ impl RadixKvPool {
             usize::try_from(self.max_pages).unwrap_or(0)
         );
         self.max_pages
+    }
+
+    /// Matches cached pages starting from a previously registered `(start_block, start_node)`
+    /// hint. Returns `(first_block_checked, matched_pages_from_first_block)`.
+    /// Falls back to root `(0, 0)` if the hint is not live.
+    pub fn match_prefix_from(
+        &self,
+        tokens: &[u32],
+        pages: &[PageId],
+        start_block: usize,
+        start_node: u32,
+    ) -> (usize, Vec<PageId>) {
+        assert!(!self.nodes.is_empty());
+        assert!(self.nodes[0].alive);
+        let full_blocks = tokens.len() / PAGE_BLOCK_LEN;
+        let valid_hint = start_block > 0
+            && start_block <= full_blocks
+            && start_block <= pages.len()
+            && usize::try_from(start_node)
+                .ok()
+                .and_then(|idx| self.nodes.get(idx))
+                .is_some_and(|node| node.alive && node.page_id == Some(pages[start_block - 1]));
+        let (mut node_id, first_block) = if valid_hint {
+            (start_node, start_block)
+        } else {
+            (0_u32, 0_usize)
+        };
+        let mut matched_pages = Vec::new();
+        let token_start = first_block.saturating_mul(PAGE_BLOCK_LEN);
+        for chunk in tokens[token_start..].chunks_exact(PAGE_BLOCK_LEN) {
+            let block_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, chunk);
+            let Some(next_node_id) = self.find_matching_child(node_id, block_hash, chunk) else {
+                break;
+            };
+            let Ok(next_idx) = usize::try_from(next_node_id) else {
+                break;
+            };
+            let Some(page_id) = self.nodes[next_idx].page_id else {
+                break;
+            };
+            matched_pages.push(page_id);
+            node_id = next_node_id;
+        }
+        (first_block, matched_pages)
     }
 
     pub fn match_prefix(&self, tokens: &[u32]) -> MatchedPrefix {
@@ -232,6 +278,11 @@ impl RadixKvPool {
         u32::try_from(self.free_stack.len()).unwrap_or(u32::MAX)
     }
 
+    pub fn resident_pages(&self) -> u32 {
+        assert!(self.allocated_pages <= self.max_pages);
+        self.allocated_pages
+    }
+
     /// True when the page holds a cached prefix that no lane references.
     pub fn is_unreferenced(&self, id: PageId) -> bool {
         self.page_index(id)
@@ -255,6 +306,7 @@ impl RadixKvPool {
             lru_tick: now_ms,
             radix_node: None,
         };
+        self.allocated_pages = self.allocated_pages.saturating_add(1);
         assert_eq!(self.pages[idx].refcount, 1);
         Ok(page_id)
     }
@@ -300,6 +352,7 @@ impl RadixKvPool {
         if self.pages[idx].refcount == 0 && self.pages[idx].radix_node.is_none() {
             self.pages[idx].allocated = false;
             self.pages[idx].token_hash = 0;
+            self.allocated_pages = self.allocated_pages.saturating_sub(1);
             if !self.canary.leak_kv_page {
                 self.free_stack.push(id);
             }
@@ -315,12 +368,42 @@ impl RadixKvPool {
         pages: &[PageId],
         now_ms: u64,
     ) -> Result<u32, CoreError> {
+        let (node_id, _) = self.register_prefix_from(tokens, pages, 0, 0, now_ms)?;
+        Ok(node_id)
+    }
+
+    /// Continues prefix registration from a previously registered `(start_block, start_node)`
+    /// hint. Falls back to root if the hint is stale, and returns `(deepest_node, blocks_matched)`.
+    pub fn register_prefix_from(
+        &mut self,
+        tokens: &[u32],
+        pages: &[PageId],
+        start_block: usize,
+        start_node: u32,
+        now_ms: u64,
+    ) -> Result<(u32, usize), CoreError> {
         let full_blocks = tokens.len() / PAGE_BLOCK_LEN;
         if pages.len() < full_blocks {
             return Err(CoreError::InvalidPage);
         }
-        let mut node_id: u32 = 0;
-        for (block_idx, chunk) in tokens.chunks_exact(PAGE_BLOCK_LEN).enumerate() {
+        let valid_hint = start_block > 0
+            && start_block <= full_blocks
+            && usize::try_from(start_node)
+                .ok()
+                .and_then(|idx| self.nodes.get(idx))
+                .is_some_and(|node| node.alive && node.page_id == Some(pages[start_block - 1]));
+        let (mut node_id, first_block) = if valid_hint {
+            (start_node, start_block)
+        } else {
+            (0_u32, 0_usize)
+        };
+        let mut registered_blocks = first_block;
+        let token_start = first_block.saturating_mul(PAGE_BLOCK_LEN);
+        for (offset, chunk) in tokens[token_start..]
+            .chunks_exact(PAGE_BLOCK_LEN)
+            .enumerate()
+        {
+            let block_idx = first_block.saturating_add(offset);
             let page_id = pages[block_idx];
             let page_idx = self.page_index(page_id)?;
             if !self.pages[page_idx].allocated {
@@ -336,6 +419,7 @@ impl RadixKvPool {
                 }
                 self.touch_node_page(existing_id, now_ms);
                 node_id = existing_id;
+                registered_blocks = block_idx.saturating_add(1);
                 continue;
             }
             if self.pages[page_idx].radix_node.is_some() {
@@ -343,10 +427,11 @@ impl RadixKvPool {
             }
             let new_node_id = self.attach_new_node(node_id, page_id, block_hash, chunk, now_ms)?;
             node_id = new_node_id;
+            registered_blocks = block_idx.saturating_add(1);
         }
         assert!(usize::try_from(node_id).unwrap_or(usize::MAX) < self.nodes.len());
         assert!(self.nodes[0].alive);
-        Ok(node_id)
+        Ok((node_id, registered_blocks))
     }
 
     pub fn evict_lru(&mut self, needed: u32) -> u32 {
@@ -390,6 +475,7 @@ impl RadixKvPool {
         }
         let free_pages = u32::try_from(self.free_stack.len()).unwrap_or(u32::MAX);
         assert!(self.max_pages > 0);
+        assert_eq!(self.allocated_pages, pinned_pages + cached_pages);
         if !self.canary.leak_kv_page {
             assert_eq!(free_pages + pinned_pages + cached_pages, self.max_pages);
         }
@@ -573,6 +659,9 @@ impl RadixKvPool {
         if let Some(pid) = page_id
             && let Ok(page_idx) = self.page_index(pid)
         {
+            if self.pages[page_idx].allocated {
+                self.allocated_pages = self.allocated_pages.saturating_sub(1);
+            }
             self.pages[page_idx].allocated = false;
             self.pages[page_idx].refcount = 0;
             self.pages[page_idx].token_hash = 0;

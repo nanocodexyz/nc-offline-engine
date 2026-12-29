@@ -1,7 +1,8 @@
 use std::io::Cursor;
 
 use engine_codec::chat_template::{
-    PromptSegment, ReasoningEffort, TemplateOptions, encode_chat_prompt, render_chat_prompt,
+    PromptSegment, PromptTokenCache, ReasoningEffort, TemplateOptions, encode_chat_prompt,
+    encode_chat_prompt_cached, encode_chat_prompt_with_hints, render_chat_prompt,
     render_chat_segments,
 };
 use engine_codec::error::CodecError;
@@ -503,5 +504,112 @@ fn openai_sse_responses_and_health_endpoints() -> Result<(), CodecError> {
     assert!(health.contains("ok"));
     assert!(ready.contains("true"));
     assert!(status.contains("248320"));
+    Ok(())
+}
+
+#[test]
+fn prompt_token_cache_matches_uncached_tokens_and_hints() -> Result<(), CodecError> {
+    let tok = Tokenizer::from_vocab(build_synthetic_vocab())?;
+    let cache = PromptTokenCache::new();
+    let tools = vec![ToolDefinition {
+        tool_type: "function".to_owned(),
+        function: FunctionDefinition {
+            name: "read".to_owned(),
+            description: Some("Read file".to_owned()),
+            parameters: Some(json!({"type": "object", "properties": {"path": {"type": "string"}}})),
+        },
+    }];
+    let base_msgs = vec![
+        ChatMessage {
+            role: "system".to_owned(),
+            content: Some(MessageContent::Text("System guidelines ".repeat(6))),
+            reasoning_content: None,
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        },
+        ChatMessage {
+            role: "user".to_owned(),
+            content: Some(MessageContent::Text("hello world! ".repeat(5))),
+            reasoning_content: None,
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        },
+        ChatMessage {
+            role: "assistant".to_owned(),
+            content: Some(MessageContent::Text("Reading file.".to_owned())),
+            reasoning_content: Some("Need to inspect a.rs".to_owned()),
+            reasoning: None,
+            tool_calls: Some(vec![AssistantToolCall {
+                id: "c1".to_owned(),
+                call_type: "function".to_owned(),
+                function: FunctionCallPayload {
+                    name: "read".to_owned(),
+                    arguments: r#"{"path":"a.rs"}"#.to_owned(),
+                },
+            }]),
+            tool_call_id: None,
+            name: None,
+        },
+        ChatMessage {
+            role: "tool".to_owned(),
+            content: Some(MessageContent::Text(
+                "fn main() {}
+"
+                .repeat(6),
+            )),
+            reasoning_content: None,
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: Some("c1".to_owned()),
+            name: None,
+        },
+    ];
+    for preserve_thinking in [true, false] {
+        let opts = TemplateOptions {
+            reasoning_effort: ReasoningEffort::Low,
+            add_generation_prompt: true,
+            preserve_thinking,
+        };
+        for suffix in [
+            "<environment_context>
+cwd=/tmp
+</environment_context>
+Question 1",
+            "Prefix line
+<environment_context>
+cwd=/tmp
+</environment_context>
+Question 2",
+            "Inline!<environment_context>
+cwd=/tmp
+</environment_context>
+Question 3",
+        ] {
+            let mut msgs = base_msgs.clone();
+            msgs.push(ChatMessage {
+                role: "user".to_owned(),
+                content: Some(MessageContent::Text(suffix.to_owned())),
+                reasoning_content: None,
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            });
+            let uncached = encode_chat_prompt_with_hints(&tok, &msgs, &tools, opts)?;
+            let cached_miss = encode_chat_prompt_cached(&tok, Some(&cache), &msgs, &tools, opts)?;
+            let cached_hit = encode_chat_prompt_cached(&tok, Some(&cache), &msgs, &tools, opts)?;
+            assert_eq!(cached_miss, uncached);
+            assert_eq!(cached_hit, uncached);
+        }
+    }
+    // Verify pretokenizer across contractions, ASCII punctuation, newlines, digits, and Unicode.
+    let mixed = "It's 1234 -> foo_bar!
+  	  café 🦀 日本語 'RE 'll 't";
+    let joined: String = split_pretokens(mixed).into_iter().collect();
+    assert_eq!(joined, mixed);
     Ok(())
 }

@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engine_codec::openai::{
     AssistantOutput, AssistantToolCall, ChatCompletionDelta, ChatCompletionRequest, FinishReason,
-    FunctionCallPayload, ResponsesRequest, Usage, build_chat_completion_response, format_sse_delta,
-    format_sse_done, format_sse_from_stream_delta, format_sse_usage,
+    FunctionCallPayload, ResponsesRequest, SseChatChunkWriter, Usage,
+    build_chat_completion_response, format_sse_delta, format_sse_done, format_sse_usage,
 };
 use engine_codec::responses_stream::ResponsesEncoder;
 use engine_codec::stream_parser::StreamDelta;
@@ -17,9 +17,8 @@ use serde::Serialize;
 
 use crate::CountGuard;
 use crate::http::{
-    DisconnectProbe, HttpRequest, close_gracefully, error_payload, read_http_request,
-    write_empty_response, write_error_response, write_json_response, write_sse_frame,
-    write_sse_headers,
+    DisconnectProbe, HttpRequest, SSE_HEADERS, close_gracefully, error_payload, read_http_request,
+    write_empty_response, write_error_response, write_json_response, write_sse_bytes,
 };
 use crate::worker::{
     ResidencyStatus, SharedState, StatusSnapshot, StreamEvent, WorkerCommand,
@@ -27,6 +26,7 @@ use crate::worker::{
 };
 
 const DISCONNECT_POLL_MS: u64 = 25;
+const SSE_BATCH_MAX: usize = 32;
 const STATUS_TIMEOUT_SECS: u64 = 10;
 const SHUTTING_DOWN: &str = "the server is shutting down";
 
@@ -366,6 +366,48 @@ impl EventSource {
             }
         }
     }
+
+    /// Waits for the next event without delay, then drains any already-queued events so bursts
+    /// (such as speculative multi-token steps) coalesce into one socket write.
+    fn next_batch(&mut self, stream: &TcpStream, out: &mut Vec<Event>) {
+        out.clear();
+        let first = self.next(stream);
+        let can_drain = matches!(first, Event::Delta(_));
+        out.push(first);
+        if !can_drain {
+            return;
+        }
+        while out.len() < SSE_BATCH_MAX {
+            match self.rx.try_recv() {
+                Ok(StreamEvent::Delta(delta)) => out.push(Event::Delta(delta)),
+                Ok(StreamEvent::Finished {
+                    finish_reason,
+                    prompt_tokens,
+                    completion_tokens,
+                }) => {
+                    self.over = true;
+                    let usage = Usage::new(prompt_tokens, completion_tokens);
+                    out.push(Event::Finished(finish_reason, usage));
+                    break;
+                }
+                Ok(StreamEvent::Error { status, message }) => {
+                    self.over = true;
+                    out.push(Event::Error(status, message));
+                    break;
+                }
+                Ok(StreamEvent::Accepted { .. }) => {}
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.over = true;
+                    out.push(Event::Error(
+                        500,
+                        "the engine dropped the request".to_owned(),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl Drop for EventSource {
@@ -409,45 +451,54 @@ fn stream_chat_sse(
     events: &mut EventSource,
     reply: &ChatReply,
 ) -> io::Result<()> {
-    write_sse_headers(stream)?;
-    let role = ChatCompletionDelta {
-        role: Some("assistant".to_owned()),
-        ..ChatCompletionDelta::default()
-    };
-    write_sse_frame(stream, &reply.chunk(role, None, None)?)?;
+    let writer = SseChatChunkWriter::new(&reply.id, reply.created, &reply.model)
+        .map_err(io::Error::other)?;
+    let mut buf = Vec::with_capacity(1024);
+    buf.extend_from_slice(SSE_HEADERS);
+    writer.write_role_assistant(&mut buf);
+    write_sse_bytes(stream, &buf)?;
+
+    let mut batch = Vec::with_capacity(SSE_BATCH_MAX);
     let mut tool_idx: u32 = 0;
     loop {
-        match events.next(stream) {
-            Event::Delta(delta) => {
-                let frame = format_sse_from_stream_delta(
-                    &reply.id,
-                    reply.created,
-                    &reply.model,
-                    &mut tool_idx,
-                    &delta,
-                )
-                .map_err(io::Error::other)?;
-                write_sse_frame(stream, &frame)?;
-            }
-            Event::Finished(reason, usage) => {
-                let delta = ChatCompletionDelta::default();
-                if reply.usage_chunk {
-                    write_sse_frame(stream, &reply.chunk(delta, Some(reason), None)?)?;
-                    let frame = format_sse_usage(&reply.id, reply.created, &reply.model, usage)
+        events.next_batch(stream, &mut batch);
+        buf.clear();
+        let mut terminal = false;
+        for event in batch.drain(..) {
+            match event {
+                Event::Delta(delta) => {
+                    writer
+                        .write_stream_delta(&mut buf, &mut tool_idx, &delta)
                         .map_err(io::Error::other)?;
-                    write_sse_frame(stream, &frame)?;
-                } else {
-                    write_sse_frame(stream, &reply.chunk(delta, Some(reason), Some(usage))?)?;
                 }
-                return write_sse_frame(stream, format_sse_done());
+                Event::Finished(reason, usage) => {
+                    let delta = ChatCompletionDelta::default();
+                    if reply.usage_chunk {
+                        buf.extend_from_slice(reply.chunk(delta, Some(reason), None)?.as_bytes());
+                        let frame = format_sse_usage(&reply.id, reply.created, &reply.model, usage)
+                            .map_err(io::Error::other)?;
+                        buf.extend_from_slice(frame.as_bytes());
+                    } else {
+                        buf.extend_from_slice(
+                            reply.chunk(delta, Some(reason), Some(usage))?.as_bytes(),
+                        );
+                    }
+                    buf.extend_from_slice(format_sse_done().as_bytes());
+                    terminal = true;
+                }
+                Event::Error(status, message) => {
+                    // The 200 is already sent. Without this event a failure would look like the end.
+                    let payload = error_payload(status, None, &message);
+                    buf.extend_from_slice(format!("data: {payload}\n\n").as_bytes());
+                    buf.extend_from_slice(format_sse_done().as_bytes());
+                    terminal = true;
+                }
+                Event::ClientGone => return Ok(()),
             }
-            Event::Error(status, message) => {
-                // The 200 is already sent. Without this event a failure would look like the end.
-                let payload = error_payload(status, None, &message);
-                write_sse_frame(stream, &format!("data: {payload}\n\n"))?;
-                return write_sse_frame(stream, format_sse_done());
-            }
-            Event::ClientGone => return Ok(()),
+        }
+        write_sse_bytes(stream, &buf)?;
+        if terminal {
+            return Ok(());
         }
     }
 }
@@ -478,20 +529,35 @@ fn stream_responses_sse(
     events: &mut EventSource,
     mut encoder: ResponsesEncoder,
 ) -> io::Result<()> {
-    write_sse_headers(stream)?;
-    write_sse_frame(stream, &encoder.start().map_err(io::Error::other)?)?;
+    let mut buf = Vec::with_capacity(1024);
+    buf.extend_from_slice(SSE_HEADERS);
+    buf.extend_from_slice(encoder.start().map_err(io::Error::other)?.as_bytes());
+    write_sse_bytes(stream, &buf)?;
+
+    let mut batch = Vec::with_capacity(SSE_BATCH_MAX);
     loop {
-        let frames = match events.next(stream) {
-            Event::Delta(delta) => {
-                let frames = encoder.push(&delta).map_err(io::Error::other)?;
-                write_sse_frame(stream, &frames)?;
-                continue;
+        events.next_batch(stream, &mut batch);
+        buf.clear();
+        for event in batch.drain(..) {
+            match event {
+                Event::Delta(delta) => {
+                    let frames = encoder.push(&delta).map_err(io::Error::other)?;
+                    buf.extend_from_slice(frames.as_bytes());
+                }
+                Event::Finished(reason, usage) => {
+                    let (frames, _) = encoder.finish(reason, &usage).map_err(io::Error::other)?;
+                    buf.extend_from_slice(frames.as_bytes());
+                    return write_sse_bytes(stream, &buf);
+                }
+                Event::Error(_, message) => {
+                    let frames = encoder.fail(&message).map_err(io::Error::other)?;
+                    buf.extend_from_slice(frames.as_bytes());
+                    return write_sse_bytes(stream, &buf);
+                }
+                Event::ClientGone => return Ok(()),
             }
-            Event::Finished(reason, usage) => encoder.finish(reason, &usage).map(|(f, _)| f),
-            Event::Error(_, message) => encoder.fail(&message),
-            Event::ClientGone => return Ok(()),
-        };
-        return write_sse_frame(stream, &frames.map_err(io::Error::other)?);
+        }
+        write_sse_bytes(stream, &buf)?;
     }
 }
 

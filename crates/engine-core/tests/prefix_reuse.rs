@@ -201,6 +201,57 @@ fn conversation_stays_cached_when_its_prefix_pages_were_computed_twice() {
 }
 
 #[test]
+fn incremental_decode_checkpoints_match_and_resident_pages_stays_exact() {
+    use engine_core::CanaryFlags;
+    use engine_core::radix_kv::RadixKvPool;
+
+    // 1. RadixKvPool::resident_pages() and register_prefix_from() match full scans across evictions.
+    let mut pool = RadixKvPool::new(16, CanaryFlags::none());
+    let prompt = tokens(77, 128);
+    let mut pages = Vec::new();
+    for _ in 0..4 {
+        let p = pool.allocate_page(1).unwrap_or_else(|e| panic!("{e}"));
+        pages.push(p);
+    }
+    let (node2, b2) = pool
+        .register_prefix_from(&prompt[..64], &pages[..2], 0, 0, 1)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(b2, 2);
+    let (node4, b4) = pool
+        .register_prefix_from(&prompt, &pages, b2, node2, 2)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(b4, 4);
+    assert_eq!(pool.match_prefix(&prompt).matched_tokens, 128);
+    let st = pool.stats();
+    assert_eq!(pool.resident_pages(), st.pinned_pages + st.cached_pages);
+    for &p in &pages {
+        pool.release_page(p, 3).unwrap_or_else(|e| panic!("{e}"));
+    }
+    assert_eq!(pool.evict_lru(2), 2);
+    // Hinting stale node4 falls back cleanly to root.
+    let p_new = pool.allocate_page(4).unwrap_or_else(|e| panic!("{e}"));
+    let p_new2 = pool.allocate_page(4).unwrap_or_else(|e| panic!("{e}"));
+    pages[2] = p_new;
+    pages[3] = p_new2;
+    let (_, b_re) = pool
+        .register_prefix_from(&prompt, &pages, 4, node4, 5)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(b_re, 4);
+    let st2 = pool.stats();
+    assert_eq!(pool.resident_pages(), st2.pinned_pages + st2.cached_pages);
+
+    // 2. Multi-chunk prefill + decode checkpoint saving produces reusable checkpoints at 32-token boundaries.
+    let mut d = Driver::new(scheduler(config(2, 6, 512)), 0);
+    let base_prompt = tokens(42, 65);
+    let first = d.submit(submit(base_prompt.clone(), 40, Vec::new()));
+    assert!(d.run_until(200, |d| d.completed.contains_key(&first)));
+    let mut follow_up = base_prompt;
+    follow_up.extend_from_slice(&d.emitted[&first][..31]);
+    follow_up.push(999_999);
+    assert_eq!(d.sched.find_ram_prefix_match_len(&follow_up), 96);
+}
+
+#[test]
 fn one_long_prompt_does_not_flush_other_conversations() {
     let mut d = Driver::new(scheduler(config(8, 16, 4_096)), 0);
     let mut prompts = Vec::new();
@@ -258,4 +309,50 @@ fn inline_checkpoint_avoids_tail_split_and_cleans_up_on_abort() {
     assert_eq!(snap.gdn_stats.active_slots, 0);
     assert_eq!(snap.gdn_stats.checkpoint_slots, 0);
     assert_eq!(snap.gdn_stats.free_slots, 4);
+}
+
+#[test]
+fn suffix_cache_tail_slice_matches_full_ingest() {
+    use engine_core::speculator::{DEFAULT_SUFFIX_CAPACITY, SuffixCache};
+
+    let cap = usize::try_from(DEFAULT_SUFFIX_CAPACITY).unwrap_or(4096);
+    let half = (cap / 2).max(1);
+    let lens = [128usize, cap - 1, cap, cap + 1, cap + half, cap + half + 1];
+    for len in lens {
+        // Mix unique tokens with repeated 4-grams across compaction boundaries.
+        let prompt: Vec<u32> = (0..len)
+            .map(|i| {
+                if i % 64 < 8 {
+                    10_000 + u32::try_from(i % 8).unwrap_or(0)
+                } else {
+                    100 + u32::try_from(i).unwrap_or(0)
+                }
+            })
+            .collect();
+        let mut full = SuffixCache::new(DEFAULT_SUFFIX_CAPACITY);
+        full.ingest(&prompt);
+        let slice = if prompt.len() > cap {
+            let drops = (prompt.len() - cap - 1) / half + 1;
+            &prompt[drops * half..]
+        } else {
+            &prompt
+        };
+        let mut sliced = SuffixCache::new(DEFAULT_SUFFIX_CAPACITY);
+        sliced.ingest(slice);
+        assert_eq!(full.len(), sliced.len(), "len mismatch at prompt len {len}");
+        // Verify identical PLD drafts for queries from dropped prefix, boundary, repeated grams, and tail.
+        let probes = [
+            &prompt[0..4],
+            &prompt[len / 2..len / 2 + 4],
+            &prompt[len.saturating_sub(64)..len.saturating_sub(60)],
+            &prompt[len.saturating_sub(12)..len.saturating_sub(8)],
+        ];
+        for probe in probes {
+            assert_eq!(
+                full.draft_pld(probe, 7),
+                sliced.draft_pld(probe, 7),
+                "draft_pld mismatch at prompt len {len}"
+            );
+        }
+    }
 }

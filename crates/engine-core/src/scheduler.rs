@@ -244,6 +244,11 @@ struct ActiveLane {
     resumed_after: Option<u32>,
     decode_cp_key: Option<(u64, u32)>,
     prefill_cp_key: Option<(u64, u32)>,
+    last_prefix_check_epoch: u64,
+    running_prefix_hash: u64,
+    running_hashed_len: u32,
+    radix_node: u32,
+    radix_blocks: usize,
     suffix_cache: SuffixCache,
 }
 
@@ -271,6 +276,7 @@ pub struct Scheduler {
     prefer_decode_next: bool,
     prefills_since_decode: u32,
     admission_recheck: bool,
+    checkpoint_epoch: u64,
     terminal_order: VecDeque<RequestId>,
     weight_op_issued_ms: u64,
     total_preempted: u64,
@@ -324,6 +330,7 @@ impl Scheduler {
             prefer_decode_next: false,
             prefills_since_decode: 0,
             admission_recheck: true,
+            checkpoint_epoch: 0,
             terminal_order: VecDeque::new(),
             weight_op_issued_ms: now_ms,
             total_preempted: 0,
@@ -572,6 +579,7 @@ impl Scheduler {
             return;
         }
         self.admission_recheck = true;
+        self.checkpoint_epoch = self.checkpoint_epoch.saturating_add(1);
         let after_resident = self.state_resident_slots();
         if before_resident > after_resident {
             let delta = u64::from(before_resident - after_resident)
@@ -1072,7 +1080,17 @@ impl Scheduler {
             self.pending_copies.push_back(copy_op);
         }
         let mut suffix_cache = SuffixCache::new(DEFAULT_SUFFIX_CAPACITY);
-        suffix_cache.ingest(&queued.req.prompt_tokens);
+        // SuffixCache compacts by dropping half its capacity whenever full; ingesting only the
+        // surviving post-compaction tail yields identical retained tokens without repeated rebuilds.
+        let suffix_cap = usize::try_from(DEFAULT_SUFFIX_CAPACITY).unwrap_or(4096);
+        let suffix_slice = if queued.req.prompt_tokens.len() > suffix_cap {
+            let half = (suffix_cap / 2).max(1);
+            let drops = (queued.req.prompt_tokens.len() - suffix_cap - 1) / half + 1;
+            &queued.req.prompt_tokens[drops * half..]
+        } else {
+            &queued.req.prompt_tokens
+        };
+        suffix_cache.ingest(suffix_slice);
         self.speculator.register_lane(queued.id);
         let phase = RequestPhase::Prefilling {
             prompt_cursor: matched_tokens,
@@ -1103,6 +1121,11 @@ impl Scheduler {
             resumed_after: queued.resumed_after,
             decode_cp_key: None,
             prefill_cp_key: None,
+            last_prefix_check_epoch: self.checkpoint_epoch,
+            running_prefix_hash: FNV1A_OFFSET_BASIS,
+            running_hashed_len: 0,
+            radix_node: 0,
+            radix_blocks: 0,
             suffix_cache,
         };
         let _ = self.phases.insert(queued.id, phase);
@@ -1176,14 +1199,21 @@ impl Scheduler {
         let RequestPhase::Prefilling { prompt_cursor } = lane.phase else {
             return false;
         };
-        let Some(best) = self.find_best_prefix(&lane.prompt_tokens) else {
+        if lane.last_prefix_check_epoch == self.checkpoint_epoch {
+            return false;
+        }
+        let (request_id, lane_slot, first_run) =
+            (lane.request_id, lane.slot_id, lane.resumed_after.is_none());
+        let best = self.find_best_prefix(&lane.prompt_tokens);
+        if let Some(lane_mut) = self.lanes[lane_idx].as_mut() {
+            lane_mut.last_prefix_check_epoch = self.checkpoint_epoch;
+        }
+        let Some(best) = best else {
             return false;
         };
         if best.tokens <= prompt_cursor || self.canary.skip_prefix_rematch {
             return false;
         }
-        let (request_id, lane_slot) = (lane.request_id, lane.slot_id);
-        let first_run = lane.resumed_after.is_none();
         let Ok(copy_op) = self.gdn_bank.copy_plan(best.slot, lane_slot) else {
             return false;
         };
@@ -1200,6 +1230,8 @@ impl Scheduler {
             replaced = std::mem::replace(&mut lane.kv_pages, best.pages);
             lane.kv_pos = best.tokens;
             lane.phase = phase;
+            lane.radix_node = 0;
+            lane.radix_blocks = 0;
         }
         for page_id in replaced.iter().rev() {
             let _ = self.release_kv_page_governed(*page_id, now_ms);
@@ -1225,17 +1257,36 @@ impl Scheduler {
         if self.canary.skip_page_adoption || len > lane.history.len() {
             return;
         }
-        let matched = self.kv_pool.match_prefix(&lane.history[..len]).page_ids;
-        let own_pages = lane.kv_pages.clone();
-        assert!(matched.len() <= own_pages.len());
-        for (idx, (cached, own)) in matched.into_iter().zip(own_pages).enumerate() {
+        let (first_block, matched) = self.kv_pool.match_prefix_from(
+            &lane.history[..len],
+            &lane.kv_pages,
+            lane.radix_blocks,
+            lane.radix_node,
+        );
+        if matched.is_empty() {
+            return;
+        }
+        let end_block = first_block.saturating_add(matched.len());
+        assert!(end_block <= lane.kv_pages.len());
+        let own_slice: Vec<PageId> = lane.kv_pages[first_block..end_block].to_vec();
+        let mut swapped = false;
+        for (offset, (cached, own)) in matched.into_iter().zip(own_slice).enumerate() {
+            let idx = first_block.saturating_add(offset);
             if own == cached || self.kv_pool.retain_page(cached).is_err() {
                 continue;
             }
+            swapped = true;
             if let Some(lane) = self.lanes[lane_idx].as_mut() {
                 lane.kv_pages[idx] = cached;
             }
             let _ = self.release_kv_page_governed(own, now_ms);
+        }
+        if swapped
+            && first_block == 0
+            && let Some(lane) = self.lanes[lane_idx].as_mut()
+        {
+            lane.radix_node = 0;
+            lane.radix_blocks = 0;
         }
     }
 
@@ -1598,16 +1649,26 @@ impl Scheduler {
             )
         };
         self.adopt_cached_pages(lane_idx, new_cursor, now_ms);
-        if let Some(lane) = self.lanes[lane_idx].as_ref() {
+        if let Some(lane) = self.lanes[lane_idx].as_mut() {
             let next_u = usize::try_from(new_cursor).unwrap_or(0);
-            let _ = self.kv_pool.register_prefix(
+            let prev_blocks = lane.radix_blocks;
+            let (node, blocks) = self.kv_pool.register_prefix_from(
                 &lane.prompt_tokens[..next_u],
                 &lane.kv_pages,
+                lane.radix_blocks,
+                lane.radix_node,
                 now_ms,
             )?;
+            lane.radix_node = node;
+            lane.radix_blocks = blocks;
+            if blocks > prev_blocks {
+                self.checkpoint_epoch = self.checkpoint_epoch.saturating_add(1);
+                lane.last_prefix_check_epoch = self.checkpoint_epoch;
+            }
         }
         if let Some((cp_slot, cp_hash, cp_pos)) = inline_cp {
             self.admission_recheck = true;
+            self.checkpoint_epoch = self.checkpoint_epoch.saturating_add(1);
             if let Some(lane) = self.lanes[lane_idx].as_mut() {
                 let durable = lane.prefix_hints.contains(&cp_pos);
                 lane.prefill_cp_key = (!durable).then_some((cp_hash, cp_pos));
@@ -1744,16 +1805,24 @@ impl Scheduler {
         if !self.can_save_checkpoint() {
             return;
         }
-        let Some(lane) = self.lanes[lane_idx].as_ref() else {
+        let Some(lane) = self.lanes[lane_idx].as_mut() else {
             return;
         };
         let Ok(cursor_u) = usize::try_from(cursor) else {
             return;
         };
-        let prefix_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &lane.prompt_tokens[..cursor_u]);
+        let prefix_hash = advance_running_prefix_hash(
+            &mut lane.running_prefix_hash,
+            &mut lane.running_hashed_len,
+            &lane.prompt_tokens[..cursor_u],
+        );
         let previous = lane.prefill_cp_key;
         if let Some(existing) = self.gdn_bank.find_checkpoint(prefix_hash, cursor) {
             let _ = self.gdn_bank.touch_checkpoint(existing, now_ms);
+            self.checkpoint_epoch = self.checkpoint_epoch.saturating_add(1);
+            if let Some(lane_mut) = self.lanes[lane_idx].as_mut() {
+                lane_mut.last_prefix_check_epoch = self.checkpoint_epoch;
+            }
             return;
         }
         // Every chunk boundary is a checkpoint. In a full bank a long prompt recycles its own
@@ -1777,9 +1846,11 @@ impl Scheduler {
             dst_slot: cp_slot,
         });
         self.admission_recheck = true;
+        self.checkpoint_epoch = self.checkpoint_epoch.saturating_add(1);
         if let Some(lane) = self.lanes[lane_idx].as_mut() {
             let durable = lane.prefix_hints.contains(&cursor);
             lane.prefill_cp_key = (!durable).then_some((prefix_hash, cursor));
+            lane.last_prefix_check_epoch = self.checkpoint_epoch;
         }
         if cursor >= MIN_SSD_PREFIX_TOKENS
             && let Some(lane) = self.lanes[lane_idx].as_ref()
@@ -1883,32 +1954,49 @@ impl Scheduler {
             return;
         }
         self.adopt_cached_pages(lane_idx, cursor, now_ms);
-        let Some(lane) = self.lanes[lane_idx].as_ref() else {
-            return;
-        };
         let Ok(cursor_u) = usize::try_from(cursor) else {
             return;
         };
         let n_pages = usize::try_from(cursor / KV_PAGE_TOKENS).unwrap_or(0);
-        if lane.history.len() < cursor_u || lane.kv_pages.len() < n_pages {
-            return;
-        }
-        let prefix_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &lane.history[..cursor_u]);
-        if self.gdn_bank.find_checkpoint(prefix_hash, cursor).is_some() {
-            return;
-        }
-        let src_slot = lane.slot_id;
-        let prev_key = lane.decode_cp_key;
-        let tokens_prefix = lane.history[..cursor_u].to_vec();
-        let pages_prefix = lane.kv_pages[..n_pages].to_vec();
-        if self
-            .kv_pool
-            .register_prefix(&tokens_prefix, &pages_prefix, now_ms)
-            .is_err()
-        {
-            return;
-        }
-        if self.kv_pool.match_prefix(&tokens_prefix).matched_tokens < cursor {
+        let (prefix_hash, src_slot, prev_key, registered_all) = {
+            let Some(lane) = self.lanes[lane_idx].as_mut() else {
+                return;
+            };
+            if lane.history.len() < cursor_u || lane.kv_pages.len() < n_pages {
+                return;
+            }
+            let prefix_hash = advance_running_prefix_hash(
+                &mut lane.running_prefix_hash,
+                &mut lane.running_hashed_len,
+                &lane.history[..cursor_u],
+            );
+            if self.gdn_bank.find_checkpoint(prefix_hash, cursor).is_some() {
+                return;
+            }
+            let Ok((node, blocks)) = self.kv_pool.register_prefix_from(
+                &lane.history[..cursor_u],
+                &lane.kv_pages[..n_pages],
+                lane.radix_blocks,
+                lane.radix_node,
+                now_ms,
+            ) else {
+                return;
+            };
+            let prev_blocks = lane.radix_blocks;
+            lane.radix_node = node;
+            lane.radix_blocks = blocks;
+            if blocks > prev_blocks {
+                self.checkpoint_epoch = self.checkpoint_epoch.saturating_add(1);
+                lane.last_prefix_check_epoch = self.checkpoint_epoch;
+            }
+            (
+                prefix_hash,
+                lane.slot_id,
+                lane.decode_cp_key,
+                blocks == n_pages,
+            )
+        };
+        if !registered_all {
             return;
         }
         self.retire_own_checkpoint(prev_key, now_ms);
@@ -1928,8 +2016,10 @@ impl Scheduler {
             dst_slot: cp_slot,
         });
         self.admission_recheck = true;
+        self.checkpoint_epoch = self.checkpoint_epoch.saturating_add(1);
         if let Some(lane_mut) = self.lanes[lane_idx].as_mut() {
             lane_mut.decode_cp_key = Some((prefix_hash, cursor));
+            lane_mut.last_prefix_check_epoch = self.checkpoint_epoch;
         }
         assert_eq!(
             self.gdn_bank.find_checkpoint(prefix_hash, cursor),
@@ -2289,10 +2379,8 @@ impl Scheduler {
     }
 
     fn kv_resident_pages(&self) -> u32 {
-        let stats = self.kv_pool.stats();
-        let resident = stats.pinned_pages.saturating_add(stats.cached_pages);
+        let resident = self.kv_pool.resident_pages();
         assert!(resident <= self.config.max_kv_pages);
-        assert_eq!(stats.total_pages, self.config.max_kv_pages);
         resident
     }
 
@@ -2450,6 +2538,25 @@ impl Scheduler {
         assert!(self.config.max_lanes <= MAX_BATCH_LANES);
         ok
     }
+}
+
+fn advance_running_prefix_hash(
+    running_hash: &mut u64,
+    hashed_len: &mut u32,
+    tokens: &[u32],
+) -> u64 {
+    let target_len = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+    if target_len < *hashed_len {
+        *running_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, tokens);
+        *hashed_len = target_len;
+        return *running_hash;
+    }
+    let start = usize::try_from(*hashed_len).unwrap_or(0);
+    if start < tokens.len() {
+        *running_hash = fnv1a_u32_slice(*running_hash, &tokens[start..]);
+        *hashed_len = target_len;
+    }
+    *running_hash
 }
 
 fn normalize_prefix_hints(raw: &[u32], prompt_len: u32) -> Vec<u32> {

@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use crate::error::CodecError;
 use crate::openai::{AssistantToolCall, ChatMessage, MessageContent, ToolDefinition};
 use crate::tokenizer::Tokenizer;
@@ -164,6 +166,214 @@ pub fn render_chat_prompt(
 const CHECKPOINT_ALIGN_TOKENS: usize = 32;
 const ENV_CONTEXT_TAG: &str = "<environment_context>";
 const MAX_CHECKPOINT_HINTS: usize = 4;
+const PREAMBLE_CACHE_SLOTS: usize = 16;
+const MESSAGE_CACHE_SLOTS: usize = 512;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+#[derive(Debug, Clone)]
+struct CachedPreamble {
+    hash: u64,
+    effort: ReasoningEffort,
+    tools: Vec<ToolDefinition>,
+    tokens: Arc<[u32]>,
+}
+
+type CachedMessageHit = (Arc<[u32]>, Arc<[(usize, bool)]>);
+
+#[derive(Debug, Clone)]
+struct CachedMessage {
+    hash: u64,
+    keep_reasoning: bool,
+    message: ChatMessage,
+    tokens: Arc<[u32]>,
+    /// Relative token offsets inside `tokens` where `<environment_context>` hints occurred,
+    /// paired with `subtract_align` (true when `byte_pos > 0`).
+    env_hints: Arc<[(usize, bool)]>,
+}
+
+#[derive(Debug, Default)]
+struct TokenCacheInner {
+    preambles: Vec<Option<CachedPreamble>>,
+    messages: Vec<Option<CachedMessage>>,
+}
+
+/// Thread-safe, exact-equality cache for tokenized chat preambles and individual messages.
+///
+/// Each message in the Qwen4 chat template is framed by special control tokens that never merge
+/// across message boundaries, so reusing cached per-message tokens produces bit-identical output.
+#[derive(Debug, Default)]
+pub struct PromptTokenCache {
+    inner: Mutex<TokenCacheInner>,
+}
+
+impl PromptTokenCache {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(TokenCacheInner {
+                preambles: vec![None; PREAMBLE_CACHE_SLOTS],
+                messages: vec![None; MESSAGE_CACHE_SLOTS],
+            }),
+        }
+    }
+
+    fn lookup_preamble(
+        &self,
+        hash: u64,
+        effort: ReasoningEffort,
+        tools: &[ToolDefinition],
+    ) -> Option<Arc<[u32]>> {
+        let slot = usize::try_from(hash).unwrap_or(0) % PREAMBLE_CACHE_SLOTS;
+        let guard = self.inner.lock().ok()?;
+        let entry = guard.preambles.get(slot)?.as_ref()?;
+        if entry.hash == hash && entry.effort == effort && entry.tools.as_slice() == tools {
+            Some(Arc::clone(&entry.tokens))
+        } else {
+            None
+        }
+    }
+
+    fn store_preamble(
+        &self,
+        hash: u64,
+        effort: ReasoningEffort,
+        tools: &[ToolDefinition],
+        tokens: Arc<[u32]>,
+    ) {
+        let slot = usize::try_from(hash).unwrap_or(0) % PREAMBLE_CACHE_SLOTS;
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.preambles.len() != PREAMBLE_CACHE_SLOTS {
+                guard.preambles.resize(PREAMBLE_CACHE_SLOTS, None);
+            }
+            guard.preambles[slot] = Some(CachedPreamble {
+                hash,
+                effort,
+                tools: tools.to_vec(),
+                tokens,
+            });
+        }
+    }
+
+    fn lookup_message(
+        &self,
+        hash: u64,
+        keep_reasoning: bool,
+        message: &ChatMessage,
+    ) -> Option<CachedMessageHit> {
+        let slot = usize::try_from(hash).unwrap_or(0) % MESSAGE_CACHE_SLOTS;
+        let guard = self.inner.lock().ok()?;
+        let entry = guard.messages.get(slot)?.as_ref()?;
+        if entry.hash == hash
+            && entry.keep_reasoning == keep_reasoning
+            && message_render_eq(&entry.message, message, keep_reasoning)
+        {
+            Some((Arc::clone(&entry.tokens), Arc::clone(&entry.env_hints)))
+        } else {
+            None
+        }
+    }
+
+    fn store_message(
+        &self,
+        hash: u64,
+        keep_reasoning: bool,
+        message: &ChatMessage,
+        tokens: Arc<[u32]>,
+        env_hints: Arc<[(usize, bool)]>,
+    ) {
+        let slot = usize::try_from(hash).unwrap_or(0) % MESSAGE_CACHE_SLOTS;
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.messages.len() != MESSAGE_CACHE_SLOTS {
+                guard.messages.resize(MESSAGE_CACHE_SLOTS, None);
+            }
+            guard.messages[slot] = Some(CachedMessage {
+                hash,
+                keep_reasoning,
+                message: message.clone(),
+                tokens,
+                env_hints,
+            });
+        }
+    }
+}
+
+fn fnv_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+fn fnv_str(h: u64, s: &str) -> u64 {
+    let h = fnv_bytes(h, &s.len().to_le_bytes());
+    fnv_bytes(h, s.as_bytes())
+}
+
+fn hash_preamble(effort: ReasoningEffort, tools: &[ToolDefinition]) -> u64 {
+    let mut h = fnv_str(FNV_OFFSET, effort.as_str());
+    h = fnv_bytes(h, &tools.len().to_le_bytes());
+    for t in tools {
+        h = fnv_str(h, &t.tool_type);
+        h = fnv_str(h, &t.function.name);
+        if let Some(desc) = &t.function.description {
+            h = fnv_str(h, desc);
+        }
+        if let Some(params) = &t.function.parameters {
+            h = fnv_str(h, &params.to_string());
+        }
+    }
+    h
+}
+
+fn hash_message(message: &ChatMessage, keep_reasoning: bool) -> u64 {
+    let mut h = fnv_bytes(FNV_OFFSET, &[u8::from(keep_reasoning)]);
+    h = fnv_str(h, &message.role);
+    match &message.content {
+        None => h = fnv_bytes(h, &[0]),
+        Some(MessageContent::Text(s)) => {
+            h = fnv_bytes(h, &[1]);
+            h = fnv_str(h, s);
+        }
+        Some(MessageContent::Parts(parts)) => {
+            h = fnv_bytes(h, &[2]);
+            h = fnv_bytes(h, &parts.len().to_le_bytes());
+            for p in parts {
+                h = fnv_str(h, &p.part_type);
+                if let Some(t) = &p.text {
+                    h = fnv_str(h, t);
+                }
+            }
+        }
+    }
+    if keep_reasoning {
+        if let Some(r) = &message.reasoning_content {
+            h = fnv_bytes(h, &[3]);
+            h = fnv_str(h, r);
+        }
+        if let Some(r) = &message.reasoning {
+            h = fnv_bytes(h, &[4]);
+            h = fnv_str(h, r);
+        }
+    }
+    if let Some(calls) = &message.tool_calls {
+        h = fnv_bytes(h, &[5]);
+        h = fnv_bytes(h, &calls.len().to_le_bytes());
+        for c in calls {
+            h = fnv_str(h, &c.function.name);
+            h = fnv_str(h, &c.function.arguments);
+        }
+    }
+    h
+}
+
+fn message_render_eq(a: &ChatMessage, b: &ChatMessage, keep_reasoning: bool) -> bool {
+    a.role == b.role
+        && a.content == b.content
+        && a.tool_calls == b.tool_calls
+        && (!keep_reasoning
+            || (a.reasoning_content == b.reasoning_content && a.reasoning == b.reasoning))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedPrompt {
@@ -189,16 +399,46 @@ pub fn encode_chat_prompt_with_hints(
     tools: &[ToolDefinition],
     options: TemplateOptions,
 ) -> Result<EncodedPrompt, CodecError> {
+    encode_chat_prompt_cached(tokenizer, None, messages, tools, options)
+}
+
+pub fn encode_chat_prompt_cached(
+    tokenizer: &Tokenizer,
+    cache: Option<&PromptTokenCache>,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    options: TemplateOptions,
+) -> Result<EncodedPrompt, CodecError> {
     assert!(tokenizer.vocab_size() > 0);
-    let mut preamble = Vec::with_capacity(tools.len() * 2 + 4);
-    push_system_preamble(&mut preamble, tools, options.reasoning_effort)?;
     let ordered = reorder_tool_result_runs(messages);
     assert_eq!(ordered.len(), messages.len());
     let last_user_idx = find_last_user_index(&ordered);
     let mut token_ids = Vec::with_capacity(messages.len() * 64 + 64);
     let mut hints = Vec::with_capacity(MAX_CHECKPOINT_HINTS);
-    encode_segments_into(tokenizer, &preamble, &mut token_ids, &mut hints);
+
+    // 1. System preamble + tools (cached by exact effort + tool definitions)
+    if let Some(cache) = cache {
+        let pre_hash = hash_preamble(options.reasoning_effort, tools);
+        if let Some(cached) = cache.lookup_preamble(pre_hash, options.reasoning_effort, tools) {
+            token_ids.extend_from_slice(&cached);
+        } else {
+            let mut preamble = Vec::with_capacity(tools.len() * 2 + 4);
+            push_system_preamble(&mut preamble, tools, options.reasoning_effort)?;
+            let start = token_ids.len();
+            encode_segments_into(tokenizer, &preamble, &mut token_ids, &mut hints, None);
+            let cached: Arc<[u32]> = Arc::from(&token_ids[start..]);
+            cache.store_preamble(pre_hash, options.reasoning_effort, tools, cached);
+        }
+    } else {
+        let mut preamble = Vec::with_capacity(tools.len() * 2 + 4);
+        push_system_preamble(&mut preamble, tools, options.reasoning_effort)?;
+        encode_segments_into(tokenizer, &preamble, &mut token_ids, &mut hints, None);
+    }
+
+    // 2. Messages (each message is framed by special tokens, so cached tokens compose identically)
     let mut saw_non_system = false;
+    let mut msg_segments = Vec::with_capacity(8);
+    let mut rel_env_hints = Vec::new();
     for (idx, message) in ordered.iter().enumerate() {
         let is_system = message.role == "system" || message.role == "developer";
         if !is_system && !saw_non_system {
@@ -209,10 +449,45 @@ pub fn encode_chat_prompt_with_hints(
             push_aligned_hint(&mut hints, token_ids.len());
         }
         let keep_reasoning = options.preserve_thinking || last_user_idx.is_none_or(|lu| idx >= lu);
-        let mut msg_segments = Vec::with_capacity(8);
-        render_message_segments(&mut msg_segments, message, keep_reasoning)?;
-        encode_segments_into(tokenizer, &msg_segments, &mut token_ids, &mut hints);
+        if let Some(cache) = cache {
+            let msg_hash = hash_message(message, keep_reasoning);
+            if let Some((cached_toks, cached_hints)) =
+                cache.lookup_message(msg_hash, keep_reasoning, message)
+            {
+                let base = token_ids.len();
+                for &(rel, sub_align) in cached_hints.iter() {
+                    let pos = base.saturating_add(rel);
+                    let raw = if sub_align {
+                        pos.saturating_sub(CHECKPOINT_ALIGN_TOKENS)
+                    } else {
+                        pos
+                    };
+                    push_aligned_hint(&mut hints, raw);
+                }
+                token_ids.extend_from_slice(&cached_toks);
+                continue;
+            }
+            msg_segments.clear();
+            render_message_segments(&mut msg_segments, message, keep_reasoning)?;
+            let start = token_ids.len();
+            rel_env_hints.clear();
+            encode_segments_into(
+                tokenizer,
+                &msg_segments,
+                &mut token_ids,
+                &mut hints,
+                Some((start, &mut rel_env_hints)),
+            );
+            let cached_toks: Arc<[u32]> = Arc::from(&token_ids[start..]);
+            let cached_hints: Arc<[(usize, bool)]> = Arc::from(rel_env_hints.as_slice());
+            cache.store_message(msg_hash, keep_reasoning, message, cached_toks, cached_hints);
+        } else {
+            msg_segments.clear();
+            render_message_segments(&mut msg_segments, message, keep_reasoning)?;
+            encode_segments_into(tokenizer, &msg_segments, &mut token_ids, &mut hints, None);
+        }
     }
+
     if options.add_generation_prompt {
         let gen_prompt = if options.reasoning_effort == ReasoningEffort::Off {
             "<|im_start|>assistant\n<think></think>"
@@ -238,6 +513,7 @@ fn encode_segments_into(
     segments: &[PromptSegment],
     token_ids: &mut Vec<u32>,
     hints: &mut Vec<u32>,
+    mut rel_hints: Option<(usize, &mut Vec<(usize, bool)>)>,
 ) {
     let start_len = token_ids.len();
     for seg in segments {
@@ -246,18 +522,36 @@ fn encode_segments_into(
             PromptSegment::Data(text) => {
                 if let Some(byte_pos) = text.find(ENV_CONTEXT_TAG) {
                     if byte_pos == 0 {
-                        push_aligned_hint(hints, token_ids.len());
+                        let abs = token_ids.len();
+                        push_aligned_hint(hints, abs);
+                        if let Some((base, ref mut rel)) = rel_hints {
+                            rel.push((abs - base, false));
+                        }
+                        tokenizer.encode_into(text, false, token_ids);
+                    } else if matches!(text.as_bytes()[byte_pos - 1], b'\n' | b'\r') {
+                        // CR/LF is a guaranteed pretoken boundary before '<', avoiding double-encoding.
+                        tokenizer.encode_into(&text[..byte_pos], false, token_ids);
+                        let abs = token_ids.len();
+                        let safe = abs.saturating_sub(CHECKPOINT_ALIGN_TOKENS);
+                        push_aligned_hint(hints, safe);
+                        if let Some((base, ref mut rel)) = rel_hints {
+                            rel.push((abs - base, true));
+                        }
+                        tokenizer.encode_into(&text[byte_pos..], false, token_ids);
                     } else {
                         let mut before = Vec::new();
                         tokenizer.encode_into(&text[..byte_pos], false, &mut before);
-                        let safe = token_ids
-                            .len()
-                            .saturating_add(before.len())
-                            .saturating_sub(CHECKPOINT_ALIGN_TOKENS);
+                        let abs = token_ids.len().saturating_add(before.len());
+                        let safe = abs.saturating_sub(CHECKPOINT_ALIGN_TOKENS);
                         push_aligned_hint(hints, safe);
+                        if let Some((base, ref mut rel)) = rel_hints {
+                            rel.push((abs - base, true));
+                        }
+                        tokenizer.encode_into(text, false, token_ids);
                     }
+                } else {
+                    tokenizer.encode_into(text, false, token_ids);
                 }
-                tokenizer.encode_into(text, false, token_ids);
             }
         }
     }

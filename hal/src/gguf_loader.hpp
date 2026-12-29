@@ -184,13 +184,24 @@ public:
     // Dequantizes a GGUF tensor into dense FP32 row-major buffer (for ANE INT8 packing / tests).
     bool dequant_to_f32(const TensorView &tv, float *dst, std::string &err) const;
 
-    // Gathers & dequantizes PLE n-gram rows from mmap'd shard 2 for M tokens into dst_fp16 [M, 2048] (16 heads x 128).
+    struct PleLaneSpan {
+        const uint32_t *tokens;
+        uint32_t n_tokens;
+        uint32_t prev_tok_2;
+        uint32_t prev_tok_1;
+        uint16_t *dst_fp16;
+    };
+
+    // Gathers & dequantizes PLE n-gram rows from shard 2 for M tokens into dst_fp16 [M, 2048] (16 heads x 128).
     // prev_tok_2 = token at pos-2 (or eos), prev_tok_1 = token at pos-1 (or eos).
     void gather_ple_fp16(const uint32_t *tokens, uint32_t n_tokens,
                          uint32_t prev_tok_2, uint32_t prev_tok_1, uint16_t *dst_fp16) const;
     // Gathers raw 72-byte Q4_0/IQ4_NL PLE rows [M, 16, 72] for GPU-side dequantization.
     void gather_ple_raw(const uint32_t *tokens, uint32_t n_tokens,
                         uint32_t prev_tok_2, uint32_t prev_tok_1, uint8_t *dst_raw) const;
+
+    // Batched multi-lane gather: issues one deduplicated parallel pread pass across all spans.
+    void gather_ple_fp16_batch(const PleLaneSpan *spans, uint32_t n_spans) const;
 
     static uint64_t tensor_bytes(GgmlType t, uint64_t n_elems);
 
@@ -226,6 +237,15 @@ private:
     };
     mutable std::mutex ple_mu_;
     mutable std::vector<PleCacheSlot> ple_cache_;
+    struct PlePendingLookup {
+        uint32_t span_idx;
+        uint32_t tok_idx;
+        uint32_t head_idx;
+        uint64_t row_idx;
+    };
+    mutable std::vector<PlePendingLookup> ple_pending_;
+    mutable std::vector<uint64_t> ple_miss_rows_;
+    mutable std::vector<uint8_t> ple_raw_buf_;
 
     MappedFile weight_map_;
 

@@ -581,6 +581,81 @@ pub fn format_sse_from_stream_delta(
     format_sse_delta(id, created, model, wire_delta, None, None)
 }
 
+/// Pre-encoded SSE frame prefix for streaming `/v1/chat/completions` chunks into a reusable byte
+/// buffer without per-token `String` or `ChatCompletionChunk` allocations.
+#[derive(Debug, Clone)]
+pub struct SseChatChunkWriter {
+    delta_prefix: Vec<u8>,
+    id: String,
+    created: u64,
+    model: String,
+}
+
+impl SseChatChunkWriter {
+    pub fn new(id: &str, created: u64, model: &str) -> Result<Self, CodecError> {
+        assert!(!id.is_empty());
+        assert!(!model.is_empty());
+        let mut delta_prefix = Vec::with_capacity(id.len() + model.len() + 128);
+        delta_prefix.extend_from_slice(br#"data: {"id":"#);
+        serde_json::to_writer(&mut delta_prefix, id)?;
+        delta_prefix.extend_from_slice(br#","object":"chat.completion.chunk","created":"#);
+        let created_str = created.to_string();
+        delta_prefix.extend_from_slice(created_str.as_bytes());
+        delta_prefix.extend_from_slice(br#","model":"#);
+        serde_json::to_writer(&mut delta_prefix, model)?;
+        delta_prefix.extend_from_slice(br#","choices":[{"index":0,"delta":{"#);
+        Ok(Self {
+            delta_prefix,
+            id: id.to_owned(),
+            created,
+            model: model.to_owned(),
+        })
+    }
+
+    pub fn write_role_assistant(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.delta_prefix);
+        out.extend_from_slice(br#""role":"assistant"},"finish_reason":null}]}"#);
+        out.extend_from_slice(b"\n\n");
+    }
+
+    pub fn write_stream_delta(
+        &self,
+        out: &mut Vec<u8>,
+        tool_call_index: &mut u32,
+        delta: &StreamDelta,
+    ) -> Result<(), CodecError> {
+        match delta {
+            StreamDelta::Reasoning(text) => {
+                out.extend_from_slice(&self.delta_prefix);
+                out.extend_from_slice(br#""reasoning_content":"#);
+                serde_json::to_writer(&mut *out, text)?;
+                out.extend_from_slice(br#"},"finish_reason":null}]}"#);
+                out.extend_from_slice(b"\n\n");
+                Ok(())
+            }
+            StreamDelta::Content(text) => {
+                out.extend_from_slice(&self.delta_prefix);
+                out.extend_from_slice(br#""content":"#);
+                serde_json::to_writer(&mut *out, text)?;
+                out.extend_from_slice(br#"},"finish_reason":null}]}"#);
+                out.extend_from_slice(b"\n\n");
+                Ok(())
+            }
+            StreamDelta::ToolCall { .. } => {
+                let frame = format_sse_from_stream_delta(
+                    &self.id,
+                    self.created,
+                    &self.model,
+                    tool_call_index,
+                    delta,
+                )?;
+                out.extend_from_slice(frame.as_bytes());
+                Ok(())
+            }
+        }
+    }
+}
+
 pub fn format_sse_done() -> &'static str {
     let done = "data: [DONE]\n\n";
     assert!(done.starts_with("data: "));

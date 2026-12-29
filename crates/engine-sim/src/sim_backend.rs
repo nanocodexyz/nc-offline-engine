@@ -15,7 +15,7 @@ use engine_core::scheduler::{
 use engine_core::speculator::DraftStrategy;
 use engine_core::types::{
     CoreError, EngineConfig, FNV1A_OFFSET_BASIS, FinishReason, KV_PAGE_TOKENS, MAX_DRAFT_TOKENS,
-    PageId, RequestId, SamplingParams, SlotId, WeightPhase, fnv1a_u32_slice,
+    RequestId, SamplingParams, WeightPhase, fnv1a_u32_slice,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -63,10 +63,12 @@ pub(crate) struct Coverage {
     prefix_promises_kept: u64,
     queued_prefix_evictions: u64,
     weights_released: u64,
+    async_ops_queued: u64,
+    max_async_depth: u64,
 }
 
 impl Coverage {
-    fn fields(&self) -> [(&'static str, u64); 9] {
+    fn fields(&self) -> [(&'static str, u64); 11] {
         [
             ("completed", self.completed),
             ("aborted", self.aborted),
@@ -77,6 +79,8 @@ impl Coverage {
             ("prefix_promises_kept", self.prefix_promises_kept),
             ("queued_prefix_evictions", self.queued_prefix_evictions),
             ("weights_released", self.weights_released),
+            ("async_ops_queued", self.async_ops_queued),
+            ("max_async_depth", self.max_async_depth),
         ]
     }
 
@@ -90,6 +94,8 @@ impl Coverage {
         self.prefix_promises_kept += other.prefix_promises_kept;
         self.queued_prefix_evictions += other.queued_prefix_evictions;
         self.weights_released += other.weights_released;
+        self.async_ops_queued += other.async_ops_queued;
+        self.max_async_depth = self.max_async_depth.max(other.max_async_depth);
     }
 
     pub(crate) fn report(&self) -> String {
@@ -193,7 +199,10 @@ impl Sim<'_> {
         Err(self.starvation())
     }
 
-    fn finish(self) -> Result<Coverage, InvariantViolation> {
+    fn finish(mut self) -> Result<Coverage, InvariantViolation> {
+        self.device
+            .drain()
+            .map_err(|detail| self.fail("async_drain_error", detail))?;
         self.check_tick()?;
         let snap = self.sched.snapshot_invariants();
         check_end_of_seed_invariants(&snap, &self.oracles, self.clock.tick(), self.clock.now_ms())?;
@@ -212,6 +221,8 @@ impl Sim<'_> {
             preempted: snap.total_preempted,
             prefix_promises_kept: self.progress.promises_kept,
             queued_prefix_evictions: snap.total_queued_prefix_evictions,
+            async_ops_queued: self.device.async_ops_queued(),
+            max_async_depth: u64::try_from(self.device.max_async_depth()).unwrap_or(u64::MAX),
             ..self.coverage
         })
     }
@@ -250,6 +261,9 @@ impl Sim<'_> {
                 if self.weight_op_fails() {
                     return Ok(false);
                 }
+                self.device
+                    .drain()
+                    .map_err(|detail| self.fail("async_drain_error", detail))?;
                 let result = self.sched.apply_weights_released(self.clock.now_ms());
                 result.map_err(self.core_err("release_weights_err"))?;
                 self.coverage.weights_released += 1;
@@ -349,41 +363,53 @@ impl Sim<'_> {
             self.device.reset_slot(plan.slot_id);
         }
         let start = usize::try_from(plan.start_pos).unwrap_or(usize::MAX);
-        let ran = {
-            let oracle = self.oracle(plan.request_id)?;
-            self.device
-                .check(
-                    plan.slot_id,
-                    &plan.kv_pages,
-                    &oracle.sequence,
-                    &oracle.chains,
-                    start,
-                )
-                .map_err(|detail| {
-                    self.fail(
-                        "prefill_from_wrong_state",
-                        format!("req={} {detail}", plan.request_id.0),
-                    )
-                })?;
-            if let Some(cp) = plan.inline_checkpoint {
-                let off = usize::try_from(cp.token_offset).unwrap_or(usize::MAX);
-                if off == 0 || off >= plan.tokens.len() {
-                    Err(format!(
-                        "invalid inline checkpoint offset {off} for chunk len {}",
-                        plan.tokens.len()
-                    ))
-                } else {
-                    self.device
-                        .run(plan.slot_id, &plan.kv_pages, &plan.tokens[..off])
-                        .and_then(|()| {
-                            self.device.copy_slot(plan.slot_id, cp.slot_id);
-                            self.device
-                                .run(plan.slot_id, &plan.kv_pages, &plan.tokens[off..])
-                        })
-                }
+        let check_res = {
+            let Some(oracle) = self.oracles.get(&plan.request_id) else {
+                return Err(self.fail("missing_oracle", format!("req={}", plan.request_id.0)));
+            };
+            self.device.check(
+                plan.slot_id,
+                &plan.kv_pages,
+                &oracle.sequence,
+                &oracle.chains,
+                start,
+            )
+        };
+        check_res.map_err(|detail| {
+            self.fail(
+                "prefill_from_wrong_state",
+                format!("req={} {detail}", plan.request_id.0),
+            )
+        })?;
+        let ran = if let Some(cp) = plan.inline_checkpoint {
+            let off = usize::try_from(cp.token_offset).unwrap_or(usize::MAX);
+            if off == 0 || off >= plan.tokens.len() {
+                Err(format!(
+                    "invalid inline checkpoint offset {off} for chunk len {}",
+                    plan.tokens.len()
+                ))
+            } else if plan.want_logits {
+                self.device
+                    .run(plan.slot_id, &plan.kv_pages, &plan.tokens[..off])
+                    .and_then(|()| {
+                        self.device.copy_slot(plan.slot_id, cp.slot_id);
+                        self.device
+                            .run(plan.slot_id, &plan.kv_pages, &plan.tokens[off..])
+                    })
             } else {
-                self.device.run(plan.slot_id, &plan.kv_pages, &plan.tokens)
+                self.device
+                    .enqueue_run(plan.slot_id, &plan.kv_pages, &plan.tokens[..off]);
+                self.device.copy_slot(plan.slot_id, cp.slot_id);
+                self.device
+                    .enqueue_run(plan.slot_id, &plan.kv_pages, &plan.tokens[off..]);
+                Ok(())
             }
+        } else if plan.want_logits {
+            self.device.run(plan.slot_id, &plan.kv_pages, &plan.tokens)
+        } else {
+            self.device
+                .enqueue_run(plan.slot_id, &plan.kv_pages, &plan.tokens);
+            Ok(())
         };
         ran.map_err(|detail| self.fail("prefill_write_error", detail))?;
         let delay = self.rng.range_u64(3, 25);
@@ -619,22 +645,17 @@ impl Sim<'_> {
         let Some(oracle) = owner else {
             return Err(self.fail("ssd_save_without_owner", format!("tokens={len}")));
         };
-        self.check_ssd_save(save.slot_id, &save.kv_pages, oracle, len)?;
+        let check_res = self.device.check(
+            save.slot_id,
+            &save.kv_pages,
+            &oracle.sequence,
+            &oracle.chains,
+            len,
+        );
         let tokens = oracle.sequence[..len].to_vec();
+        check_res.map_err(|detail| self.fail("ssd_save_wrong_state", detail))?;
         let _ = self.ssd.insert((len, save.prefix_hash), tokens);
         Ok(())
-    }
-
-    fn check_ssd_save(
-        &self,
-        slot: SlotId,
-        pages: &[PageId],
-        oracle: &RequestOracle,
-        len: usize,
-    ) -> Result<(), InvariantViolation> {
-        self.device
-            .check(slot, pages, &oracle.sequence, &oracle.chains, len)
-            .map_err(|detail| self.fail("ssd_save_wrong_state", detail))
     }
 
     fn maybe_abort(&mut self, bps: u32) -> Result<(), InvariantViolation> {

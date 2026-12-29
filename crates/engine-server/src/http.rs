@@ -1,6 +1,9 @@
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
+
+use crate::hal_ffi::poll_readable;
 
 use serde::Serialize;
 use serde_json::json;
@@ -37,17 +40,13 @@ impl HttpParseError {
 pub(crate) fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpParseError> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(READ_TIMEOUT_SECS)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(WRITE_TIMEOUT_SECS)));
-    let cloned = stream
-        .try_clone()
-        .map_err(|e| HttpParseError::new(500, format!("stream clone failed: {e}")))?;
-    let mut reader = BufReader::new(cloned);
+    let mut reader = BufReader::new(&mut *stream);
 
     let (method, path) = read_request_line(&mut reader)?;
     let headers = read_headers(&mut reader)?;
 
     if headers.expect_continue {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = stream.flush();
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
     }
 
     let body = if headers.chunked {
@@ -67,8 +66,8 @@ struct ParsedHeaders {
     expect_continue: bool,
 }
 
-fn read_request_line(
-    reader: &mut BufReader<TcpStream>,
+fn read_request_line<R: Read>(
+    reader: &mut BufReader<R>,
 ) -> Result<(String, String), HttpParseError> {
     let line = read_line_limited(reader, MAX_HEADER_BYTES, "request line")?;
     let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -84,8 +83,8 @@ fn read_request_line(
 }
 
 /// Reads one line without ever buffering more than "limit" bytes of it.
-fn read_line_limited(
-    reader: &mut BufReader<TcpStream>,
+fn read_line_limited<R: Read>(
+    reader: &mut BufReader<R>,
     limit: usize,
     what: &str,
 ) -> Result<String, HttpParseError> {
@@ -108,7 +107,7 @@ fn read_line_limited(
     ))
 }
 
-fn read_headers(reader: &mut BufReader<TcpStream>) -> Result<ParsedHeaders, HttpParseError> {
+fn read_headers<R: Read>(reader: &mut BufReader<R>) -> Result<ParsedHeaders, HttpParseError> {
     let mut total_bytes: usize = 0;
     let mut content_length: usize = 0;
     let mut chunked = false;
@@ -149,8 +148,8 @@ fn read_headers(reader: &mut BufReader<TcpStream>) -> Result<ParsedHeaders, Http
     })
 }
 
-fn read_exact_body(
-    reader: &mut BufReader<TcpStream>,
+fn read_exact_body<R: Read>(
+    reader: &mut BufReader<R>,
     len: usize,
 ) -> Result<Vec<u8>, HttpParseError> {
     let mut body = vec![0u8; len];
@@ -160,7 +159,7 @@ fn read_exact_body(
     Ok(body)
 }
 
-fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, HttpParseError> {
+fn read_chunked_body<R: Read>(reader: &mut BufReader<R>) -> Result<Vec<u8>, HttpParseError> {
     let mut out = Vec::new();
     let mut crlf = [0u8; 2];
 
@@ -249,20 +248,19 @@ pub(crate) fn write_empty_response(stream: &mut TcpStream, status: u16) -> io::R
     stream.flush()
 }
 
-pub(crate) fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
-    let head = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: text/event-stream\r\n",
-        "Cache-Control: no-cache\r\n",
-        "Connection: close\r\n\r\n"
-    );
-    stream.write_all(head.as_bytes())?;
-    stream.flush()
-}
+pub(crate) const SSE_HEADERS: &[u8] = concat!(
+    "HTTP/1.1 200 OK\r\n",
+    "Content-Type: text/event-stream\r\n",
+    "Cache-Control: no-cache\r\n",
+    "Connection: close\r\n\r\n"
+)
+.as_bytes();
 
-pub(crate) fn write_sse_frame(stream: &mut TcpStream, frame: &str) -> io::Result<()> {
-    stream.write_all(frame.as_bytes())?;
-    stream.flush()
+pub(crate) fn write_sse_bytes(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    stream.write_all(bytes)
 }
 
 /// Closes a connection so that the peer receives everything that was written.
@@ -310,6 +308,10 @@ impl DisconnectProbe {
             return false;
         }
         self.last = Instant::now();
+        // Zero-timeout poll avoids blocking the handler thread for 1 ms when the socket is idle.
+        if !poll_readable(stream.as_raw_fd(), 0) {
+            return false;
+        }
         // Every response says "Connection: close", so extra bytes are never a new request. Drop
         // them, or they would hide the end of the stream.
         let mut scratch = [0_u8; 4096];

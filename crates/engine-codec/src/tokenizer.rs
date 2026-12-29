@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 
 use crate::error::CodecError;
@@ -12,7 +13,40 @@ const BYTE_COUNT: usize = 256;
 /// minified blob or a DNA sequence, use a heap.
 const RESCAN_MAX_BYTES: usize = 128;
 
-type MergeTable = HashMap<(u32, u32), (u32, u32)>;
+#[derive(Debug, Clone, Copy, Default)]
+struct PairBuildHasher;
+
+struct PairHasher(u64);
+
+impl Hasher for PairHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl BuildHasher for PairBuildHasher {
+    type Hasher = PairHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        PairHasher(0)
+    }
+}
+
+type MergeTable = HashMap<(u32, u32), (u32, u32), PairBuildHasher>;
 type SpecialIndex = (Vec<(String, u32)>, [bool; BYTE_COUNT]);
 
 #[derive(Debug, Clone)]
@@ -21,7 +55,7 @@ pub struct Tokenizer {
     token_types: Vec<i32>,
     token_bytes: Vec<Vec<u8>>,
     byte_to_token: [u32; BYTE_COUNT],
-    merges: HashMap<(u32, u32), (u32, u32)>,
+    merges: MergeTable,
     special_tokens: Vec<(String, u32)>,
     special_first_byte: [bool; BYTE_COUNT],
     eos_token_id: u32,
@@ -546,7 +580,7 @@ fn build_merge_table(
     token_to_id: &HashMap<&str, u32>,
 ) -> Result<MergeTable, CodecError> {
     assert!(!token_to_id.is_empty());
-    let mut table = HashMap::with_capacity(merges.len());
+    let mut table = HashMap::with_capacity_and_hasher(merges.len(), PairBuildHasher);
     let mut scratch = String::new();
 
     for (idx, merge) in merges.iter().enumerate() {
@@ -615,6 +649,10 @@ pub fn split_pretokens(text: &str) -> Vec<&str> {
 
 fn next_pretoken_len(rest: &str) -> usize {
     assert!(!rest.is_empty());
+    if let Some(len) = next_pretoken_len_ascii(rest.as_bytes()) {
+        assert!(len > 0 && len <= rest.len());
+        return len;
+    }
     if let Some(len) = match_contraction(rest) {
         assert!(len <= rest.len());
         return len;
@@ -635,6 +673,127 @@ fn next_pretoken_len(rest: &str) -> usize {
     assert!(len > 0);
     assert!(len <= rest.len());
     len
+}
+
+/// Fast ASCII-only pretokenizer matching the exact rules of the Unicode functions below.
+/// Returns `None` whenever a non-ASCII byte (`>= 0x80`) could affect the token boundary.
+fn next_pretoken_len_ascii(bytes: &[u8]) -> Option<usize> {
+    let b0 = bytes[0];
+    if b0 >= 0x80 {
+        return None;
+    }
+    // 1. Contractions: 're, 've, 'll, 's, 't, 'm, 'd
+    if b0 == b'\'' {
+        if bytes.len() >= 3 {
+            let b1 = bytes[1].to_ascii_lowercase();
+            let b2 = bytes[2].to_ascii_lowercase();
+            if matches!((b1, b2), (b'r' | b'v', b'e') | (b'l', b'l')) {
+                return Some(3);
+            }
+        }
+        if bytes.len() >= 2 {
+            let b1 = bytes[1].to_ascii_lowercase();
+            if matches!(b1, b's' | b't' | b'm' | b'd') {
+                return Some(2);
+            }
+        }
+    }
+    // 2. Word: optional single non-CR/LF/digit byte followed by ASCII letters
+    let word_start = if b0.is_ascii_alphabetic() {
+        Some(0)
+    } else if b0 != b'\r' && b0 != b'\n' && !b0.is_ascii_digit() {
+        if bytes.len() >= 2 {
+            let b1 = bytes[1];
+            if b1 >= 0x80 {
+                return None;
+            }
+            b1.is_ascii_alphabetic().then_some(1)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(start) = word_start {
+        let mut end = start + 1;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b >= 0x80 {
+                return None;
+            }
+            if !b.is_ascii_alphabetic() {
+                break;
+            }
+            end += 1;
+        }
+        return Some(end);
+    }
+    // 3. Single ASCII digit
+    if b0.is_ascii_digit() {
+        return Some(1);
+    }
+    // 4. Punctuation: optional leading space + 1+ non-ws/non-alnum + trailing CR/LF
+    let p_start = usize::from(b0 == b' ');
+    if p_start < bytes.len() {
+        let p0 = bytes[p_start];
+        if p0 >= 0x80 {
+            return None;
+        }
+        if is_ascii_punct_like(p0) {
+            let mut end = p_start + 1;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b >= 0x80 {
+                    return None;
+                }
+                if !is_ascii_punct_like(b) {
+                    break;
+                }
+                end += 1;
+            }
+            while end < bytes.len() && (bytes[end] == b'\r' || bytes[end] == b'\n') {
+                end += 1;
+            }
+            return Some(end);
+        }
+    }
+    // 5. Whitespace
+    let mut last_nl_end: Option<usize> = None;
+    let mut prev_ws_end: usize = 0;
+    let mut total_ws_end: usize = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b >= 0x80 {
+            return None;
+        }
+        if !is_ascii_ws(b) {
+            break;
+        }
+        prev_ws_end = total_ws_end;
+        total_ws_end = idx + 1;
+        if b == b'\r' || b == b'\n' {
+            last_nl_end = Some(total_ws_end);
+        }
+    }
+    if let Some(nl_end) = last_nl_end {
+        return Some(nl_end);
+    }
+    if total_ws_end == bytes.len() {
+        return Some(total_ws_end);
+    }
+    if prev_ws_end > 0 {
+        return Some(prev_ws_end);
+    }
+    (total_ws_end > 0).then_some(total_ws_end)
+}
+
+#[inline]
+fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b'\t'..=b'\r' | b' ')
+}
+
+#[inline]
+fn is_ascii_punct_like(b: u8) -> bool {
+    !is_ascii_ws(b) && !b.is_ascii_alphabetic() && !b.is_ascii_digit()
 }
 
 fn match_contraction(rest: &str) -> Option<usize> {
