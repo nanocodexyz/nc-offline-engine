@@ -51,7 +51,7 @@ struct Gpu {
             if (!dst) printf("missing kernel %s\n", name.UTF8String);
             return dst != nil;
         };
-        if (!load(@"logits_topk64", pso.logits_topk64)) return false;
+        if (!load(@"logits_topk_blocks", pso.logits_topk_blocks) || !load(@"logits_topk64", pso.logits_topk64)) return false;
         // Same sizes as the engine's buffers, plus one guard row on the output.
         logits = [dev newBufferWithLength:sizeof(float) * Q4_MAX_SPEC * kMaxVocab options:MTLResourceStorageModeShared];
         scratch = [dev newBufferWithLength:sizeof(Q4ArgmaxPair) * Q4_MAX_SPEC * 4096u options:MTLResourceStorageModePrivate];

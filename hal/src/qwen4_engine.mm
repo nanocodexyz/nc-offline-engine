@@ -219,6 +219,7 @@ struct Pipelines {
     id<MTLComputePipelineState> lm_head_q6_soa32[4] = {nil, nil, nil, nil};
     id<MTLComputePipelineState> lm_head_q6_soa32_mma_m8 = nil;
     id<MTLComputePipelineState> lm_head_argmax_finalize = nil;
+    id<MTLComputePipelineState> logits_topk_blocks = nil;
     id<MTLComputePipelineState> logits_topk64 = nil;
     id<MTLComputePipelineState> lm_head_cs_prep = nil;
     id<MTLComputePipelineState> lm_head_cs_wht2_screen_m1 = nil;
@@ -311,15 +312,23 @@ struct Pipelines {
 };
 
 // Exact top-64 of each logits row [M, vocab] -> out [M, 64], best first (higher logit, then lower token id).
+// scratch holds [M, Q4_TOPK_MAX_BLOCKS] u32. The encoder is serial, so each dispatch sees the one before.
 inline void encode_logits_topk64(id<MTLComputeCommandEncoder> enc, const Pipelines &pso,
                                  id<MTLBuffer> logits, id<MTLBuffer> scratch, id<MTLBuffer> out,
                                  uint32_t M, uint32_t vocab) {
-    (void)scratch;
+    [enc setComputePipelineState:pso.logits_topk_blocks];
+    [enc setBuffer:logits offset:0 atIndex:0];
+    [enc setBuffer:scratch offset:0 atIndex:1];
+    [enc setBytes:&vocab length:sizeof(vocab) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(div_ceil(vocab, Q4_TOPK_BLOCK * 256u), M, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
     [enc setComputePipelineState:pso.logits_topk64];
     [enc setBuffer:logits offset:0 atIndex:0];
     [enc setBuffer:out offset:0 atIndex:1];
     [enc setBytes:&M length:sizeof(M) atIndex:2];
     [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
+    [enc setBuffer:scratch offset:0 atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
@@ -782,6 +791,7 @@ struct Qwen4Engine::Impl {
         LOAD_K4(lm_head_q6_soa32, "lm_head_q6_soa32");
         LOAD_K(lm_head_q6_soa32_mma_m8, "lm_head_q6_soa32_mma_m8");
         LOAD_K(lm_head_argmax_finalize, "lm_head_argmax_finalize");
+        LOAD_K(logits_topk_blocks, "logits_topk_blocks");
         LOAD_K(logits_topk64, "logits_topk64");
         LOAD_K(lm_head_cs_prep, "lm_head_cs_prep");
         LOAD_K(lm_head_cs_wht2_screen_m1, "lm_head_cs_wht2_screen_m1");

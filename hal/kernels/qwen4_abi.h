@@ -92,6 +92,10 @@ struct Q4ArgmaxPair {
     uint32_t idx;
 };
 
+// logits_topk64 works on blocks of 64 tokens and handles at most 4096 * 64 = 262144 tokens
+#define Q4_TOPK_BLOCK         64u
+#define Q4_TOPK_MAX_BLOCKS    4096u
+
 struct Q4TopKCandidate {
     float logit;
     uint32_t token_id;

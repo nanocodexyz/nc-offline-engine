@@ -2002,62 +2002,165 @@ kernel void lm_head_argmax_finalize(
     }
 }
 
+// ----------------------------------------------------------------------------
+// Exact top-64 of each logits row, best first (higher logit, then lower token id).
+//
+// One pass over the vocabulary finds the best logit of every 64-token block. The top 64 tokens
+// can only be in the 64 best blocks: any other block is beaten by 64 blocks, each holding a token
+// that beats all of its own. So the second kernel picks 64 of <= 4096 blocks, then 64 of the
+// 64 * 64 tokens in them, one threadgroup per row.
+//
+// Logits are compared as order-preserving integers, because this file is built with -ffast-math
+// and must still treat -0 as equal to +0, rank -inf below every finite logit and skip NaN.
+// ----------------------------------------------------------------------------
+constant uint kTopkNone = 0u; // key of NaN and of missing tokens: never selected
+
+inline uint q4_topk_key(uint bits) {
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return kTopkNone;
+    if (bits == 0x80000000u) bits = 0u;
+    return (bits >> 31) ? ~bits : (bits | 0x80000000u);
+}
+
+// Grid: (ceil(blocks / 256), M, 1) TGs of 256 threads, one block per thread.
+kernel void logits_topk_blocks(
+    device const uint *logits [[buffer(0)]],
+    device uint *block_keys [[buffer(1)]],      // [M, Q4_TOPK_MAX_BLOCKS]
+    constant uint32_t &vocab [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint first = gid.x * Q4_TOPK_BLOCK;
+    if (first >= vocab) return;
+    device const uint *src = logits + ulong(gid.y) * vocab + first;
+    const uint n = min(vocab - first, Q4_TOPK_BLOCK);
+    uint best = kTopkNone;
+    if (n == Q4_TOPK_BLOCK) {
+        uint4 b4 = uint4(kTopkNone);
+        for (uint i = 0u; i < Q4_TOPK_BLOCK; i += 4u) {
+            const uint4 v = uint4(*reinterpret_cast<device const packed_uint4 *>(src + i));
+            b4 = max(b4, uint4(q4_topk_key(v.x), q4_topk_key(v.y), q4_topk_key(v.z), q4_topk_key(v.w)));
+        }
+        best = max(max(b4.x, b4.y), max(b4.z, b4.w));
+    } else {
+        for (uint i = 0u; i < n; ++i) best = max(best, q4_topk_key(src[i]));
+    }
+    block_keys[ulong(gid.y) * Q4_TOPK_MAX_BLOCKS + gid.x] = best;
+}
+
+// Selects the 64 best of 4096 keys, ties to the lower position. Thread tid holds positions
+// tid * 16 .. tid * 16 + 15 in k. Writes the chosen positions to sel in ascending order and
+// returns how many there are (fewer than 64 only when fewer keys are valid).
+inline uint q4_select64(
+    thread const uint4 (&k)[4],
+    threadgroup uint *sel,                      // [64]
+    threadgroup uint3 (&cnt)[2][8],
+    threadgroup uint (&sums)[2][8],
+    uint lane, uint sg
+) {
+    // Find the 64th best key, two bits per round: the largest t with at least 64 keys >= t.
+    // The two halves of cnt alternate so that one barrier per round is enough.
+    uint t = 0u;
+    for (uint round = 0u; round < 16u; ++round) {
+        const uint shift = 30u - 2u * round;
+        const uint3 cand = uint3(t) + (uint3(1u, 2u, 3u) << shift);
+        uint3 c = uint3(0u);
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            c += uint3(k[i].x >= cand) + uint3(k[i].y >= cand) + uint3(k[i].z >= cand) + uint3(k[i].w >= cand);
+        }
+        c = simd_sum(c);
+        if (lane == 0u) cnt[round & 1u][sg] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint3 total = uint3(0u);
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) total += cnt[round & 1u][s];
+        t = (total.z >= 64u) ? cand.z : (total.y >= 64u) ? cand.y : (total.x >= 64u) ? cand.x : t;
+    }
+    t = max(t, kTopkNone + 1u);
+
+    // Keys above t are all in. Keys equal to t fill the remaining places in position order.
+    uint n_gt = 0u, n_eq = 0u;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint4 gt = uint4(k[i] > t), eq = uint4(k[i] == t);
+        n_gt += gt.x + gt.y + gt.z + gt.w;
+        n_eq += eq.x + eq.y + eq.z + eq.w;
+    }
+    const uint sg_gt = simd_sum(n_gt), sg_eq = simd_sum(n_eq);
+    uint gt_before = simd_prefix_exclusive_sum(n_gt), eq_before = simd_prefix_exclusive_sum(n_eq);
+    if (lane == 0u) { sums[0][sg] = sg_gt; sums[1][sg] = sg_eq; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint all_gt = 0u, all_eq = 0u;
+    #pragma unroll
+    for (uint s = 0u; s < 8u; ++s) {
+        if (s < sg) { gt_before += sums[0][s]; eq_before += sums[1][s]; }
+        all_gt += sums[0][s];
+        all_eq += sums[1][s];
+    }
+    const uint eq_take = min(all_eq, 64u - all_gt);
+    const uint base = (sg * 32u + lane) * 16u;
+    for (uint i = 0u; i < 16u; ++i) {
+        const uint key = k[i >> 2][i & 3u];
+        if (key > t) {
+            sel[gt_before + min(eq_before, eq_take)] = base + i;
+            ++gt_before;
+        } else if (key == t) {
+            if (eq_before < eq_take) sel[gt_before + eq_before] = base + i;
+            ++eq_before;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return all_gt + eq_take;
+}
+
+// Grid: (M, 1, 1) TGs of 256 threads. Missing candidates are {-inf, 0xFFFFFFFF}.
 kernel void logits_topk64(
-    device const float *logits [[buffer(0)]],
-    device Q4TopKCandidate *out [[buffer(1)]],
+    device const uint *logits [[buffer(0)]],
+    device uint2 *out [[buffer(1)]],            // [M, 64] Q4TopKCandidate {logit bits, token id}
     constant uint32_t &M [[buffer(2)]],
     constant uint32_t &vocab [[buffer(3)]],
+    device const uint *block_keys [[buffer(4)]],
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
     if (row >= M) return;
-    device const float *row_logits = logits + ulong(row) * vocab;
-    device Q4TopKCandidate *dst = out + ulong(row) * 64u;
+    device const uint *src = logits + ulong(row) * vocab;
+    device const uint *bk = block_keys + ulong(row) * Q4_TOPK_MAX_BLOCKS;
+    device uint2 *dst = out + ulong(row) * 64u;
 
-    threadgroup uint picked[64];
-    threadgroup float tg_v[8];
-    threadgroup uint tg_i[8];
+    threadgroup uint3 cnt[2][8];
+    threadgroup uint sums[2][8];
+    threadgroup uint blocks[64];
+    threadgroup uint picks[64];
+    threadgroup uint keys[64];
 
-    for (uint k = 0u; k < 64u; ++k) {
-        float bv = -INFINITY;
-        uint bi = 0xFFFFFFFFu;
-        for (uint i = tid; i < vocab; i += 256u) {
-            bool skip = false;
-            for (uint p = 0u; p < k; ++p) {
-                if (picked[p] == i) { skip = true; break; }
-            }
-            if (!skip) {
-                float v = row_logits[i];
-                if (v > bv || (v == bv && i < bi)) {
-                    bv = v;
-                    bi = i;
-                }
-            }
-        }
-        float s_max = simd_max(bv);
-        uint cand = (bv == s_max) ? bi : 0xFFFFFFFFu;
-        uint s_idx = simd_min(cand);
-        if (lane == 0u) {
-            tg_v[sg] = s_max;
-            tg_i[sg] = s_idx;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            float fv = tg_v[0];
-            uint fi = tg_i[0];
-            for (uint s = 1u; s < 8u; ++s) {
-                if (tg_v[s] > fv || (tg_v[s] == fv && tg_i[s] < fi)) {
-                    fv = tg_v[s];
-                    fi = tg_i[s];
-                }
-            }
-            picked[k] = fi;
-            dst[k] = Q4TopKCandidate{fv, fi};
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n_blocks = (vocab + Q4_TOPK_BLOCK - 1u) / Q4_TOPK_BLOCK;
+    uint4 k[4];
+    for (uint i = 0u; i < 16u; ++i) {
+        const uint b = tid * 16u + i;
+        k[i >> 2][i & 3u] = (b < n_blocks) ? bk[b] : kTopkNone;
     }
+    const uint nb = q4_select64(k, blocks, cnt, sums, lane, sg);
+
+    // Chosen blocks are in ascending order, so a lower position is still a lower token id.
+    const uint slot = tid >> 2;
+    const uint first = (slot < nb) ? blocks[slot] * Q4_TOPK_BLOCK + (tid & 3u) * 16u : vocab;
+    for (uint i = 0u; i < 16u; ++i) {
+        k[i >> 2][i & 3u] = (first + i < vocab) ? q4_topk_key(src[first + i]) : kTopkNone;
+    }
+    const uint n = q4_select64(k, picks, cnt, sums, lane, sg);
+
+    // Rank the winners against each other; picks is already in ascending token order.
+    const uint tok = (tid < n) ? blocks[picks[tid] >> 6] * Q4_TOPK_BLOCK + (picks[tid] & 63u) : 0xFFFFFFFFu;
+    const uint bits = (tid < n) ? src[tok] : 0xFF800000u;
+    if (tid < 64u) keys[tid] = (tid < n) ? q4_topk_key(bits) : kTopkNone;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid >= 64u) return;
+    const uint mine = keys[tid];
+    uint rank = 0u;
+    for (uint i = 0u; i < 64u; ++i) rank += uint(keys[i] > mine || (keys[i] == mine && i < tid));
+    dst[rank] = uint2(bits, tok);
 }
 
 // ============================================================================
