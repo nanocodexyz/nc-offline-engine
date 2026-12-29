@@ -1,5 +1,8 @@
 use crate::CanaryFlags;
-use crate::types::{CoreError, FNV1A_OFFSET_BASIS, MAX_DRAFT_TOKENS, RequestId, fnv1a_u32_slice};
+use crate::types::{
+    CoreError, FNV1A_OFFSET_BASIS, MAX_DRAFT_TOKENS, MAX_PLD_DRAFT_TOKENS, RequestId,
+    fnv1a_u32_slice,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -12,6 +15,10 @@ const MIN_PLD_MATCH_TOKENS: usize = 4;
 const MIN_STRONG_PLD_MATCH_TOKENS: usize = 3;
 const STRONG_PLD_CONTEXT_LEN: usize = 5;
 const BYPASS_PLD_CONTEXT_LEN: usize = 8;
+const PLD_MID_DRAFT_TOKENS: u32 = 31;
+const PLD_MID_MIN_AVAIL: usize = 24;
+const PLD_LONG_MIN_AVAIL: usize = 48;
+const PLD_LONG_CONTEXT_LEN: usize = 12;
 const PLD_COOLDOWN_BASE_STEPS: u32 = 4;
 const PLD_COOLDOWN_MID_STEPS: u32 = 12;
 const PLD_COOLDOWN_MAX_STEPS: u32 = 32;
@@ -231,6 +238,7 @@ pub struct SpecLaneState {
     pub probe_next: bool,
     pub pld_cooldown_steps: u32,
     pub pld_low_streak: u32,
+    pub pld_copy_streak: u32,
     pub last_was_pld: bool,
     pub total_drafted: u64,
     pub total_accepted: u64,
@@ -272,6 +280,7 @@ impl SpecController {
             probe_next: false,
             pld_cooldown_steps: 0,
             pld_low_streak: 0,
+            pld_copy_streak: 0,
             last_was_pld: false,
             total_drafted: 0,
             total_accepted: 0,
@@ -309,7 +318,8 @@ impl SpecController {
         remaining_tokens: u32,
     ) -> DraftPlan {
         assert!(req_id.0 > 0);
-        let max_draft = remaining_tokens.saturating_sub(1).min(MAX_DRAFT_TOKENS);
+        let rem_draft = remaining_tokens.saturating_sub(1);
+        let max_draft = rem_draft.min(MAX_DRAFT_TOKENS);
         if max_draft == 0 {
             return DraftPlan {
                 strategy: DraftStrategy::None,
@@ -317,7 +327,8 @@ impl SpecController {
                 horizon: 0,
             };
         }
-        if let Some(plan) = self.try_plan_pld(req_id, cache, history, max_draft) {
+        let max_pld = rem_draft.min(MAX_PLD_DRAFT_TOKENS);
+        if let Some(plan) = self.try_plan_pld(req_id, cache, history, max_pld) {
             return plan;
         }
         if self.dflash_enabled {
@@ -366,7 +377,36 @@ impl SpecController {
         max_draft: u32,
     ) -> Option<DraftPlan> {
         assert!(req_id.0 > 0);
-        let (pld_tokens, match_len) = cache.draft_pld_with_match(history, max_draft);
+        let copy_streak = self
+            .lanes
+            .get(&req_id)
+            .map_or(0, |lane| lane.pld_copy_streak);
+        let pld_cap = match copy_streak {
+            0 => max_draft.min(MAX_DRAFT_TOKENS),
+            1 => max_draft.min(PLD_MID_DRAFT_TOKENS),
+            _ => max_draft.min(MAX_PLD_DRAFT_TOKENS),
+        };
+        let (mut pld_tokens, match_len) = cache.draft_pld_with_match(history, pld_cap);
+        // Escalate past M=8 only when context match and continuation are long enough to beat the
+        // M=9..23 prefill-tile cost valley; otherwise stay at M=8 (draft=7).
+        let target_len = if copy_streak >= 2
+            && match_len >= PLD_LONG_CONTEXT_LEN
+            && pld_tokens.len() >= PLD_LONG_MIN_AVAIL
+        {
+            pld_tokens.len()
+        } else if copy_streak >= 1
+            && match_len >= BYPASS_PLD_CONTEXT_LEN
+            && pld_tokens.len() >= PLD_MID_MIN_AVAIL
+        {
+            pld_tokens
+                .len()
+                .min(usize::try_from(PLD_MID_DRAFT_TOKENS).unwrap_or(31))
+        } else {
+            pld_tokens
+                .len()
+                .min(usize::try_from(MAX_DRAFT_TOKENS).unwrap_or(7))
+        };
+        pld_tokens.truncate(target_len);
         let strong_bypass =
             match_len >= BYPASS_PLD_CONTEXT_LEN && pld_tokens.len() >= MIN_PLD_MATCH_TOKENS;
         let (cooling, pld_low_streak) = self.lanes.get_mut(&req_id).map_or((false, 0), |lane| {
@@ -395,7 +435,7 @@ impl SpecController {
         if pld_tokens.len() < min_tokens {
             return None;
         }
-        let horizon = u32::try_from(pld_tokens.len()).unwrap_or(MAX_DRAFT_TOKENS);
+        let horizon = u32::try_from(pld_tokens.len()).unwrap_or(MAX_PLD_DRAFT_TOKENS);
         if let Some(lane) = self.lanes.get_mut(&req_id) {
             lane.pld_hits = lane.pld_hits.saturating_add(1);
             lane.last_was_pld = true;
@@ -416,7 +456,7 @@ impl SpecController {
         accepted: u32,
         emitted_count: u32,
     ) -> Result<VerifyOutcome, CoreError> {
-        if draft_len > MAX_DRAFT_TOKENS || accepted > draft_len {
+        if draft_len > MAX_PLD_DRAFT_TOKENS || accepted > draft_len {
             return Err(CoreError::InvalidState);
         }
         if emitted_count == 0 || emitted_count > accepted.saturating_add(1) {
@@ -467,6 +507,16 @@ impl SpecController {
                 } else {
                     lane.pld_low_streak = lane.pld_low_streak.saturating_add(1).min(3);
                     lane.pld_cooldown_steps = Self::pld_cooldown_for_streak(lane.pld_low_streak);
+                }
+                let keep_long = ((24..=PLD_MID_DRAFT_TOKENS).contains(&draft_len)
+                    && accepted >= 22)
+                    || (draft_len > PLD_MID_DRAFT_TOKENS && accepted >= 42);
+                if draft_len == MAX_DRAFT_TOKENS && accepted >= 6 {
+                    lane.pld_copy_streak = lane.pld_copy_streak.saturating_add(1).min(2);
+                } else if keep_long {
+                    lane.pld_copy_streak = 2;
+                } else {
+                    lane.pld_copy_streak = 0;
                 }
             } else if draft_len == DFLASH_PROBE_HORIZON {
                 if accepted >= 1 {

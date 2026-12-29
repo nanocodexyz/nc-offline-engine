@@ -54,6 +54,11 @@ fn build_stub_hal(manifest_dir: &Path) -> Result<(), String> {
     }
 
     emit("cargo:rerun-if-changed=src/stub_hal.c").map_err(|e| e.to_string())?;
+    emit(&format!(
+        "cargo:rerun-if-changed={}",
+        include_dir.join("qwen4_hal.h").display()
+    ))
+    .map_err(|e| e.to_string())?;
     emit("cargo:rustc-cfg=stub_hal").map_err(|e| e.to_string())?;
     emit(&format!(
         "cargo:rustc-link-search=native={}",

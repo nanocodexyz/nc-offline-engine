@@ -820,6 +820,47 @@ fn speculator_pld_longest_match_and_cooldown_bypass() -> Result<(), CoreError> {
 }
 
 #[test]
+fn speculator_pld_escalates_on_long_copies_and_skips_cliff() -> Result<(), CoreError> {
+    let mut cache = SuffixCache::new(512);
+    // 100-token unique source followed by its first 14 tokens repeated at the tail.
+    let mut prompt: Vec<u32> = (1000..1100).collect();
+    prompt.extend(1000..1014);
+    cache.ingest(&prompt);
+    let mut ctrl = SpecController::new(true, CanaryFlags::none());
+    let req_id = RequestId(13);
+    ctrl.register_lane(req_id);
+
+    // Step 1 starts cautiously at horizon 7.
+    let p1 = ctrl.plan_draft(req_id, &cache, &prompt, 128);
+    assert_eq!(p1.strategy, DraftStrategy::Pld);
+    assert_eq!(p1.horizon, 7);
+    let _ = ctrl.verify_and_update(req_id, 114, 7, 7, 8)?;
+
+    // Step 2 escalates to 31 (M=32).
+    let p2 = ctrl.plan_draft(req_id, &cache, &prompt, 128);
+    assert_eq!(p2.strategy, DraftStrategy::Pld);
+    assert_eq!(p2.horizon, 31);
+
+    // When remaining tokens fall inside the 8..=23 cliff, stay at 7 instead of 15.
+    let p_cliff = ctrl.plan_draft(req_id, &cache, &prompt, 16);
+    assert_eq!(p_cliff.strategy, DraftStrategy::Pld);
+    assert_eq!(p_cliff.horizon, 7);
+
+    // After accepting >=22 of 31, escalate to 63 (M=64).
+    let _ = ctrl.verify_and_update(req_id, 122, 31, 31, 32)?;
+    let p3 = ctrl.plan_draft(req_id, &cache, &prompt, 128);
+    assert_eq!(p3.strategy, DraftStrategy::Pld);
+    assert_eq!(p3.horizon, 63);
+
+    // Partial acceptance drops back to horizon 7.
+    let _ = ctrl.verify_and_update(req_id, 154, 63, 10, 11)?;
+    let p4 = ctrl.plan_draft(req_id, &cache, &prompt, 128);
+    assert_eq!(p4.strategy, DraftStrategy::Pld);
+    assert_eq!(p4.horizon, 7);
+    Ok(())
+}
+
+#[test]
 fn speculator_pld_unaffected_by_dflash_backoff() -> Result<(), CoreError> {
     let mut cache = SuffixCache::new(64);
     let prompt = vec![10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30, 40];

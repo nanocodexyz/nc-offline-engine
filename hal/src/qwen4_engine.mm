@@ -1615,7 +1615,7 @@ struct Qwen4Engine::Impl {
         gp.layer_gdn_idx = lv.gdn_idx;
         gp.commit_direct = commit_direct ? 1u : 0u;
         gp.total_rows = M;
-        gp.max_spec_rows = Q4_MAX_SPEC;
+        gp.max_spec_rows = max_lane_toks;
         gp.rms_eps = store.dims().rms_eps;
 
         const uint64_t conv_tape_off = static_cast<uint64_t>(lv.gdn_idx) * Q4_MAX_LANES * Q4_MAX_SPEC * Q4_GDN_CONV_DIM * sizeof(float);
@@ -3713,7 +3713,7 @@ q4_status_t Qwen4Engine::decode_batch(const q4_decode_lane_t *lanes, uint32_t n_
 
         for (uint32_t l = 0; l < n_lanes; ++l) {
             const q4_decode_lane_t &ln = lanes[l];
-            if (ln.slot_id >= impl_->max_state_slots || ln.n_tokens == 0 || ln.n_tokens > Q4_MAX_SPEC) {
+            if (ln.slot_id >= impl_->max_state_slots || ln.n_tokens == 0 || ln.n_tokens > Q4_MAX_SPEC_TOKENS) {
                 err = "Invalid lane slot_id or n_tokens in decode_batch";
                 return Q4_ERR_ARG;
             }
@@ -3743,6 +3743,10 @@ q4_status_t Qwen4Engine::decode_batch(const q4_decode_lane_t *lanes, uint32_t n_
             if ((ln.pos + ln.n_tokens) > 2048u) use_sparse = true;
             if (ln.temperature > 0.0f) any_stochastic = true;
             total_M += ln.n_tokens;
+        }
+        if (n_lanes * max_lane_toks > impl_->max_decode_rows) {
+            err = "Decode batch speculative tape rows exceed max_decode_rows";
+            return Q4_ERR_ARG;
         }
         std::memcpy([impl_->buf_lanes contents], descs, n_lanes * sizeof(Q4LaneDesc));
 
@@ -3908,7 +3912,7 @@ q4_status_t Qwen4Engine::decode_batch(const q4_decode_lane_t *lanes, uint32_t n_
                     gp.layer_gdn_idx = g;
                     gp.commit_direct = 0u;
                     gp.total_rows = total_M;
-                    gp.max_spec_rows = Q4_MAX_SPEC;
+                    gp.max_spec_rows = max_lane_toks;
                     gp.rms_eps = impl_->store.dims().rms_eps;
 
                     const uint64_t conv_tape_off = static_cast<uint64_t>(g) * Q4_MAX_LANES * Q4_MAX_SPEC * Q4_GDN_CONV_DIM * sizeof(float);

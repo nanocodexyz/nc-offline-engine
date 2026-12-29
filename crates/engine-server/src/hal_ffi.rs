@@ -4,7 +4,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const Q4_MAX_BATCH_LANES: usize = 8;
-pub(crate) const Q4_MAX_SPEC_TOKENS: usize = 9;
+pub(crate) const Q4_MAX_SPEC_TOKENS: usize = 64;
 pub(crate) const Q4_DFLASH_BLOCK_SIZE: u32 = 8;
 
 const ERR_BUF_CAP: usize = 512;
@@ -113,12 +113,23 @@ struct Q4DecodeLane {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Q4DecodeLaneOut {
     pub accepted_count: u32,
     pub emitted_count: u32,
     pub emitted_tokens: [u32; Q4_MAX_SPEC_TOKENS],
     pub top_logit: f32,
+}
+
+impl Default for Q4DecodeLaneOut {
+    fn default() -> Self {
+        Self {
+            accepted_count: 0,
+            emitted_count: 0,
+            emitted_tokens: [0; Q4_MAX_SPEC_TOKENS],
+            top_logit: 0.0,
+        }
+    }
 }
 
 #[repr(C)]

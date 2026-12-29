@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define Q4_MAX_BATCH_LANES 8u
-#define Q4_MAX_SPEC_TOKENS 9u
+#define Q4_MAX_SPEC_TOKENS 64u
 #define Q4_KV_PAGE_TOKENS 32u
 #define Q4_DFLASH_BLOCK_SIZE 8u
 

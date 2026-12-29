@@ -2,8 +2,9 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_BATCH_LANES: u32 = 8;
-pub const MAX_SPEC_TOKENS: u32 = 9;
+pub const MAX_SPEC_TOKENS: u32 = 64;
 pub const MAX_DRAFT_TOKENS: u32 = 7;
+pub const MAX_PLD_DRAFT_TOKENS: u32 = 63;
 pub const KV_PAGE_TOKENS: u32 = 32;
 pub const DFLASH_BLOCK_SIZE: u32 = 8;
 pub const MAX_QUEUE_DEPTH: u32 = 256;

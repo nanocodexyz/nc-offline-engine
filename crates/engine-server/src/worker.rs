@@ -27,7 +27,7 @@ use engine_core::scheduler::{
 use engine_core::speculator::DraftStrategy;
 use engine_core::types::{
     EngineConfig, FNV1A_OFFSET_BASIS, FinishReason as CoreFinishReason, KV_PAGE_TOKENS,
-    MAX_DRAFT_TOKENS, RequestId, SamplingParams, fnv1a_u32_slice,
+    MAX_DRAFT_TOKENS, MAX_PLD_DRAFT_TOKENS, RequestId, SamplingParams, fnv1a_u32_slice,
 };
 use serde::Serialize;
 
@@ -1060,11 +1060,11 @@ impl HardwareWorker {
                     let lane_out = out.lanes[idx];
                     let draft_len = u32::try_from(prep.tokens.len().saturating_sub(1))
                         .unwrap_or(0)
-                        .min(MAX_DRAFT_TOKENS);
+                        .min(MAX_PLD_DRAFT_TOKENS);
                     let accepted_count = lane_out.accepted_count.min(draft_len);
                     let max_emit = accepted_count
                         .saturating_add(1)
-                        .min(u32::try_from(Q4_MAX_SPEC_TOKENS).unwrap_or(9));
+                        .min(u32::try_from(Q4_MAX_SPEC_TOKENS).unwrap_or(64));
                     let emit_n =
                         usize::try_from(lane_out.emitted_count.clamp(1, max_emit)).unwrap_or(1);
                     if let Some(stream) = self.active.get_mut(&plan.request_id) {
@@ -1126,17 +1126,20 @@ impl HardwareWorker {
         for plan in lanes {
             let mut tokens = Vec::with_capacity(Q4_MAX_SPEC_TOKENS);
             tokens.push(plan.anchor_token);
-            let max_draft = usize::try_from(plan.draft_horizon.min(MAX_DRAFT_TOKENS)).unwrap_or(0);
             let allow_spec = lanes.len() == 1;
             match plan.draft_strategy {
                 DraftStrategy::Pld if allow_spec => {
-                    let take = plan.draft_tokens.len().min(max_draft);
+                    let max_pld =
+                        usize::try_from(plan.draft_horizon.min(MAX_PLD_DRAFT_TOKENS)).unwrap_or(0);
+                    let take = plan.draft_tokens.len().min(max_pld);
                     tokens.extend_from_slice(&plan.draft_tokens[..take]);
                 }
                 DraftStrategy::None | DraftStrategy::Pld => {}
                 DraftStrategy::DFlash2 { horizon } => {
+                    let max_df =
+                        usize::try_from(plan.draft_horizon.min(MAX_DRAFT_TOKENS)).unwrap_or(0);
                     if allow_spec && self.dflash_ready && plan.draft_horizon > 0 {
-                        let effective = plan.draft_horizon.min(horizon);
+                        let effective = plan.draft_horizon.min(horizon).min(MAX_DRAFT_TOKENS);
                         let block_size = effective.saturating_add(1).clamp(2, 8);
                         if let Ok(draft) = self.hal.dflash_draft(
                             plan.slot_id.0,
@@ -1144,7 +1147,7 @@ impl HardwareWorker {
                             plan.pos,
                             block_size,
                         ) {
-                            let take = draft.len().min(max_draft);
+                            let take = draft.len().min(max_df);
                             tokens.extend_from_slice(&draft[..take]);
                         }
                     }
