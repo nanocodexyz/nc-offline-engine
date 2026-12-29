@@ -2639,6 +2639,10 @@ q4_status_t Qwen4Engine::init(const q4_hal_config_t &cfg, q4_model_info_t *info,
         ALLOC_P(buf_moe_indirect, 8ULL * sizeof(uint32_t));
 
         // LM head & sampling scratch
+        if (impl_->store.dims().vocab_size > Q4_TOPK_BLOCK * Q4_TOPK_MAX_BLOCKS) {
+            err = "Vocabulary of " + std::to_string(impl_->store.dims().vocab_size) + " tokens is over the LM-head limit of 262144";
+            return Q4_ERR_ARG;
+        }
         ALLOC_P(buf_logits, static_cast<uint64_t>(Q4_MAX_SPEC) * impl_->store.dims().vocab_size * sizeof(float));
         ALLOC_P(buf_argmax_part, static_cast<uint64_t>(Q4_MAX_SPEC) * 4096ULL * sizeof(Q4ArgmaxPair));
         ALLOC_S(buf_argmax_out, static_cast<uint64_t>(Q4_MAX_SPEC) * sizeof(Q4ArgmaxPair));
@@ -3744,6 +3748,11 @@ q4_status_t Qwen4Engine::decode_batch(const q4_decode_lane_t *lanes, uint32_t n_
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
+                if ([cb status] == MTLCommandBufferStatusError) {
+                    err = "Metal decode_batch LM-head command buffer failed: " +
+                          std::string([[[cb error] localizedDescription] UTF8String]);
+                    return Q4_ERR_METAL;
+                }
                 for (uint32_t k = 0; k < chunk; ++k) collect_row(r0 + k, k);
             }
         }
