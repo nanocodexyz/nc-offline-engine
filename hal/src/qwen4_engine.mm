@@ -81,12 +81,23 @@ inline uint32_t sample_from_topk64(const Q4TopKCandidate *cands, uint32_t top_k,
     return cands[cutoff - 1u].token_id;
 }
 
-// RNG seed for the token sampled at the end of a prefill / for row `row` of a decode lane.
-inline uint64_t prefill_sample_seed(const q4_prefill_req_t &req) {
-    return req.rng_seed + req.start_pos + req.n_tokens;
+inline uint64_t mix64(uint64_t z) { // splitmix64 finalizer
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
 }
+
+// Every sampled token gets its own seed, hashed from the request seed and the token's position in
+// the sequence. Nearby seeds must be hashed: one xorshift step leaves them visibly correlated.
+inline uint64_t token_sample_seed(uint64_t rng_seed, uint64_t token_pos) {
+    return mix64(mix64(rng_seed + 0x9E3779B97F4A7C15ULL) + token_pos * 0x9E3779B97F4A7C15ULL);
+}
+inline uint64_t prefill_sample_seed(const q4_prefill_req_t &req) {
+    return token_sample_seed(req.rng_seed, static_cast<uint64_t>(req.start_pos) + req.n_tokens);
+}
+// Row r of a lane holds the token at pos + r and samples the one after it.
 inline uint64_t decode_sample_seed(const q4_decode_lane_t &lane, uint32_t row) {
-    return lane.rng_seed + lane.pos + row;
+    return token_sample_seed(lane.rng_seed, static_cast<uint64_t>(lane.pos) + row + 1u);
 }
 
 struct LayerViews {
