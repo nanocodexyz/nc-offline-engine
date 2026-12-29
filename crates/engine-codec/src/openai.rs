@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::error::CodecError;
 use crate::stream_parser::StreamDelta;
@@ -30,9 +30,59 @@ pub struct ChatCompletionRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<StreamOptions>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StreamOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_usage: Option<bool>,
 }
 
 impl ChatCompletionRequest {
+    /// Rejects values that would otherwise be silently replaced or ignored.
+    pub fn validate(&self) -> Result<(), CodecError> {
+        let reject = |message: &str| Err(CodecError::InvalidRequest(message.to_owned()));
+        if self.messages.is_empty() {
+            return reject("messages must not be empty");
+        }
+        if self.effective_max_tokens() == Some(0) {
+            return reject("the maximum number of output tokens must be at least 1");
+        }
+        if self.temperature.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
+            return reject("temperature must be between 0 and 2");
+        }
+        if self.top_p.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+            return reject("top_p must be between 0 and 1");
+        }
+        if self.n.is_some_and(|n| n != 1) {
+            return reject("only n = 1 is supported");
+        }
+        let tools = self.tools.as_deref().unwrap_or(&[]);
+        if tools.iter().any(|t| t.function.name.is_empty()) {
+            return reject("tool missing function name");
+        }
+        Ok(())
+    }
+
+    /// The tools to offer to the model: none when `tool_choice` is "none".
+    pub fn offered_tools(&self) -> &[ToolDefinition] {
+        let forbidden = self.tool_choice.as_ref().and_then(Value::as_str) == Some("none");
+        if forbidden {
+            return &[];
+        }
+        self.tools.as_deref().unwrap_or(&[])
+    }
+
+    pub fn wants_usage_chunk(&self) -> bool {
+        self.stream_options.and_then(|o| o.include_usage) == Some(true)
+    }
+
     pub fn effective_max_tokens(&self) -> Option<u32> {
         let limit = self.max_completion_tokens.or(self.max_tokens);
         let has_either = self.max_completion_tokens.is_some() || self.max_tokens.is_some();
@@ -266,6 +316,10 @@ pub struct ResponsesRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_response_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -296,7 +350,9 @@ pub struct ResponsesInputItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<String>,
+    pub output: Option<MessageContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Vec<ContentPart>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -311,6 +367,20 @@ pub struct ResponsesOutputText {
     #[serde(rename = "type")]
     pub part_type: String,
     pub text: String,
+    /// Present, and empty, on output text only: the API schema requires it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResponsesError {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResponsesIncompleteDetails {
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -343,7 +413,9 @@ pub struct ResponsesResponse {
     pub status: String,
     pub model: String,
     pub output: Vec<ResponsesOutputItem>,
-    pub usage: ResponsesUsage,
+    pub usage: Option<ResponsesUsage>,
+    pub error: Option<ResponsesError>,
+    pub incomplete_details: Option<ResponsesIncompleteDetails>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -450,6 +522,23 @@ pub fn format_sse_delta(
     format_sse_chunk(&chunk)
 }
 
+/// The extra chunk that `stream_options.include_usage` asks for: usage and no choices.
+pub fn format_sse_usage(
+    id: &str,
+    created: u64,
+    model: &str,
+    usage: Usage,
+) -> Result<String, CodecError> {
+    format_sse_chunk(&ChatCompletionChunk {
+        id: id.to_owned(),
+        object: "chat.completion.chunk".to_owned(),
+        created,
+        model: model.to_owned(),
+        choices: Vec::new(),
+        usage: Some(usage),
+    })
+}
+
 pub fn format_sse_from_stream_delta(
     id: &str,
     created: u64,
@@ -504,6 +593,13 @@ impl ResponsesRequest {
         if self.model.is_empty() {
             return Err(CodecError::InvalidRequest("missing model".to_owned()));
         }
+        if self.previous_response_id.is_some() {
+            return Err(CodecError::InvalidRequest(
+                "previous_response_id is not supported: responses are not stored, send the full \
+                 input instead"
+                    .to_owned(),
+            ));
+        }
         let mut messages = Vec::new();
         if let Some(instructions) = &self.instructions
             && !instructions.is_empty()
@@ -544,6 +640,9 @@ impl ResponsesRequest {
             stop: None,
             reasoning_effort,
             enable_thinking: self.enable_thinking,
+            seed: self.seed,
+            n: None,
+            stream_options: None,
         })
     }
 }
@@ -572,7 +671,7 @@ fn append_responses_input(
                 ));
             }
             for item in items {
-                messages.push(convert_responses_item(item)?);
+                push_assistant_merged(messages, convert_responses_item(item)?);
             }
         }
     }
@@ -581,14 +680,39 @@ fn append_responses_input(
     Ok(())
 }
 
+/// Responses input lists reasoning, text and calls of one assistant turn as separate items. The
+/// chat template needs them as one message, which is also what the model generated.
+fn push_assistant_merged(messages: &mut Vec<ChatMessage>, next: ChatMessage) {
+    if next.role == "assistant"
+        && let Some(last) = messages.last_mut()
+        && last.role == "assistant"
+        && next.reasoning_content.is_none()
+        && (next.content.is_none() || (last.content.is_none() && last.tool_calls.is_none()))
+    {
+        if next.content.is_some() {
+            last.content = next.content;
+        }
+        if let Some(calls) = next.tool_calls {
+            last.tool_calls.get_or_insert_default().extend(calls);
+        }
+        return;
+    }
+    messages.push(next);
+}
+
+fn required(value: Option<&String>, what: &str) -> Result<String, CodecError> {
+    value
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .ok_or_else(|| CodecError::InvalidRequest(format!("{what} is missing or empty")))
+}
+
 fn convert_responses_item(item: &ResponsesInputItem) -> Result<ChatMessage, CodecError> {
     let item_type = item.item_type.as_deref().unwrap_or("message");
-    assert!(!item_type.is_empty());
     match item_type {
         "message" => {
             let role = item.role.clone().unwrap_or_else(|| "user".to_owned());
             let content = item.content.as_ref().map(normalize_responses_content);
-            assert!(!role.is_empty());
             Ok(ChatMessage {
                 role,
                 content,
@@ -600,14 +724,9 @@ fn convert_responses_item(item: &ResponsesInputItem) -> Result<ChatMessage, Code
             })
         }
         "function_call" => {
-            let call_id = item.call_id.clone().ok_or_else(|| {
-                CodecError::InvalidRequest("function_call missing call_id".to_owned())
-            })?;
-            let name = item.name.clone().ok_or_else(|| {
-                CodecError::InvalidRequest("function_call missing name".to_owned())
-            })?;
+            let call_id = required(item.call_id.as_ref(), "function_call call_id")?;
+            let name = required(item.name.as_ref(), "function_call name")?;
             let arguments = item.arguments.clone().unwrap_or_else(|| "{}".to_owned());
-            assert!(!call_id.is_empty());
             Ok(ChatMessage {
                 role: "assistant".to_owned(),
                 content: None,
@@ -623,18 +742,33 @@ fn convert_responses_item(item: &ResponsesInputItem) -> Result<ChatMessage, Code
             })
         }
         "function_call_output" => {
-            let call_id = item.call_id.clone().ok_or_else(|| {
-                CodecError::InvalidRequest("function_call_output missing call_id".to_owned())
-            })?;
-            let output = item.output.clone().unwrap_or_default();
-            assert!(!call_id.is_empty());
+            let call_id = required(item.call_id.as_ref(), "function_call_output call_id")?;
             Ok(ChatMessage {
                 role: "tool".to_owned(),
-                content: Some(MessageContent::Text(output)),
+                content: item.output.as_ref().map(normalize_responses_content),
                 reasoning_content: None,
                 reasoning: None,
                 tool_calls: None,
                 tool_call_id: Some(call_id),
+                name: None,
+            })
+        }
+        "reasoning" => {
+            let mut texts: Vec<&str> = Vec::new();
+            if let Some(MessageContent::Parts(parts)) = &item.content {
+                texts.extend(parts.iter().filter_map(|p| p.text.as_deref()));
+            }
+            if texts.is_empty() {
+                let summary = item.summary.iter().flatten();
+                texts.extend(summary.filter_map(|p| p.text.as_deref()));
+            }
+            Ok(ChatMessage {
+                role: "assistant".to_owned(),
+                content: None,
+                reasoning_content: Some(texts.join("\n")),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
                 name: None,
             })
         }
@@ -706,6 +840,7 @@ fn parse_flat_function_tool(obj: &Map<String, Value>) -> Result<FunctionDefiniti
     let name = obj
         .get("name")
         .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
         .ok_or_else(|| CodecError::InvalidRequest("tool missing function name".to_owned()))?
         .to_owned();
     let description = obj
@@ -722,181 +857,12 @@ fn parse_flat_function_tool(obj: &Map<String, Value>) -> Result<FunctionDefiniti
     })
 }
 
-pub fn build_responses_response(
-    id: String,
-    created_at: u64,
-    model: String,
-    output_data: AssistantOutput,
-) -> ResponsesResponse {
-    assert!(!id.is_empty());
-    assert!(!model.is_empty());
-    let mut output = Vec::new();
-    if let Some(reasoning) = output_data.reasoning_content
-        && !reasoning.is_empty()
-    {
-        output.push(ResponsesOutputItem::Reasoning {
-            id: format!("rs_{id}"),
-            summary: vec![ResponsesOutputText {
-                part_type: "summary_text".to_owned(),
-                text: reasoning,
-            }],
-        });
-    }
-    if let Some(text) = output_data.content
-        && !text.is_empty()
-    {
-        output.push(ResponsesOutputItem::Message {
-            id: format!("msg_{id}"),
-            status: "completed".to_owned(),
-            role: "assistant".to_owned(),
-            content: vec![ResponsesOutputText {
-                part_type: "output_text".to_owned(),
-                text,
-            }],
-        });
-    }
-    for (idx, call) in output_data.tool_calls.into_iter().enumerate() {
-        output.push(ResponsesOutputItem::FunctionCall {
-            id: format!("fc_{id}_{idx}"),
-            status: "completed".to_owned(),
-            call_id: call.id,
-            name: call.function.name,
-            arguments: call.function.arguments,
-        });
-    }
-    let status = match output_data.finish_reason {
-        FinishReason::Length => "incomplete".to_owned(),
-        FinishReason::Stop | FinishReason::ToolCalls => "completed".to_owned(),
-    };
-    let resp = ResponsesResponse {
-        id,
-        object: "response".to_owned(),
-        created_at,
-        status,
-        model,
-        output,
-        usage: ResponsesUsage {
-            input_tokens: output_data.usage.prompt_tokens,
-            output_tokens: output_data.usage.completion_tokens,
-            total_tokens: output_data.usage.total_tokens,
-        },
-    };
-    assert_eq!(resp.object, "response");
-    resp
-}
-
 pub fn format_responses_sse_event(event_name: &str, payload: &Value) -> Result<String, CodecError> {
     assert!(!event_name.is_empty());
     let body = serde_json::to_string(payload)?;
     let frame = format!("event: {event_name}\ndata: {body}\n\n");
     assert!(frame.starts_with("event: "));
     assert!(frame.ends_with("\n\n"));
-    Ok(frame)
-}
-
-pub fn format_responses_stream_delta(
-    item_id: &str,
-    output_index: u32,
-    delta: &StreamDelta,
-) -> Result<Vec<String>, CodecError> {
-    assert!(!item_id.is_empty());
-    let frames = match delta {
-        StreamDelta::Reasoning(text) => {
-            let payload = json!({
-                "type": "response.reasoning_summary_text.delta",
-                "item_id": item_id,
-                "output_index": output_index,
-                "summary_index": 0,
-                "delta": text,
-            });
-            vec![format_responses_sse_event(
-                "response.reasoning_summary_text.delta",
-                &payload,
-            )?]
-        }
-        StreamDelta::Content(text) => {
-            let payload = json!({
-                "type": "response.output_text.delta",
-                "item_id": item_id,
-                "output_index": output_index,
-                "content_index": 0,
-                "delta": text,
-            });
-            vec![format_responses_sse_event(
-                "response.output_text.delta",
-                &payload,
-            )?]
-        }
-        StreamDelta::ToolCall {
-            id: call_id,
-            name,
-            arguments_json,
-        } => {
-            format_responses_tool_call_events(item_id, output_index, call_id, name, arguments_json)?
-        }
-    };
-    assert!(!frames.is_empty());
-    Ok(frames)
-}
-
-fn format_responses_tool_call_events(
-    item_id: &str,
-    output_index: u32,
-    call_id: &str,
-    name: &str,
-    arguments_json: &str,
-) -> Result<Vec<String>, CodecError> {
-    assert!(!item_id.is_empty());
-    assert!(!name.is_empty());
-    let added = json!({
-        "type": "response.output_item.added",
-        "output_index": output_index,
-        "item": {
-            "type": "function_call",
-            "id": item_id,
-            "call_id": call_id,
-            "name": name,
-            "arguments": "",
-            "status": "in_progress",
-        },
-    });
-    let done_args = json!({
-        "type": "response.function_call_arguments.done",
-        "item_id": item_id,
-        "output_index": output_index,
-        "arguments": arguments_json,
-    });
-    let done_item = json!({
-        "type": "response.output_item.done",
-        "output_index": output_index,
-        "item": {
-            "type": "function_call",
-            "id": item_id,
-            "call_id": call_id,
-            "name": name,
-            "arguments": arguments_json,
-            "status": "completed",
-        },
-    });
-    let frames = vec![
-        format_responses_sse_event("response.output_item.added", &added)?,
-        format_responses_sse_event("response.function_call_arguments.done", &done_args)?,
-        format_responses_sse_event("response.output_item.done", &done_item)?,
-    ];
-    assert_eq!(frames.len(), 3);
-    Ok(frames)
-}
-
-pub fn format_responses_completed_event(
-    response: &ResponsesResponse,
-) -> Result<String, CodecError> {
-    assert!(!response.id.is_empty());
-    let payload = json!({
-        "type": "response.completed",
-        "response": response,
-    });
-    let frame = format_responses_sse_event("response.completed", &payload)?;
-    assert!(frame.contains("response.completed"));
     Ok(frame)
 }
 

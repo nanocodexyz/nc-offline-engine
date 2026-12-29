@@ -1,6 +1,6 @@
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{Shutdown, TcpStream};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
@@ -8,6 +8,9 @@ use serde_json::json;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const READ_TIMEOUT_SECS: u64 = 30;
+const WRITE_TIMEOUT_SECS: u64 = 60;
+const LINGER_MAX: Duration = Duration::from_secs(2);
+const DISCONNECT_PROBE_EVERY: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub(crate) struct HttpRequest {
@@ -33,6 +36,7 @@ impl HttpParseError {
 
 pub(crate) fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpParseError> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(READ_TIMEOUT_SECS)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(WRITE_TIMEOUT_SECS)));
     let cloned = stream
         .try_clone()
         .map_err(|e| HttpParseError::new(500, format!("stream clone failed: {e}")))?;
@@ -66,16 +70,7 @@ struct ParsedHeaders {
 fn read_request_line(
     reader: &mut BufReader<TcpStream>,
 ) -> Result<(String, String), HttpParseError> {
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .map_err(|e| HttpParseError::new(400, format!("failed reading request line: {e}")))?;
-    if n == 0 {
-        return Err(HttpParseError::new(400, "empty request"));
-    }
-    if line.len() > MAX_HEADER_BYTES {
-        return Err(HttpParseError::new(431, "request line too large"));
-    }
+    let line = read_line_limited(reader, MAX_HEADER_BYTES, "request line")?;
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let mut parts = trimmed.split_whitespace();
     let method = parts
@@ -88,25 +83,41 @@ fn read_request_line(
     Ok((method.to_owned(), path.to_owned()))
 }
 
+/// Reads one line without ever buffering more than "limit" bytes of it.
+fn read_line_limited(
+    reader: &mut BufReader<TcpStream>,
+    limit: usize,
+    what: &str,
+) -> Result<String, HttpParseError> {
+    let mut line = String::new();
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX);
+    reader
+        .by_ref()
+        .take(cap)
+        .read_line(&mut line)
+        .map_err(|e| HttpParseError::new(400, format!("failed reading {what}: {e}")))?;
+    if line.ends_with('\n') {
+        return Ok(line);
+    }
+    if line.len() >= limit {
+        return Err(HttpParseError::new(431, format!("{what} too large")));
+    }
+    Err(HttpParseError::new(
+        400,
+        format!("connection closed inside {what}"),
+    ))
+}
+
 fn read_headers(reader: &mut BufReader<TcpStream>) -> Result<ParsedHeaders, HttpParseError> {
     let mut total_bytes: usize = 0;
     let mut content_length: usize = 0;
     let mut chunked = false;
     let mut expect_continue = false;
-    let mut line = String::new();
 
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| HttpParseError::new(400, format!("failed reading header: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        total_bytes = total_bytes.saturating_add(n);
-        if total_bytes > MAX_HEADER_BYTES {
-            return Err(HttpParseError::new(431, "headers exceed limit"));
-        }
+        let left = MAX_HEADER_BYTES.saturating_sub(total_bytes);
+        let line = read_line_limited(reader, left, "headers")?;
+        total_bytes = total_bytes.saturating_add(line.len());
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -151,17 +162,10 @@ fn read_exact_body(
 
 fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, HttpParseError> {
     let mut out = Vec::new();
-    let mut size_line = String::new();
     let mut crlf = [0u8; 2];
 
     loop {
-        size_line.clear();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(|e| HttpParseError::new(400, format!("chunk header error: {e}")))?;
-        if n == 0 {
-            return Err(HttpParseError::new(400, "unexpected eof in chunked body"));
-        }
+        let size_line = read_line_limited(reader, MAX_HEADER_BYTES, "chunk header")?;
         let hex = size_line
             .trim_end_matches(['\r', '\n'])
             .split(';')
@@ -212,23 +216,29 @@ pub(crate) fn write_json_response<T: Serialize>(
     stream.flush()
 }
 
-pub(crate) fn write_error_response(
-    stream: &mut TcpStream,
-    status: u16,
-    message: &str,
-) -> io::Result<()> {
+/// The error object of the API, also used for errors in the middle of a chat stream.
+pub(crate) fn error_payload(status: u16, code: Option<&str>, message: &str) -> serde_json::Value {
     let err_type = if status >= 500 {
         "server_error"
     } else {
         "invalid_request_error"
     };
-    let payload = json!({
+    json!({
         "error": {
             "message": message,
             "type": err_type,
+            "param": null,
+            "code": code,
         }
-    });
-    write_json_response(stream, status, &payload)
+    })
+}
+
+pub(crate) fn write_error_response(
+    stream: &mut TcpStream,
+    status: u16,
+    message: &str,
+) -> io::Result<()> {
+    write_json_response(stream, status, &error_payload(status, None, message))
 }
 
 pub(crate) fn write_empty_response(stream: &mut TcpStream, status: u16) -> io::Result<()> {
@@ -255,18 +265,68 @@ pub(crate) fn write_sse_frame(stream: &mut TcpStream, frame: &str) -> io::Result
     stream.flush()
 }
 
-pub(crate) fn make_disconnect_probe(stream: &TcpStream) -> Option<TcpStream> {
-    let cloned = stream.try_clone().ok()?;
-    cloned.set_nonblocking(true).ok()?;
-    Some(cloned)
+/// Closes a connection so that the peer receives everything that was written.
+///
+/// Closing a socket that still has unread request bytes sends a reset, and a reset discards
+/// response bytes the client has not read yet. So send the end of the response first, then drain.
+/// With "`expect_more`" the request was not read completely and the client may still be sending it.
+pub(crate) fn close_gracefully(stream: &TcpStream, expect_more: bool) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let step = if expect_more { 250 } else { 1 };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(step)));
+    let mut scratch = [0_u8; 16 * 1024];
+    let start = Instant::now();
+    let mut reader = stream;
+    while start.elapsed() < LINGER_MAX {
+        match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
 }
 
-pub(crate) fn is_peer_closed(probe: &TcpStream) -> bool {
-    let mut byte = [0u8; 1];
-    match probe.peek(&mut byte) {
-        Ok(0) => true,
-        Ok(_) => false,
-        Err(err) => !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+/// Notices that the client hung up while its request is still running.
+///
+/// It must not switch the socket to non-blocking mode: that flag belongs to the connection, not to
+/// the handle, so writes to a slow reader would fail as soon as the socket buffer is full.
+pub(crate) struct DisconnectProbe {
+    last: Instant,
+}
+
+impl DisconnectProbe {
+    pub(crate) fn new(stream: &TcpStream) -> Self {
+        // The request has been read, so nothing else reads from this socket.
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
+        Self {
+            last: Instant::now(),
+        }
+    }
+
+    /// Checks at most every 250 ms, but regardless of how busy the stream is.
+    pub(crate) fn is_closed(&mut self, stream: &TcpStream) -> bool {
+        if self.last.elapsed() < DISCONNECT_PROBE_EVERY {
+            return false;
+        }
+        self.last = Instant::now();
+        // Every response says "Connection: close", so extra bytes are never a new request. Drop
+        // them, or they would hide the end of the stream.
+        let mut scratch = [0_u8; 4096];
+        let mut reader = stream;
+        for _ in 0..16 {
+            match reader.read(&mut scratch) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(err) => {
+                    return !matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    );
+                }
+            }
+        }
+        false
     }
 }
 

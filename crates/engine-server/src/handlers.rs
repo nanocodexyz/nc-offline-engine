@@ -1,31 +1,33 @@
+use std::io;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engine_codec::openai::{
     AssistantOutput, AssistantToolCall, ChatCompletionDelta, ChatCompletionRequest, FinishReason,
-    FunctionCallPayload, ResponsesRequest, Usage, build_chat_completion_response,
-    build_responses_response, format_responses_completed_event, format_responses_sse_event,
-    format_responses_stream_delta, format_sse_delta, format_sse_done, format_sse_from_stream_delta,
+    FunctionCallPayload, ResponsesRequest, Usage, build_chat_completion_response, format_sse_delta,
+    format_sse_done, format_sse_from_stream_delta, format_sse_usage,
 };
+use engine_codec::responses_stream::ResponsesEncoder;
 use engine_codec::stream_parser::StreamDelta;
 use engine_core::types::RequestId;
 use serde::Serialize;
-use serde_json::json;
 
+use crate::CountGuard;
 use crate::http::{
-    HttpRequest, is_peer_closed, make_disconnect_probe, read_http_request, write_empty_response,
-    write_error_response, write_json_response, write_sse_frame, write_sse_headers,
+    DisconnectProbe, HttpRequest, close_gracefully, error_payload, read_http_request,
+    write_empty_response, write_error_response, write_json_response, write_sse_frame,
+    write_sse_headers,
 };
 use crate::worker::{
     SharedState, StatusSnapshot, StreamEvent, WorkerCommand, prepare_submit_request,
 };
 
-const STREAM_CHANNEL_CAP: usize = 512;
 const DISCONNECT_POLL_MS: u64 = 25;
 const STATUS_TIMEOUT_SECS: u64 = 10;
+const SHUTTING_DOWN: &str = "the server is shutting down";
 
 #[derive(Serialize)]
 struct HealthBody {
@@ -67,14 +69,23 @@ pub(crate) fn handle_connection(
         Ok(r) => r,
         Err(err) => {
             let _ = write_error_response(&mut stream, err.status, &err.message);
+            close_gracefully(&stream, true);
             return;
         }
     };
+    let _open = CountGuard::new(&shared.open_requests);
     if req.method == "OPTIONS" {
         let _ = write_empty_response(&mut stream, 204);
-        return;
+    } else {
+        route_request(&mut stream, &req, shared, cmd_tx);
     }
-    route_request(&mut stream, &req, shared, cmd_tx);
+    close_gracefully(&stream, false);
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn route_request(
@@ -199,21 +210,25 @@ fn handle_chat_completions(
             return;
         }
     };
-    let streaming = chat_req.stream.unwrap_or(false);
     let model = if chat_req.model.is_empty() {
         "offline".to_owned()
     } else {
         chat_req.model.clone()
     };
-    let Some((req_id, rx)) = submit_to_worker(stream, shared, &chat_req, cmd_tx) else {
+    let Some(mut events) = submit_to_worker(stream, shared, &chat_req, cmd_tx) else {
         return;
     };
-    let completion_id = shared.next_id("chatcmpl");
-    let created = shared.created_epoch_secs;
-    if streaming {
-        stream_chat_sse(stream, &rx, cmd_tx, req_id, &completion_id, created, &model);
+    let reply = ChatReply {
+        id: shared.next_id("chatcmpl"),
+        created: now_epoch_secs(),
+        model,
+        usage_chunk: chat_req.wants_usage_chunk(),
+    };
+    if chat_req.stream.unwrap_or(false) {
+        // An error means the client is gone. Dropping the event source frees the lane.
+        let _ = stream_chat_sse(stream, &mut events, &reply);
     } else {
-        collect_chat_json(stream, &rx, cmd_tx, req_id, completion_id, created, model);
+        collect_chat_json(stream, &mut events, reply);
     }
 }
 
@@ -234,7 +249,6 @@ fn handle_responses(
             return;
         }
     };
-    let streaming = resp_req.stream.unwrap_or(false);
     let chat_req = match resp_req.to_chat_request() {
         Ok(converted) => converted,
         Err(err) => {
@@ -242,16 +256,14 @@ fn handle_responses(
             return;
         }
     };
-    let model = chat_req.model.clone();
-    let Some((req_id, rx)) = submit_to_worker(stream, shared, &chat_req, cmd_tx) else {
+    let Some(mut events) = submit_to_worker(stream, shared, &chat_req, cmd_tx) else {
         return;
     };
-    let response_id = shared.next_id("resp");
-    let created = shared.created_epoch_secs;
-    if streaming {
-        stream_responses_sse(stream, &rx, cmd_tx, req_id, &response_id, created, &model);
+    let encoder = ResponsesEncoder::new(shared.next_id("resp"), now_epoch_secs(), chat_req.model);
+    if resp_req.stream.unwrap_or(false) {
+        let _ = stream_responses_sse(stream, &mut events, encoder);
     } else {
-        collect_responses_json(stream, &rx, cmd_tx, req_id, response_id, created, model);
+        collect_responses_json(stream, &mut events, encoder);
     }
 }
 
@@ -260,294 +272,253 @@ fn submit_to_worker(
     shared: &Arc<SharedState>,
     chat_req: &ChatCompletionRequest,
     cmd_tx: &SyncSender<WorkerCommand>,
-) -> Option<(RequestId, Receiver<StreamEvent>)> {
+) -> Option<EventSource> {
     let prepared = match prepare_submit_request(shared, chat_req) {
         Ok(prepared) => prepared,
-        Err((status, message)) => {
-            let _ = write_error_response(stream, status, &message);
+        Err(err) => {
+            let payload = error_payload(err.status, err.code, &err.message);
+            let _ = write_json_response(stream, err.status, &payload);
             return None;
         }
     };
-    let (stream_tx, stream_rx) = mpsc::sync_channel(STREAM_CHANNEL_CAP);
-    if cmd_tx
-        .send(WorkerCommand::Submit {
-            submit: Box::new(prepared.submit),
-            thinking: prepared.thinking,
-            stop_sequences: prepared.stop_sequences,
-            meta: prepared.meta,
-            stream_tx,
-        })
-        .is_err()
-    {
+    let (stream_tx, rx) = mpsc::channel();
+    let submit = WorkerCommand::Submit {
+        prepared: Box::new(prepared),
+        stream_tx,
+    };
+    if cmd_tx.send(submit).is_err() {
         let _ = write_error_response(stream, 503, "hardware worker unavailable");
         return None;
     }
-    match stream_rx.recv() {
-        Ok(StreamEvent::Accepted { request_id }) => Some((request_id, stream_rx)),
+    match rx.recv() {
+        Ok(StreamEvent::Accepted { request_id }) => Some(EventSource {
+            rx,
+            cmd_tx: cmd_tx.clone(),
+            request_id,
+            probe: DisconnectProbe::new(stream),
+            over: false,
+        }),
         Ok(StreamEvent::Error { status, message }) => {
             let _ = write_error_response(stream, status, &message);
             None
         }
-        _ => {
+        Ok(StreamEvent::Delta(_) | StreamEvent::Finished { .. }) => {
             let _ = write_error_response(stream, 500, "unexpected worker response");
+            None
+        }
+        // The worker stopped before it took the request.
+        Err(_) => {
+            let _ = write_error_response(stream, 503, SHUTTING_DOWN);
             None
         }
     }
 }
 
-fn send_abort(cmd_tx: &SyncSender<WorkerCommand>, request_id: RequestId) {
-    let _ = cmd_tx.send(WorkerCommand::Abort { request_id });
+enum Event {
+    Delta(StreamDelta),
+    Finished(FinishReason, Usage),
+    Error(u16, String),
+    ClientGone,
 }
 
-fn start_chat_sse(stream: &mut TcpStream, completion_id: &str, created: u64, model: &str) -> bool {
-    if write_sse_headers(stream).is_err() {
-        return false;
-    }
-    let role_delta = ChatCompletionDelta {
-        role: Some("assistant".to_owned()),
-        ..ChatCompletionDelta::default()
-    };
-    if let Ok(frame) = format_sse_delta(completion_id, created, model, role_delta, None, None) {
-        return write_sse_frame(stream, &frame).is_ok();
-    }
-    true
+/// The events of one running request. Dropping it before the end aborts the request, so that no
+/// way out of a handler can leave a lane occupied.
+struct EventSource {
+    rx: Receiver<StreamEvent>,
+    cmd_tx: SyncSender<WorkerCommand>,
+    request_id: RequestId,
+    probe: DisconnectProbe,
+    over: bool,
 }
 
-fn finish_chat_sse(
-    stream: &mut TcpStream,
-    completion_id: &str,
+impl EventSource {
+    fn next(&mut self, stream: &TcpStream) -> Event {
+        loop {
+            // Checked before every event: a fast request may never leave the queue empty.
+            if self.probe.is_closed(stream) {
+                return Event::ClientGone;
+            }
+            match self
+                .rx
+                .recv_timeout(Duration::from_millis(DISCONNECT_POLL_MS))
+            {
+                Ok(StreamEvent::Delta(delta)) => return Event::Delta(delta),
+                Ok(StreamEvent::Finished {
+                    finish_reason,
+                    prompt_tokens,
+                    completion_tokens,
+                }) => {
+                    self.over = true;
+                    let usage = Usage::new(prompt_tokens, completion_tokens);
+                    return Event::Finished(finish_reason, usage);
+                }
+                Ok(StreamEvent::Error { status, message }) => {
+                    self.over = true;
+                    return Event::Error(status, message);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.over = true;
+                    return Event::Error(500, "the engine dropped the request".to_owned());
+                }
+                Ok(StreamEvent::Accepted { .. }) | Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+impl Drop for EventSource {
+    fn drop(&mut self) {
+        if !self.over {
+            let _ = self.cmd_tx.send(WorkerCommand::Abort {
+                request_id: self.request_id,
+            });
+        }
+    }
+}
+
+struct ChatReply {
+    id: String,
     created: u64,
-    model: &str,
-    finish_reason: FinishReason,
-    usage: Usage,
-) {
-    if let Ok(frame) = format_sse_delta(
-        completion_id,
-        created,
-        model,
-        ChatCompletionDelta::default(),
-        Some(finish_reason),
-        Some(usage),
-    ) {
-        let _ = write_sse_frame(stream, &frame);
+    model: String,
+    usage_chunk: bool,
+}
+
+impl ChatReply {
+    fn chunk(
+        &self,
+        delta: ChatCompletionDelta,
+        finish_reason: Option<FinishReason>,
+        usage: Option<Usage>,
+    ) -> io::Result<String> {
+        format_sse_delta(
+            &self.id,
+            self.created,
+            &self.model,
+            delta,
+            finish_reason,
+            usage,
+        )
+        .map_err(io::Error::other)
     }
-    let _ = write_sse_frame(stream, format_sse_done());
 }
 
 fn stream_chat_sse(
     stream: &mut TcpStream,
-    rx: &Receiver<StreamEvent>,
-    cmd_tx: &SyncSender<WorkerCommand>,
-    req_id: RequestId,
-    completion_id: &str,
-    created: u64,
-    model: &str,
-) {
-    let probe = make_disconnect_probe(stream);
-    if !start_chat_sse(stream, completion_id, created, model) {
-        send_abort(cmd_tx, req_id);
-        return;
-    }
+    events: &mut EventSource,
+    reply: &ChatReply,
+) -> io::Result<()> {
+    write_sse_headers(stream)?;
+    let role = ChatCompletionDelta {
+        role: Some("assistant".to_owned()),
+        ..ChatCompletionDelta::default()
+    };
+    write_sse_frame(stream, &reply.chunk(role, None, None)?)?;
     let mut tool_idx: u32 = 0;
     loop {
-        match rx.recv_timeout(Duration::from_millis(DISCONNECT_POLL_MS)) {
-            Ok(StreamEvent::Delta(delta)) => {
+        match events.next(stream) {
+            Event::Delta(delta) => {
                 let frame = format_sse_from_stream_delta(
-                    completion_id,
-                    created,
-                    model,
+                    &reply.id,
+                    reply.created,
+                    &reply.model,
                     &mut tool_idx,
                     &delta,
-                );
-                if let Ok(f) = frame
-                    && write_sse_frame(stream, &f).is_err()
-                {
-                    send_abort(cmd_tx, req_id);
-                    return;
-                }
+                )
+                .map_err(io::Error::other)?;
+                write_sse_frame(stream, &frame)?;
             }
-            Ok(StreamEvent::Finished {
-                finish_reason,
-                prompt_tokens,
-                completion_tokens,
-            }) => {
-                let usage = Usage::new(prompt_tokens, completion_tokens);
-                finish_chat_sse(stream, completion_id, created, model, finish_reason, usage);
+            Event::Finished(reason, usage) => {
+                let delta = ChatCompletionDelta::default();
+                if reply.usage_chunk {
+                    write_sse_frame(stream, &reply.chunk(delta, Some(reason), None)?)?;
+                    let frame = format_sse_usage(&reply.id, reply.created, &reply.model, usage)
+                        .map_err(io::Error::other)?;
+                    write_sse_frame(stream, &frame)?;
+                } else {
+                    write_sse_frame(stream, &reply.chunk(delta, Some(reason), Some(usage))?)?;
+                }
+                return write_sse_frame(stream, format_sse_done());
+            }
+            Event::Error(status, message) => {
+                // The 200 is already sent. Without this event a failure would look like the end.
+                let payload = error_payload(status, None, &message);
+                write_sse_frame(stream, &format!("data: {payload}\n\n"))?;
+                return write_sse_frame(stream, format_sse_done());
+            }
+            Event::ClientGone => return Ok(()),
+        }
+    }
+}
+
+fn collect_chat_json(stream: &mut TcpStream, events: &mut EventSource, reply: ChatReply) {
+    let mut acc = OutputAccumulator::default();
+    loop {
+        match events.next(stream) {
+            Event::Delta(delta) => acc.push_delta(delta),
+            Event::Finished(reason, usage) => {
+                let output = acc.into_output(reason, usage);
+                let resp =
+                    build_chat_completion_response(reply.id, reply.created, reply.model, output);
+                let _ = write_json_response(stream, 200, &resp);
                 return;
             }
-            Ok(StreamEvent::Error { .. }) | Err(RecvTimeoutError::Disconnected) => {
-                let _ = write_sse_frame(stream, format_sse_done());
+            Event::Error(status, message) => {
+                let _ = write_error_response(stream, status, &message);
                 return;
             }
-            Ok(StreamEvent::Accepted { .. }) => {}
-            Err(RecvTimeoutError::Timeout) => {
-                if probe.as_ref().is_some_and(is_peer_closed) {
-                    send_abort(cmd_tx, req_id);
-                    return;
-                }
-            }
+            Event::ClientGone => return,
         }
     }
-}
-
-fn collect_chat_json(
-    stream: &mut TcpStream,
-    rx: &Receiver<StreamEvent>,
-    cmd_tx: &SyncSender<WorkerCommand>,
-    req_id: RequestId,
-    completion_id: String,
-    created: u64,
-    model: String,
-) {
-    match collect_assistant_output(stream, rx, cmd_tx, req_id) {
-        CollectOutcome::Output(output) => {
-            let resp = build_chat_completion_response(completion_id, created, model, output);
-            let _ = write_json_response(stream, 200, &resp);
-        }
-        CollectOutcome::Error(status, msg) => {
-            let _ = write_error_response(stream, status, &msg);
-        }
-        CollectOutcome::ClientDisconnected => {}
-    }
-}
-
-fn start_responses_sse(
-    stream: &mut TcpStream,
-    response_id: &str,
-    created: u64,
-    model: &str,
-) -> bool {
-    if write_sse_headers(stream).is_err() {
-        return false;
-    }
-    let payload = json!({
-        "type": "response.created",
-        "response": {
-            "id": response_id,
-            "object": "response",
-            "created_at": created,
-            "status": "in_progress",
-            "model": model,
-            "output": [],
-        }
-    });
-    if let Ok(frame) = format_responses_sse_event("response.created", &payload) {
-        return write_sse_frame(stream, &frame).is_ok();
-    }
-    true
-}
-
-fn emit_responses_delta(
-    stream: &mut TcpStream,
-    response_id: &str,
-    output_index: &mut u32,
-    delta: &StreamDelta,
-) -> bool {
-    let item_id = responses_item_id(response_id, *output_index, delta);
-    let idx = if matches!(delta, StreamDelta::ToolCall { .. }) {
-        let cur = *output_index;
-        *output_index = output_index.saturating_add(1);
-        cur
-    } else {
-        *output_index
-    };
-    if let Ok(frames) = format_responses_stream_delta(&item_id, idx, delta) {
-        for frame in frames {
-            if write_sse_frame(stream, &frame).is_err() {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn stream_responses_sse(
     stream: &mut TcpStream,
-    rx: &Receiver<StreamEvent>,
-    cmd_tx: &SyncSender<WorkerCommand>,
-    req_id: RequestId,
-    response_id: &str,
-    created: u64,
-    model: &str,
-) {
-    let probe = make_disconnect_probe(stream);
-    if !start_responses_sse(stream, response_id, created, model) {
-        send_abort(cmd_tx, req_id);
-        return;
-    }
-    let mut acc = OutputAccumulator::default();
-    let mut output_index: u32 = 0;
+    events: &mut EventSource,
+    mut encoder: ResponsesEncoder,
+) -> io::Result<()> {
+    write_sse_headers(stream)?;
+    write_sse_frame(stream, &encoder.start().map_err(io::Error::other)?)?;
     loop {
-        match rx.recv_timeout(Duration::from_millis(DISCONNECT_POLL_MS)) {
-            Ok(StreamEvent::Delta(delta)) => {
-                acc.push_delta(&delta);
-                if !emit_responses_delta(stream, response_id, &mut output_index, &delta) {
-                    send_abort(cmd_tx, req_id);
-                    return;
-                }
+        let frames = match events.next(stream) {
+            Event::Delta(delta) => {
+                let frames = encoder.push(&delta).map_err(io::Error::other)?;
+                write_sse_frame(stream, &frames)?;
+                continue;
             }
-            Ok(StreamEvent::Finished {
-                finish_reason,
-                prompt_tokens,
-                completion_tokens,
-            }) => {
-                let out = acc.into_output(finish_reason, prompt_tokens, completion_tokens);
-                let resp = build_responses_response(
-                    response_id.to_owned(),
-                    created,
-                    model.to_owned(),
-                    out,
-                );
-                if let Ok(frame) = format_responses_completed_event(&resp) {
-                    let _ = write_sse_frame(stream, &frame);
-                }
-                return;
-            }
-            Ok(StreamEvent::Error { .. }) | Err(RecvTimeoutError::Disconnected) => return,
-            Ok(StreamEvent::Accepted { .. }) => {}
-            Err(RecvTimeoutError::Timeout) => {
-                if probe.as_ref().is_some_and(is_peer_closed) {
-                    send_abort(cmd_tx, req_id);
-                    return;
-                }
-            }
-        }
-    }
-}
-
-fn responses_item_id(response_id: &str, index: u32, delta: &StreamDelta) -> String {
-    match delta {
-        StreamDelta::Reasoning(_) => format!("rs_{response_id}"),
-        StreamDelta::Content(_) => format!("msg_{response_id}"),
-        StreamDelta::ToolCall { .. } => format!("fc_{response_id}_{index}"),
+            Event::Finished(reason, usage) => encoder.finish(reason, &usage).map(|(f, _)| f),
+            Event::Error(_, message) => encoder.fail(&message),
+            Event::ClientGone => return Ok(()),
+        };
+        return write_sse_frame(stream, &frames.map_err(io::Error::other)?);
     }
 }
 
 fn collect_responses_json(
     stream: &mut TcpStream,
-    rx: &Receiver<StreamEvent>,
-    cmd_tx: &SyncSender<WorkerCommand>,
-    req_id: RequestId,
-    response_id: String,
-    created: u64,
-    model: String,
+    events: &mut EventSource,
+    mut encoder: ResponsesEncoder,
 ) {
-    match collect_assistant_output(stream, rx, cmd_tx, req_id) {
-        CollectOutcome::Output(output) => {
-            let resp = build_responses_response(response_id, created, model, output);
-            let _ = write_json_response(stream, 200, &resp);
+    let result = loop {
+        match events.next(stream) {
+            Event::Delta(delta) => {
+                if let Err(err) = encoder.push(&delta) {
+                    break Err((500, err.to_string()));
+                }
+            }
+            Event::Finished(reason, usage) => {
+                break encoder
+                    .finish(reason, &usage)
+                    .map(|(_, response)| response)
+                    .map_err(|err| (500, err.to_string()));
+            }
+            Event::Error(status, message) => break Err((status, message)),
+            Event::ClientGone => return,
         }
-        CollectOutcome::Error(status, msg) => {
-            let _ = write_error_response(stream, status, &msg);
-        }
-        CollectOutcome::ClientDisconnected => {}
-    }
-}
-
-enum CollectOutcome {
-    Output(AssistantOutput),
-    Error(u16, String),
-    ClientDisconnected,
+    };
+    let _ = match result {
+        Ok(response) => write_json_response(stream, 200, &response),
+        Err((status, message)) => write_error_response(stream, status, &message),
+    };
 }
 
 #[derive(Default)]
@@ -558,33 +529,28 @@ struct OutputAccumulator {
 }
 
 impl OutputAccumulator {
-    fn push_delta(&mut self, delta: &StreamDelta) {
+    fn push_delta(&mut self, delta: StreamDelta) {
         match delta {
-            StreamDelta::Reasoning(text) => self.reasoning.push_str(text),
-            StreamDelta::Content(text) => self.content.push_str(text),
+            StreamDelta::Reasoning(text) => self.reasoning.push_str(&text),
+            StreamDelta::Content(text) => self.content.push_str(&text),
             StreamDelta::ToolCall {
                 id,
                 name,
                 arguments_json,
             } => {
                 self.tool_calls.push(AssistantToolCall {
-                    id: id.clone(),
+                    id,
                     call_type: "function".to_owned(),
                     function: FunctionCallPayload {
-                        name: name.clone(),
-                        arguments: arguments_json.clone(),
+                        name,
+                        arguments: arguments_json,
                     },
                 });
             }
         }
     }
 
-    fn into_output(
-        self,
-        finish_reason: FinishReason,
-        prompt_tokens: u32,
-        completion_tokens: u32,
-    ) -> AssistantOutput {
+    fn into_output(self, finish_reason: FinishReason, usage: Usage) -> AssistantOutput {
         let reasoning_content = if self.reasoning.is_empty() {
             None
         } else {
@@ -600,46 +566,7 @@ impl OutputAccumulator {
             content,
             tool_calls: self.tool_calls,
             finish_reason,
-            usage: Usage::new(prompt_tokens, completion_tokens),
-        }
-    }
-}
-
-fn collect_assistant_output(
-    stream: &TcpStream,
-    rx: &Receiver<StreamEvent>,
-    cmd_tx: &SyncSender<WorkerCommand>,
-    req_id: RequestId,
-) -> CollectOutcome {
-    let probe = make_disconnect_probe(stream);
-    let mut acc = OutputAccumulator::default();
-    loop {
-        match rx.recv_timeout(Duration::from_millis(DISCONNECT_POLL_MS)) {
-            Ok(StreamEvent::Delta(delta)) => acc.push_delta(&delta),
-            Ok(StreamEvent::Finished {
-                finish_reason,
-                prompt_tokens,
-                completion_tokens,
-            }) => {
-                return CollectOutcome::Output(acc.into_output(
-                    finish_reason,
-                    prompt_tokens,
-                    completion_tokens,
-                ));
-            }
-            Ok(StreamEvent::Error { status, message }) => {
-                return CollectOutcome::Error(status, message);
-            }
-            Ok(StreamEvent::Accepted { .. }) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                return CollectOutcome::Error(500, "worker stream closed unexpectedly".to_owned());
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if probe.as_ref().is_some_and(is_peer_closed) {
-                    send_abort(cmd_tx, req_id);
-                    return CollectOutcome::ClientDisconnected;
-                }
-            }
+            usage,
         }
     }
 }

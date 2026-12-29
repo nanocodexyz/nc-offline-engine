@@ -103,7 +103,15 @@ fn run() -> Result<(), String> {
     let manifest_dir = PathBuf::from(
         env::var("CARGO_MANIFEST_DIR").map_err(|_| "missing CARGO_MANIFEST_DIR".to_owned())?,
     );
-    let use_stub = env::var("NC_OFFLINE_STUB_HAL").as_deref() == Ok("1");
+    // Metal exists only on macOS, so every other target can only link the stub. Defaulting to it
+    // lets a plain "cargo test" run the protocol suite on Linux.
+    let requested = env::var("NC_OFFLINE_STUB_HAL").ok();
+    let is_macos = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    let use_stub = requested.as_deref().map_or(!is_macos, |value| value == "1");
+    if use_stub && requested.is_none() {
+        emit("cargo:warning=no Metal on this target: linking the stub HAL, not a real engine")
+            .map_err(|e| e.to_string())?;
+    }
     if use_stub {
         build_stub_hal(&manifest_dir)
     } else {

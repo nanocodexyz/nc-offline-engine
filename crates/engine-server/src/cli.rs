@@ -305,7 +305,7 @@ fn usage_text() -> String {
         "  --max-concurrent <u32>        (default 8, <= 8)",
         "  --max-kv-pages <u32>          (default 2048)",
         "  --idle-release-secs <u64>     (default 300; 0 disables)",
-        "  --ane <on|off>                (default on)",
+        "  --ane <on|off>                (default off)",
         "  --dflash <on|off>             (default on)",
         "  --metal-budget-gb <u64>       (default 22)",
     ];

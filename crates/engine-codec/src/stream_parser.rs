@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
-
 use serde_json::Value;
+
+use crate::tool_args::{OrderedArgs, ToolSchemas};
 
 const OPEN_THINK: &str = "<think>";
 const CLOSE_THINK: &str = "</think>";
@@ -35,6 +35,7 @@ pub struct StreamParser {
     pending: String,
     tool_call_counter: u32,
     id_prefix: String,
+    schemas: ToolSchemas,
 }
 
 impl StreamParser {
@@ -43,6 +44,10 @@ impl StreamParser {
     }
 
     pub fn with_id_prefix(thinking_enabled: bool, id_prefix: String) -> Self {
+        Self::with_tools(thinking_enabled, id_prefix, ToolSchemas::default())
+    }
+
+    pub fn with_tools(thinking_enabled: bool, id_prefix: String, schemas: ToolSchemas) -> Self {
         assert!(!id_prefix.is_empty());
         let state = if thinking_enabled {
             ParserState::Thinking
@@ -54,6 +59,7 @@ impl StreamParser {
             pending: String::new(),
             tool_call_counter: 0,
             id_prefix,
+            schemas,
         };
         assert!(parser.pending.is_empty());
         assert_eq!(parser.tool_call_counter, 0);
@@ -100,7 +106,9 @@ impl StreamParser {
         deltas
     }
 
-    pub fn finish(&mut self) -> Vec<StreamDelta> {
+    /// Flushes what is left. With "truncated" (the token limit was hit) an unclosed tool call is
+    /// returned as text: its arguments may be cut off, so it must not be run.
+    pub fn finish_with(&mut self, truncated: bool) -> Vec<StreamDelta> {
         let mut deltas = Vec::new();
         if self.pending.is_empty() {
             assert!(deltas.is_empty());
@@ -115,7 +123,12 @@ impl StreamParser {
                 deltas.push(StreamDelta::Content(leftover));
             }
             ParserState::ToolCall => {
-                if let Some((name, arguments_json)) = parse_tool_call_body(&leftover) {
+                let parsed = if truncated {
+                    None
+                } else {
+                    parse_tool_call(&leftover, &self.schemas)
+                };
+                if let Some((name, arguments_json)) = parsed {
                     let id = self.next_tool_call_id();
                     deltas.push(StreamDelta::ToolCall {
                         id,
@@ -131,6 +144,10 @@ impl StreamParser {
         assert!(self.pending.is_empty());
         assert!(!deltas.is_empty());
         deltas
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamDelta> {
+        self.finish_with(false)
     }
 
     fn next_tool_call_id(&mut self) -> String {
@@ -202,7 +219,7 @@ impl StreamParser {
         };
         let raw_body = self.pending[..pos].to_owned();
         self.pending.drain(..pos + CLOSE_TOOL_CALL.len());
-        if let Some((name, arguments_json)) = parse_tool_call_body(&raw_body) {
+        if let Some((name, arguments_json)) = parse_tool_call(&raw_body, &self.schemas) {
             let id = self.next_tool_call_id();
             deltas.push(StreamDelta::ToolCall {
                 id,
@@ -242,7 +259,7 @@ fn earliest_content_tag(
     result
 }
 
-fn suffix_prefix_overlap(haystack: &str, needle: &str) -> usize {
+pub(crate) fn suffix_prefix_overlap(haystack: &str, needle: &str) -> usize {
     assert!(!needle.is_empty());
     let hay = haystack.as_bytes();
     let ndl = needle.as_bytes();
@@ -259,11 +276,15 @@ fn suffix_prefix_overlap(haystack: &str, needle: &str) -> usize {
 }
 
 pub fn parse_tool_call_body(body: &str) -> Option<(String, String)> {
+    parse_tool_call(body, &ToolSchemas::default())
+}
+
+fn parse_tool_call(body: &str, schemas: &ToolSchemas) -> Option<(String, String)> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(parsed) = parse_xml_tool_call(trimmed) {
+    if let Some(parsed) = parse_xml_tool_call(trimmed, schemas) {
         assert!(!parsed.0.is_empty());
         assert!(!parsed.1.is_empty());
         return Some(parsed);
@@ -271,7 +292,7 @@ pub fn parse_tool_call_body(body: &str) -> Option<(String, String)> {
     parse_json_fallback_tool_call(trimmed)
 }
 
-fn parse_xml_tool_call(trimmed: &str) -> Option<(String, String)> {
+fn parse_xml_tool_call(trimmed: &str, schemas: &ToolSchemas) -> Option<(String, String)> {
     assert!(!trimmed.is_empty());
     let fn_start = trimmed.find(OPEN_FUNCTION)?;
     let after_open = &trimmed[fn_start + OPEN_FUNCTION.len()..];
@@ -286,15 +307,15 @@ fn parse_xml_tool_call(trimmed: &str) -> Option<(String, String)> {
         None => after_header,
     };
 
-    let args = parse_xml_parameters(param_region);
-    let arguments_json = serde_json::to_string(&args).ok()?;
+    let args = parse_xml_parameters(param_region, &name, schemas);
+    let arguments_json = args.to_json().ok()?;
     assert!(!name.is_empty());
     assert!(arguments_json.starts_with('{'));
     Some((name, arguments_json))
 }
 
-fn parse_xml_parameters(region: &str) -> BTreeMap<String, Value> {
-    let mut args = BTreeMap::new();
+fn parse_xml_parameters(region: &str, tool: &str, schemas: &ToolSchemas) -> OrderedArgs {
+    let mut args = OrderedArgs::default();
     let mut rest = region;
 
     while let Some(param_start) = rest.find(OPEN_PARAMETER) {
@@ -308,14 +329,15 @@ fn parse_xml_parameters(region: &str) -> BTreeMap<String, Value> {
             break;
         };
         let raw_val = strip_single_boundary_newlines(&val_start[..val_end]);
-        if !key.is_empty() {
-            args.insert(key, convert_parameter_value(raw_val));
+        if !key.is_empty()
+            && let Some(value) = schemas.convert(tool, &key, raw_val)
+        {
+            args.insert(key, value);
         }
         rest = &val_start[val_end + CLOSE_PARAMETER.len()..];
     }
 
     assert!(rest.len() <= region.len());
-    assert!(args.len() <= region.len());
     args
 }
 
@@ -333,30 +355,6 @@ fn strip_single_boundary_newlines(raw: &str) -> &str {
     without_both
 }
 
-fn convert_parameter_value(raw: &str) -> Value {
-    let trimmed = raw.trim();
-    if !trimmed.is_empty()
-        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
-    {
-        match parsed {
-            Value::Number(_)
-            | Value::Bool(_)
-            | Value::Null
-            | Value::Object(_)
-            | Value::Array(_) => {
-                assert!(!matches!(parsed, Value::String(_)));
-                assert!(!trimmed.is_empty());
-                return parsed;
-            }
-            Value::String(_) => {}
-        }
-    }
-    let val = Value::String(raw.to_owned());
-    assert!(val.is_string());
-    assert_eq!(val.as_str(), Some(raw));
-    val
-}
-
 fn parse_json_fallback_tool_call(trimmed: &str) -> Option<(String, String)> {
     assert!(!trimmed.is_empty());
     let obj = serde_json::from_str::<Value>(trimmed).ok()?;
@@ -369,9 +367,15 @@ fn parse_json_fallback_tool_call(trimmed: &str) -> Option<(String, String)> {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    // Arguments must be an object. Anything else would be refused when the client sends the call
+    // back as history, which would break the conversation for good.
     let arguments_json = match args_val {
-        Value::String(s) => s,
-        other => serde_json::to_string(&other).ok()?,
+        Value::String(s) => serde_json::from_str::<Value>(&s)
+            .ok()?
+            .is_object()
+            .then_some(s)?,
+        Value::Null => "{}".to_owned(),
+        other => other.is_object().then(|| other.to_string())?,
     };
     assert!(!name.is_empty());
     Some((name, arguments_json))

@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use engine_codec::chat_template::{
@@ -13,8 +13,10 @@ use engine_codec::chat_template::{
 };
 use engine_codec::gguf_vocab::{GgufVocab, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
 use engine_codec::openai::{ChatCompletionRequest, FinishReason as CodecFinishReason};
+use engine_codec::stop::StopMatcher;
 use engine_codec::stream_parser::{StreamDelta, StreamParser};
 use engine_codec::tokenizer::{StreamingDecoder, Tokenizer, build_gpt2_tables};
+use engine_codec::tool_args::ToolSchemas;
 use engine_core::CanaryFlags;
 use engine_core::ane_policy::AnePolicyConfig;
 use engine_core::scheduler::{
@@ -38,8 +40,6 @@ use crate::hal_ffi::{
 const IDLE_POLL_MS: u64 = 25;
 const PREFILL_CHUNK_TOKENS: u32 = 1024;
 const DEFAULT_ANE_MIN_TOKENS: u32 = 64;
-const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
-const STREAM_SEND_MAX_RETRIES: u32 = 100;
 const MIN_SSD_PREFIX_PAGES: u32 = MIN_SSD_PREFIX_TOKENS / KV_PAGE_TOKENS;
 const SSD_PREFIX_MAX_FILES: usize = 20;
 
@@ -50,6 +50,8 @@ pub(crate) struct SharedState {
     pub dflash_ready: AtomicBool,
     pub context_window: AtomicU32,
     pub request_seq: AtomicU64,
+    /// Requests whose response has not been written completely.
+    pub open_requests: Arc<AtomicU32>,
     pub tokenizer: OnceLock<Arc<Tokenizer>>,
     pub stop_tokens: OnceLock<Vec<u32>>,
     pub started_at: Instant,
@@ -68,6 +70,7 @@ impl SharedState {
             dflash_ready: AtomicBool::new(false),
             context_window: AtomicU32::new(initial_context_window),
             request_seq: AtomicU64::new(1),
+            open_requests: Arc::new(AtomicU32::new(0)),
             tokenizer: OnceLock::new(),
             stop_tokens: OnceLock::new(),
             started_at: Instant::now(),
@@ -103,9 +106,28 @@ pub(crate) struct RequestTraceMeta {
     pub max_tokens: u32,
 }
 
+/// Why a request was refused, in the terms of the API error object.
+#[derive(Debug, Clone)]
+pub(crate) struct RequestError {
+    pub status: u16,
+    pub code: Option<&'static str>,
+    pub message: String,
+}
+
+impl RequestError {
+    fn new(status: u16, message: &(impl ToString + ?Sized)) -> Self {
+        Self {
+            status,
+            code: None,
+            message: message.to_string(),
+        }
+    }
+}
+
 pub(crate) struct PreparedSubmit {
     pub submit: SubmitRequest,
     pub thinking: bool,
+    pub tool_schemas: ToolSchemas,
     pub stop_sequences: Vec<String>,
     pub meta: RequestTraceMeta,
 }
@@ -113,42 +135,52 @@ pub(crate) struct PreparedSubmit {
 pub(crate) fn prepare_submit_request(
     shared: &SharedState,
     req: &ChatCompletionRequest,
-) -> Result<PreparedSubmit, (u16, String)> {
+) -> Result<PreparedSubmit, RequestError> {
     let tok_start = Instant::now();
     let Some(tokenizer) = shared.tokenizer() else {
-        return Err((503, "model is still loading".to_owned()));
+        return Err(RequestError::new(503, "model is still loading"));
     };
+    req.validate().map_err(|e| RequestError::new(400, &e))?;
     let context_window = shared.context_window.load(Ordering::Acquire);
     let effort = ReasoningEffort::resolve(req.reasoning_effort.as_deref(), req.enable_thinking)
-        .map_err(|e| (400, e.to_string()))?;
-    let tools = req.tools.as_deref().unwrap_or(&[]);
+        .map_err(|e| RequestError::new(400, &e))?;
+    let tools = req.offered_tools();
     let opts = TemplateOptions {
         reasoning_effort: effort,
         add_generation_prompt: true,
         preserve_thinking: true,
     };
     let encoded = encode_chat_prompt_with_hints(&tokenizer, &req.messages, tools, opts)
-        .map_err(|e| (400, e.to_string()))?;
+        .map_err(|e| RequestError::new(400, &e))?;
     let tokenize_ms = u64::try_from(tok_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let prompt_tokens = encoded.tokens;
     let prefix_hints = encoded.checkpoint_hints;
     let prompt_len = u32::try_from(prompt_tokens.len()).unwrap_or(u32::MAX);
     if prompt_len == 0 {
-        return Err((400, "encoded prompt must not be empty".to_owned()));
+        return Err(RequestError::new(400, "encoded prompt must not be empty"));
     }
     if prompt_len >= context_window {
-        return Err((
-            400,
-            format!("prompt length {prompt_len} exceeds context window {context_window}"),
-        ));
+        // Clients compact their history and retry when they see this code.
+        return Err(RequestError {
+            status: 400,
+            code: Some("context_length_exceeded"),
+            message: format!(
+                "the prompt has {prompt_len} tokens, which exceeds the context window of \
+                 {context_window} tokens"
+            ),
+        });
     }
     let max_allowed = context_window.saturating_sub(prompt_len).max(1);
+    // Like OpenAI, no limit means the rest of the context window. A hidden lower cap would cut long
+    // replies, and tool calls that write whole files, in the middle.
     let max_tokens = req
         .effective_max_tokens()
-        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+        .unwrap_or(max_allowed)
         .clamp(1, max_allowed);
     let sampling = build_sampling_params(req);
-    sampling.validate().map_err(|e| (400, e.to_string()))?;
+    sampling
+        .validate()
+        .map_err(|e| RequestError::new(400, &e))?;
     let mut stop_tokens = shared.stop_tokens();
     if stop_tokens.is_empty() {
         stop_tokens.push(tokenizer.eos_token_id());
@@ -171,6 +203,7 @@ pub(crate) fn prepare_submit_request(
     Ok(PreparedSubmit {
         submit,
         thinking: effort.is_thinking_enabled(),
+        tool_schemas: ToolSchemas::new(tools),
         stop_sequences: req.stop_sequences(),
         meta,
     })
@@ -199,11 +232,10 @@ pub(crate) struct StatusSnapshot {
 
 pub(crate) enum WorkerCommand {
     Submit {
-        submit: Box<SubmitRequest>,
-        thinking: bool,
-        stop_sequences: Vec<String>,
-        meta: RequestTraceMeta,
-        stream_tx: SyncSender<StreamEvent>,
+        prepared: Box<PreparedSubmit>,
+        // Unbounded on purpose: the worker serves every lane, so it must never wait for one slow
+        // reader. A request can buffer at most its own max_tokens deltas.
+        stream_tx: Sender<StreamEvent>,
     },
     Abort {
         request_id: RequestId,
@@ -305,14 +337,13 @@ struct RequestTrace {
 }
 
 struct ActiveStream {
-    tx: SyncSender<StreamEvent>,
+    tx: Sender<StreamEvent>,
     decoder: StreamingDecoder,
     parser: StreamParser,
     prompt_tokens: u32,
     completion_tokens: u32,
     emitted_tool_calls: bool,
-    stop_sequences: Vec<String>,
-    content_tail: String,
+    stop: StopMatcher,
     trace: RequestTrace,
 }
 
@@ -482,6 +513,13 @@ impl HardwareWorker {
                 SchedulerAction::RunDecodeBatch(batch) => self.handle_decode_batch(&batch),
             }
         }
+        // Shutting down. Say so now: releasing the model takes a while.
+        for stream in std::mem::take(&mut self.active).into_values() {
+            let _ = stream.tx.send(StreamEvent::Error {
+                status: 503,
+                message: "the server is shutting down".to_owned(),
+            });
+        }
     }
 
     fn drain_commands(&mut self, cmd_rx: &Receiver<WorkerCommand>) -> bool {
@@ -504,13 +542,10 @@ impl HardwareWorker {
     fn dispatch_command(&mut self, cmd: WorkerCommand) -> bool {
         match cmd {
             WorkerCommand::Submit {
-                submit,
-                thinking,
-                stop_sequences,
-                meta,
+                prepared,
                 stream_tx,
             } => {
-                self.handle_submit(*submit, thinking, stop_sequences, meta, stream_tx);
+                self.handle_submit(*prepared, stream_tx);
                 false
             }
             WorkerCommand::Abort { request_id } => {
@@ -526,14 +561,14 @@ impl HardwareWorker {
         }
     }
 
-    fn handle_submit(
-        &mut self,
-        submit: SubmitRequest,
-        thinking: bool,
-        stop_sequences: Vec<String>,
-        meta: RequestTraceMeta,
-        tx: SyncSender<StreamEvent>,
-    ) {
+    fn handle_submit(&mut self, prepared: PreparedSubmit, tx: Sender<StreamEvent>) {
+        let PreparedSubmit {
+            submit,
+            thinking,
+            tool_schemas,
+            stop_sequences,
+            meta,
+        } = prepared;
         let submitted_at = Instant::now();
         let prompt_len = u32::try_from(submit.prompt_tokens.len()).unwrap_or(u32::MAX);
         let hints = submit.prefix_hints.clone();
@@ -551,14 +586,17 @@ impl HardwareWorker {
         let req_id = match self.scheduler.submit_request(submit, now) {
             Ok(id) => id,
             Err(err) => {
-                let _ = tx.try_send(StreamEvent::Error {
+                let _ = tx.send(StreamEvent::Error {
                     status: 503,
                     message: err.to_string(),
                 });
                 return;
             }
         };
-        if !send_stream_event(&tx, StreamEvent::Accepted { request_id: req_id }) {
+        if tx
+            .send(StreamEvent::Accepted { request_id: req_id })
+            .is_err()
+        {
             self.handle_abort(req_id);
             return;
         }
@@ -596,15 +634,15 @@ impl HardwareWorker {
         let stream = ActiveStream {
             tx,
             decoder: StreamingDecoder::new(false),
-            parser: StreamParser::with_id_prefix(
+            parser: StreamParser::with_tools(
                 thinking,
                 format!("call_{}_{}", self.shared.created_epoch_secs, req_id.0),
+                tool_schemas,
             ),
             prompt_tokens: prompt_len,
             completion_tokens: 0,
             emitted_tool_calls: false,
-            stop_sequences,
-            content_tail: String::new(),
+            stop: StopMatcher::new(stop_sequences),
             trace,
         };
         let _ = self.active.insert(req_id, stream);
@@ -793,7 +831,14 @@ impl HardwareWorker {
         };
         let now = self.now_ms();
         let pf_t0 = Instant::now();
-        match self.hal.prefill(&args) {
+        // The HAL carries recurrent state per slot and never clears it by itself. Without a reset,
+        // a prompt that starts from scratch would continue from the slot's previous request.
+        let ready = if plan.start_pos == 0 {
+            self.hal.reset_slot(plan.slot_id.0)
+        } else {
+            Ok(())
+        };
+        match ready.and_then(|()| self.hal.prefill(&args)) {
             Ok(out) => {
                 let pf_ms = u64::try_from(pf_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
                 if let Some(stream) = self.active.get_mut(&plan.request_id) {
@@ -1021,14 +1066,11 @@ impl HardwareWorker {
             } else {
                 CodecFinishReason::Stop
             };
-            let _ = send_stream_event(
-                &stream.tx,
-                StreamEvent::Finished {
-                    finish_reason: reason,
-                    prompt_tokens: stream.prompt_tokens,
-                    completion_tokens: stream.completion_tokens,
-                },
-            );
+            let _ = stream.tx.send(StreamEvent::Finished {
+                finish_reason: reason,
+                prompt_tokens: stream.prompt_tokens,
+                completion_tokens: stream.completion_tokens,
+            });
             self.record_and_log_trace(request_id, &stream, stream.completion_tokens, "early_stop");
         }
         let now = self.now_ms();
@@ -1046,17 +1088,19 @@ impl HardwareWorker {
         let Some(mut stream) = self.active.remove(&request_id) else {
             return;
         };
+        let truncated = core_reason == CoreFinishReason::Length;
         let tail_text = stream.decoder.finish();
-        if !tail_text.is_empty() {
-            let deltas = stream.parser.push(&tail_text);
-            let _ = deliver_deltas(&mut stream, &deltas);
+        let mut deltas = stream.parser.push(&tail_text);
+        deltas.extend(stream.parser.finish_with(truncated));
+        let (_, hit_stop_seq) = deliver_deltas(&mut stream, &deltas);
+        if !hit_stop_seq {
+            let held = stream.stop.finish();
+            let _ = send_content(&stream.tx, held);
         }
-        let final_deltas = stream.parser.finish();
-        let _ = deliver_deltas(&mut stream, &final_deltas);
 
         let finish_reason = match core_reason {
-            CoreFinishReason::Length => CodecFinishReason::Length,
-            CoreFinishReason::Stop | CoreFinishReason::Aborted => {
+            CoreFinishReason::Length if !hit_stop_seq => CodecFinishReason::Length,
+            CoreFinishReason::Length | CoreFinishReason::Stop | CoreFinishReason::Aborted => {
                 if stream.emitted_tool_calls {
                     CodecFinishReason::ToolCalls
                 } else {
@@ -1064,14 +1108,11 @@ impl HardwareWorker {
                 }
             }
         };
-        let _ = send_stream_event(
-            &stream.tx,
-            StreamEvent::Finished {
-                finish_reason,
-                prompt_tokens: stream.prompt_tokens,
-                completion_tokens: generated_tokens,
-            },
-        );
+        let _ = stream.tx.send(StreamEvent::Finished {
+            finish_reason,
+            prompt_tokens: stream.prompt_tokens,
+            completion_tokens: generated_tokens,
+        });
         let label = match finish_reason {
             CodecFinishReason::ToolCalls => "tool_calls",
             CodecFinishReason::Length => "length",
@@ -1098,7 +1139,7 @@ impl HardwareWorker {
 
     fn fail_request(&mut self, request_id: RequestId, message: String) {
         if let Some(stream) = self.active.remove(&request_id) {
-            let _ = stream.tx.try_send(StreamEvent::Error {
+            let _ = stream.tx.send(StreamEvent::Error {
                 status: 500,
                 message,
             });
@@ -1165,80 +1206,68 @@ fn deliver_deltas(stream: &mut ActiveStream, deltas: &[StreamDelta]) -> (bool, b
                 stream.trace.tool_calls = stream.trace.tool_calls.saturating_add(1);
             }
         }
-        if !stream.stop_sequences.is_empty()
-            && let StreamDelta::Content(text) = delta
-        {
-            stream.content_tail.push_str(text);
-            if let Some(cut) = find_stop_cut(&stream.content_tail, &stream.stop_sequences) {
-                let prefix_len = cut.saturating_sub(stream.content_tail.len() - text.len());
-                if prefix_len > 0 && prefix_len <= text.len() {
-                    let piece = text[..prefix_len].to_owned();
-                    let _ = send_stream_event(
-                        &stream.tx,
-                        StreamEvent::Delta(StreamDelta::Content(piece)),
-                    );
+        let sent = match delta {
+            StreamDelta::Content(text) => {
+                let (piece, hit_stop_seq) = stream.stop.push(text);
+                let sent = send_content(&stream.tx, piece);
+                if hit_stop_seq {
+                    return (false, true);
                 }
-                return (false, true);
+                sent
             }
-            if stream.content_tail.len() > 256 {
-                let keep = stream.content_tail.len() - 128;
-                if stream.content_tail.is_char_boundary(keep) {
-                    stream.content_tail.drain(..keep);
-                }
+            StreamDelta::Reasoning(_) | StreamDelta::ToolCall { .. } => {
+                // Content ended here, so what was held back is no stop sequence.
+                let held = stream.stop.finish();
+                send_content(&stream.tx, held)
+                    && stream.tx.send(StreamEvent::Delta(delta.clone())).is_ok()
             }
-        }
-        if !send_stream_event(&stream.tx, StreamEvent::Delta(delta.clone())) {
+        };
+        if !sent {
             return (true, false);
         }
     }
     (false, false)
 }
 
-fn find_stop_cut(text: &str, stops: &[String]) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for stop in stops {
-        if !stop.is_empty()
-            && let Some(pos) = text.find(stop.as_str())
-        {
-            best = Some(best.map_or(pos, |cur| cur.min(pos)));
-        }
-    }
-    best
+fn send_content(tx: &Sender<StreamEvent>, text: String) -> bool {
+    text.is_empty()
+        || tx
+            .send(StreamEvent::Delta(StreamDelta::Content(text)))
+            .is_ok()
 }
 
-fn send_stream_event(tx: &SyncSender<StreamEvent>, mut event: StreamEvent) -> bool {
-    for _ in 0..STREAM_SEND_MAX_RETRIES {
-        match tx.try_send(event) {
-            Ok(()) => return true,
-            Err(TrySendError::Disconnected(_)) => return false,
-            Err(TrySendError::Full(returned)) => {
-                if shutdown_requested() {
-                    return false;
-                }
-                event = returned;
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
-    }
-    false
-}
-
+/// Expects a validated request. Greedy unless the client asks for sampling, while the default in
+/// the original API is temperature 1. See the README.
 fn build_sampling_params(req: &ChatCompletionRequest) -> SamplingParams {
-    let temperature = req
-        .temperature
-        .filter(|t| t.is_finite() && *t >= 0.0)
-        .unwrap_or(0.0);
-    let top_p = req
-        .top_p
-        .filter(|p| p.is_finite() && *p > 0.0 && *p <= 1.0)
-        .unwrap_or(1.0);
-    let top_k = req.top_k.unwrap_or(40);
+    let top_p = req.top_p.unwrap_or(1.0);
+    let temperature = req.temperature.unwrap_or(0.0);
+    let (temperature, top_p) = if top_p > 0.0 {
+        (temperature, top_p)
+    } else {
+        // An empty nucleus still keeps the best token, which is greedy decoding.
+        (0.0, 1.0)
+    };
     SamplingParams {
         temperature,
-        top_k,
+        top_k: req.top_k.unwrap_or(40),
         top_p,
-        seed: 0,
+        seed: sampling_seed(req.seed),
     }
+}
+
+/// The same seed always gives the same value; without one every request gets its own.
+///
+/// The HAL adds the token position to the seed. Mixing first keeps seeds 1 and 2 from producing
+/// the same random numbers, one position apart.
+fn sampling_seed(seed: Option<i64>) -> u64 {
+    let raw = seed.map_or_else(
+        || RandomState::new().build_hasher().finish(),
+        i64::cast_unsigned,
+    );
+    let mut z = raw.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 fn build_engine_config(

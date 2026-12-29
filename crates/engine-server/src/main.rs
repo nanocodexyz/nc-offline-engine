@@ -10,25 +10,43 @@ mod worker;
 
 use std::env;
 use std::io::{ErrorKind, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use engine_core::types::KV_PAGE_TOKENS;
 
 use crate::cli::{ParseOutcome, ServerConfig, parse_args};
 use crate::hal_ffi::{install_signal_handlers, shutdown_requested};
 use crate::handlers::handle_connection;
-use crate::http::write_error_response;
+use crate::http::{close_gracefully, write_error_response};
 use crate::worker::{SharedState, WorkerCommand, run_worker_thread};
 
 const CMD_CHANNEL_CAP: usize = 256;
 const MAX_ACTIVE_CONNS: u32 = 128;
 const ACCEPT_POLL_MS: u64 = 10;
+const REJECT_QUEUE_CAP: usize = 64;
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(2);
+
+/// Counts one unit until dropped, also when its thread panics.
+pub(crate) struct CountGuard(Arc<AtomicU32>);
+
+impl CountGuard {
+    pub(crate) fn new(counter: &Arc<AtomicU32>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 fn log_stderr(msg: &str) {
     let mut err = std::io::stderr().lock();
@@ -68,50 +86,75 @@ fn run_server(cfg: ServerConfig) -> Result<(), String> {
         })
         .map_err(|e| format!("failed to spawn worker thread: {e}"))?;
 
+    // Log the address the kernel gave us: with --port 0 it differs from the configured one.
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read listener address: {e}"))?;
     log_stderr(&format!(
-        "nc-offline-server listening on http://{bind_addr}"
+        "nc-offline-server listening on http://{local_addr}"
     ));
-    accept_loop(&listener, &shared, &cmd_tx);
+    accept_loop(&listener, &shared, &cmd_tx, &worker_handle);
 
     let _ = cmd_tx.send(WorkerCommand::Shutdown);
-    let _ = worker_handle.join();
+    let worker_result = worker_handle.join();
 
+    // The worker has told every request that it is over. Let the handlers pass that on.
+    let start = Instant::now();
+    while shared.open_requests.load(Ordering::Acquire) > 0 && start.elapsed() < SHUTDOWN_DRAIN {
+        thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));
+    }
+
+    if worker_result.is_err() {
+        return Err("hardware worker panicked".to_owned());
+    }
     if shared.load_failed.load(Ordering::Acquire) {
         return Err("hardware worker failed during initialization".to_owned());
     }
     Ok(())
 }
 
+/// Answers connections over the limit. One thread is enough, and it keeps the accept loop from
+/// waiting for a client that is slow to take its refusal.
+fn spawn_rejecter() -> mpsc::SyncSender<TcpStream> {
+    let (tx, rx) = mpsc::sync_channel::<TcpStream>(REJECT_QUEUE_CAP);
+    let _ = thread::Builder::new()
+        .name("http-reject".to_owned())
+        .spawn(move || {
+            for mut stream in rx {
+                let _ = write_error_response(&mut stream, 503, "too many open connections");
+                close_gracefully(&stream, true);
+            }
+        });
+    tx
+}
+
 fn accept_loop(
     listener: &TcpListener,
     shared: &Arc<SharedState>,
     cmd_tx: &mpsc::SyncSender<WorkerCommand>,
+    worker: &thread::JoinHandle<()>,
 ) {
     let active_conns = Arc::new(AtomicU32::new(0));
-    while !shutdown_requested() && !shared.load_failed.load(Ordering::Acquire) {
+    let rejecter = spawn_rejecter();
+    // Without its worker the server can only return errors. Exit, so that a supervisor restarts it.
+    while !shutdown_requested() && !worker.is_finished() {
         match listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
-                let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-                if prev >= MAX_ACTIVE_CONNS {
-                    active_conns.fetch_sub(1, Ordering::AcqRel);
-                    let _ = write_error_response(&mut stream, 503, "too many open connections");
+                if active_conns.load(Ordering::Acquire) >= MAX_ACTIVE_CONNS {
+                    let _ = rejecter.try_send(stream);
                     continue;
                 }
+                let guard = CountGuard::new(&active_conns);
                 let conn_shared = Arc::clone(shared);
                 let conn_tx = cmd_tx.clone();
-                let conn_counter = Arc::clone(&active_conns);
-                let spawn_res =
-                    thread::Builder::new()
-                        .name("http-conn".to_owned())
-                        .spawn(move || {
-                            handle_connection(stream, &conn_shared, &conn_tx);
-                            conn_counter.fetch_sub(1, Ordering::AcqRel);
-                        });
-                if spawn_res.is_err() {
-                    active_conns.fetch_sub(1, Ordering::AcqRel);
-                }
+                let _ = thread::Builder::new()
+                    .name("http-conn".to_owned())
+                    .spawn(move || {
+                        let _guard = guard;
+                        handle_connection(stream, &conn_shared, &conn_tx);
+                    });
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));

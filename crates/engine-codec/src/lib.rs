@@ -5,5 +5,8 @@ pub mod chat_template;
 pub mod error;
 pub mod gguf_vocab;
 pub mod openai;
+pub mod responses_stream;
+pub mod stop;
 pub mod stream_parser;
 pub mod tokenizer;
+pub mod tool_args;

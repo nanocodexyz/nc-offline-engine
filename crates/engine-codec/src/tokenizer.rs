@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
 
 use crate::error::CodecError;
@@ -7,6 +8,9 @@ use crate::gguf_vocab::{GgufVocab, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
 const GPT2_REVERSE_LEN: usize = 324;
 const UNMAPPED_BYTE: u16 = u16::MAX;
 const BYTE_COUNT: usize = 256;
+/// Rescanning after every merge is fastest for normal words but quadratic. Longer pieces, such as a
+/// minified blob or a DNA sequence, use a heap.
+const RESCAN_MAX_BYTES: usize = 128;
 
 type MergeTable = HashMap<(u32, u32), (u32, u32)>;
 type SpecialIndex = (Vec<(String, u32)>, [bool; BYTE_COUNT]);
@@ -256,6 +260,9 @@ impl Tokenizer {
             ids.push(self.byte_to_token[usize::from(b)]);
         }
 
+        if ids.len() > RESCAN_MAX_BYTES {
+            self.merge_with_heap(ids);
+        }
         while ids.len() >= 2 {
             let Some((best_left, best_right, best_merged)) = self.find_best_merge(ids) else {
                 break;
@@ -265,6 +272,41 @@ impl Tokenizer {
 
         assert!(!ids.is_empty());
         out.extend_from_slice(ids);
+    }
+
+    /// Applies merges in rank order, leftmost first, in O(n log n).
+    fn merge_with_heap(&self, ids: &mut Vec<u32>) {
+        const GONE: u32 = u32::MAX;
+        let len = ids.len();
+        let mut prev: Vec<usize> = (0..len).map(|i| i.wrapping_sub(1)).collect();
+        let mut next: Vec<usize> = (1..=len).collect();
+        let mut heap = BinaryHeap::with_capacity(len);
+        let candidate = |ids: &[u32], left: usize, right: usize| {
+            let pair = (ids[left], ids[right]);
+            let &(rank, merged) = self.merges.get(&pair)?;
+            Some(Reverse((rank, left, right, pair, merged)))
+        };
+        heap.extend((1..len).filter_map(|right| candidate(ids, right - 1, right)));
+
+        while let Some(Reverse((_, left, right, pair, merged))) = heap.pop() {
+            // Skip entries whose tokens were merged into something else in the meantime.
+            if next[left] != right || (ids[left], ids[right]) != pair {
+                continue;
+            }
+            ids[left] = merged;
+            ids[right] = GONE;
+            let after = next[right];
+            next[left] = after;
+            next[right] = GONE as usize;
+            if after < len {
+                prev[after] = left;
+                heap.extend(candidate(ids, left, after));
+            }
+            if prev[left] < len {
+                heap.extend(candidate(ids, prev[left], left));
+            }
+        }
+        ids.retain(|&id| id != GONE);
     }
 
     fn find_best_merge(&self, ids: &[u32]) -> Option<(u32, u32, u32)> {

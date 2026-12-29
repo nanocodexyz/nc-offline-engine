@@ -9,10 +9,10 @@ use engine_codec::gguf_vocab::GgufVocab;
 use engine_codec::openai::{
     AssistantOutput, AssistantToolCall, ChatCompletionRequest, ChatMessage, FinishReason,
     FunctionCallPayload, FunctionDefinition, MessageContent, ResponsesInput, ResponsesRequest,
-    ToolDefinition, Usage, build_chat_completion_response, build_responses_response,
-    format_responses_completed_event, format_responses_stream_delta, format_sse_done,
+    ToolDefinition, Usage, build_chat_completion_response, format_sse_done,
     format_sse_from_stream_delta,
 };
+use engine_codec::responses_stream::ResponsesEncoder;
 use engine_codec::stream_parser::{StreamDelta, StreamParser};
 use engine_codec::tokenizer::{StreamingDecoder, Tokenizer};
 use serde_json::{Value, json};
@@ -271,6 +271,8 @@ fn verify_openai_and_responses() -> Result<(), CodecError> {
         reasoning: None,
         reasoning_effort: Some("low".to_owned()),
         enable_thinking: None,
+        seed: None,
+        previous_response_id: None,
     };
     let chat_req: ChatCompletionRequest = resp_req.to_chat_request()?;
     assert_eq!(chat_req.messages.len(), 2);
@@ -298,21 +300,25 @@ fn verify_openai_and_responses() -> Result<(), CodecError> {
         "chatcmpl_1".to_owned(),
         1_700_000_000,
         "qwen4-35b-a3b".to_owned(),
-        output.clone(),
+        output,
     );
     assert_eq!(chat_resp.usage.total_tokens, 15);
 
-    let r_frames =
-        format_responses_stream_delta("item_1", 0, &StreamDelta::Content("hi".to_owned()))?;
-    assert_eq!(r_frames.len(), 1);
-    let r_resp = build_responses_response(
+    let mut encoder = ResponsesEncoder::new(
         "resp_1".to_owned(),
         1_700_000_000,
         "qwen4-35b-a3b".to_owned(),
-        output,
     );
-    let completed = format_responses_completed_event(&r_resp)?;
-    assert!(completed.starts_with("event: response.completed\n"));
+    let r_frames = encoder.push(&StreamDelta::Content("hi".to_owned()))?;
+    assert_eq!(
+        r_frames
+            .matches("event: response.output_text.delta")
+            .count(),
+        1
+    );
+    let (completed, r_resp) = encoder.finish(FinishReason::Stop, &Usage::new(10, 5))?;
+    assert_eq!(r_resp.output.len(), 1);
+    assert!(completed.contains("event: response.completed\n"));
     Ok(())
 }
 

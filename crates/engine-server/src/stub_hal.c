@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "qwen4_hal.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -12,7 +13,16 @@
 #define STUB_TOOL_OPEN 261u
 #define STUB_TOOL_CLOSE 262u
 #define STUB_MAX_SLOTS 64u
-#define STUB_MAX_SCRIPT 256u
+#define STUB_MAX_SCRIPT 4096u
+
+/*
+ * Test directives, read from the prompt text. Prompts without them behave as before.
+ *   stub_emit:<hex>;   reply with exactly these bytes, one token per byte, then EOS
+ *   stub_loop          repeat the reply forever instead of emitting EOS
+ *   stub_params        reply with the sampling parameters the HAL received
+ *   stub_delay_ms:<n>; sleep n ms in every decode step
+ *   stub_fail_at:<n>;  fail the decode call once n reply tokens have been produced
+ */
 
 typedef struct {
     uint32_t script[STUB_MAX_SCRIPT];
@@ -20,6 +30,14 @@ typedef struct {
     uint32_t cursor;
     uint32_t slow_mode;
     uint32_t has_tools;
+    uint32_t custom[STUB_MAX_SCRIPT];
+    uint32_t custom_len;
+    uint32_t loop;
+    uint32_t want_params;
+    uint32_t delay_ms;
+    uint32_t fail_at;
+    uint32_t produced;
+    uint32_t dirty; /* state from an earlier prefill; only q4_hal_reset_slot clears it */
 } stub_slot_t;
 
 struct q4_hal {
@@ -84,6 +102,64 @@ static int tokens_contain_ascii(const uint32_t *tokens, uint32_t n_tokens, const
     return 0;
 }
 
+/* Index just past needle, or 0 when it is absent. The last match wins: it is the newest message. */
+static uint32_t find_after(const uint32_t *tokens, uint32_t n_tokens, const char *needle) {
+    uint32_t nlen = (uint32_t)strlen(needle);
+    for (uint32_t end = n_tokens; end >= nlen; --end) {
+        uint32_t j = 0u;
+        while (j < nlen && tokens[end - nlen + j] == (uint32_t)(unsigned char)needle[j]) {
+            ++j;
+        }
+        if (j == nlen) {
+            return end;
+        }
+    }
+    return 0u;
+}
+
+static uint32_t parse_u32_at(const uint32_t *tokens, uint32_t n_tokens, uint32_t at) {
+    uint32_t v = 0u;
+    while (at < n_tokens && tokens[at] >= '0' && tokens[at] <= '9') {
+        v = v * 10u + (tokens[at++] - '0');
+    }
+    return v;
+}
+
+static int hex_nibble(uint32_t t) {
+    if (t >= '0' && t <= '9') {
+        return (int)(t - '0');
+    }
+    return (t >= 'a' && t <= 'f') ? (int)(t - 'a' + 10u) : -1;
+}
+
+static void parse_directives(stub_slot_t *slot, const uint32_t *tokens, uint32_t n_tokens) {
+    uint32_t at = find_after(tokens, n_tokens, "stub_emit:");
+    if (at) {
+        slot->custom_len = 0u;
+        while (at + 1u < n_tokens && slot->custom_len + 1u < STUB_MAX_SCRIPT) {
+            int hi = hex_nibble(tokens[at]);
+            int lo = hex_nibble(tokens[at + 1u]);
+            if (hi < 0 || lo < 0) {
+                break;
+            }
+            slot->custom[slot->custom_len++] = (uint32_t)(hi * 16 + lo);
+            at += 2u;
+        }
+    }
+    if (find_after(tokens, n_tokens, "stub_loop")) {
+        slot->loop = 1u;
+    }
+    if (find_after(tokens, n_tokens, "stub_params")) {
+        slot->want_params = 1u;
+    }
+    if ((at = find_after(tokens, n_tokens, "stub_delay_ms:")) != 0u) {
+        slot->delay_ms = parse_u32_at(tokens, n_tokens, at);
+    }
+    if ((at = find_after(tokens, n_tokens, "stub_fail_at:")) != 0u) {
+        slot->fail_at = parse_u32_at(tokens, n_tokens, at);
+    }
+}
+
 static void push_token(stub_slot_t *slot, uint32_t tok) {
     if (slot->script_len < STUB_MAX_SCRIPT) {
         slot->script[slot->script_len++] = tok;
@@ -96,12 +172,33 @@ static void push_ascii(stub_slot_t *slot, const char *s) {
     }
 }
 
-static void build_slot_script(stub_slot_t *slot, const uint32_t *tokens, uint32_t n_tokens) {
+static void build_slot_script(stub_slot_t *slot, const q4_prefill_req_t *req) {
+    const uint32_t *tokens = req->tokens;
+    uint32_t n_tokens = req->n_tokens;
     int think_open = (n_tokens > 0u && tokens[n_tokens - 1u] == STUB_THINK_OPEN);
 
     slot->script_len = 0u;
     slot->cursor = 0u;
+    slot->produced = 0u;
 
+    if (slot->custom_len > 0u) {
+        memcpy(slot->script, slot->custom, slot->custom_len * sizeof(slot->script[0]));
+        slot->script_len = slot->custom_len;
+        push_token(slot, STUB_EOS_TOKEN);
+        return;
+    }
+    if (slot->want_params) {
+        char buf[160];
+        (void)snprintf(buf, sizeof(buf), "seed=%llu temperature=%g top_k=%u top_p=%g",
+                       (unsigned long long)req->rng_seed, (double)req->temperature, req->top_k,
+                       (double)req->top_p);
+        if (think_open) {
+            push_token(slot, STUB_THINK_CLOSE);
+        }
+        push_ascii(slot, buf);
+        push_token(slot, STUB_EOS_TOKEN);
+        return;
+    }
     if (think_open) {
         push_ascii(slot, "plan");
         push_token(slot, STUB_THINK_CLOSE);
@@ -125,6 +222,10 @@ static void build_slot_script(stub_slot_t *slot, const uint32_t *tokens, uint32_
 }
 
 static uint32_t next_script_token(stub_slot_t *slot) {
+    slot->produced += 1u;
+    if (slot->loop && slot->script_len > 1u && slot->cursor + 1u >= slot->script_len) {
+        slot->cursor = 0u;
+    }
     if (slot->cursor < slot->script_len) {
         return slot->script[slot->cursor++];
     }
@@ -239,10 +340,22 @@ q4_status_t q4_hal_prefill(q4_hal_t *hal, const q4_prefill_req_t *req, q4_prefil
     out->top_logit = 10.0f;
 
     stub_slot_t *slot = &hal->slots[req->slot_id];
+    if (req->start_pos == 0u && slot->dirty) {
+        /* The Metal HAL has no reset here either: it would start from the old recurrent state. */
+        write_err(err_buf, err_cap, "stub: prefill at position 0 in a slot that was not reset");
+        return Q4_ERR_STATE;
+    }
+    slot->dirty = 1u;
     if (req->start_pos == 0u) {
         slot->has_tools = 0u;
         slot->slow_mode = 0u;
+        slot->custom_len = 0u;
+        slot->loop = 0u;
+        slot->want_params = 0u;
+        slot->delay_ms = 0u;
+        slot->fail_at = 0u;
     }
+    parse_directives(slot, req->tokens, req->n_tokens);
     if (tokens_contain_ascii(req->tokens, req->n_tokens, "<tools>")) {
         slot->has_tools = 1u;
     }
@@ -250,7 +363,7 @@ q4_status_t q4_hal_prefill(q4_hal_t *hal, const q4_prefill_req_t *req, q4_prefil
         slot->slow_mode = 1u;
     }
     if (req->want_logits) {
-        build_slot_script(slot, req->tokens, req->n_tokens);
+        build_slot_script(slot, req);
         out->next_token = next_script_token(slot);
         hal->decode_tokens_total += 1u;
     }
@@ -272,6 +385,7 @@ q4_status_t q4_hal_decode_batch(q4_hal_t *hal, const q4_decode_lane_t *lanes, ui
     out->gpu_us = 200u;
 
     uint32_t need_delay = 0u;
+    uint32_t delay_ms = 0u;
     for (uint32_t i = 0u; i < n_lanes; ++i) {
         const q4_decode_lane_t *ln = &lanes[i];
         if (ln->slot_id >= hal->max_state_slots || ln->n_tokens == 0u || ln->n_tokens > Q4_MAX_SPEC_TOKENS) {
@@ -281,6 +395,13 @@ q4_status_t q4_hal_decode_batch(q4_hal_t *hal, const q4_decode_lane_t *lanes, ui
         stub_slot_t *slot = &hal->slots[ln->slot_id];
         if (slot->slow_mode) {
             need_delay = 1u;
+        }
+        if (slot->delay_ms > delay_ms) {
+            delay_ms = slot->delay_ms;
+        }
+        if (slot->fail_at > 0u && slot->produced >= slot->fail_at) {
+            write_err(err_buf, err_cap, "stub: requested decode failure");
+            return Q4_ERR_STATE;
         }
         q4_decode_lane_out_t *lo = &out->lanes[i];
         lo->top_logit = 10.0f;
@@ -312,6 +433,7 @@ q4_status_t q4_hal_decode_batch(q4_hal_t *hal, const q4_decode_lane_t *lanes, ui
     if (need_delay) {
         sleep_ms(30u);
     }
+    sleep_ms(delay_ms);
     return Q4_OK;
 }
 

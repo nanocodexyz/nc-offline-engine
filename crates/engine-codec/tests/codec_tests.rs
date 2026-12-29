@@ -13,9 +13,9 @@ use engine_codec::openai::{
     FinishReason, FunctionCallPayload, FunctionDefinition, HealthResponse, MessageContent,
     ReadyResponse, ResponsesInput, ResponsesInputItem, ResponsesReasoningConfig, ResponsesRequest,
     StatusResponse, StopCondition, ToolDefinition, Usage, build_chat_completion_response,
-    build_model_list, build_responses_response, format_responses_completed_event,
-    format_responses_stream_delta, format_sse_done, format_sse_from_stream_delta,
+    build_model_list, format_sse_done, format_sse_from_stream_delta,
 };
+use engine_codec::responses_stream::ResponsesEncoder;
 use engine_codec::stream_parser::{StreamDelta, StreamParser};
 use engine_codec::tokenizer::{StreamingDecoder, Tokenizer, build_gpt2_tables, split_pretokens};
 use serde_json::{Value, json};
@@ -237,7 +237,21 @@ fn chat_template_efforts_developer_and_preserve_thinking() -> Result<(), CodecEr
     );
     assert!(ReasoningEffort::resolve(Some("off"), Some(true)).is_err());
     assert!(ReasoningEffort::resolve(Some("low"), Some(false)).is_err());
-    assert!(ReasoningEffort::resolve(Some("medium"), None).is_err());
+    // Names from OpenAI's API that nc and other clients send.
+    assert_eq!(
+        ReasoningEffort::resolve(Some("none"), Some(false))?,
+        ReasoningEffort::Off
+    );
+    assert_eq!(
+        ReasoningEffort::resolve(Some("minimal"), None)?,
+        ReasoningEffort::Low
+    );
+    assert_eq!(
+        ReasoningEffort::resolve(Some("medium"), None)?,
+        ReasoningEffort::High
+    );
+    assert!(ReasoningEffort::resolve(Some("none"), Some(true)).is_err());
+    assert!(ReasoningEffort::resolve(Some("extreme"), None).is_err());
 
     let msgs = vec![
         simple_msg("developer", "Rule 1", None),
@@ -336,6 +350,7 @@ fn sample_responses_request() -> Result<ResponsesRequest, CodecError> {
                 name: None,
                 arguments: None,
                 output: None,
+                summary: None,
             },
             ResponsesInputItem {
                 item_type: Some("function_call".to_owned()),
@@ -345,6 +360,7 @@ fn sample_responses_request() -> Result<ResponsesRequest, CodecError> {
                 name: Some("ls".to_owned()),
                 arguments: Some("{}".to_owned()),
                 output: None,
+                summary: None,
             },
             ResponsesInputItem {
                 item_type: Some("function_call_output".to_owned()),
@@ -353,7 +369,8 @@ fn sample_responses_request() -> Result<ResponsesRequest, CodecError> {
                 call_id: Some("c1".to_owned()),
                 name: None,
                 arguments: None,
-                output: Some("Cargo.toml".to_owned()),
+                output: Some(MessageContent::Text("Cargo.toml".to_owned())),
+                summary: None,
             },
         ]),
         instructions: Some("Sys".to_owned()),
@@ -379,6 +396,8 @@ fn sample_responses_request() -> Result<ResponsesRequest, CodecError> {
         }),
         reasoning_effort: None,
         enable_thinking: None,
+        seed: None,
+        previous_response_id: None,
     };
     assert_eq!(req.model, "qwen4-35b-a3b");
     assert_eq!(req.max_output_tokens, Some(512));
@@ -424,8 +443,21 @@ fn openai_sse_responses_and_health_endpoints() -> Result<(), CodecError> {
     assert_eq!(tc_idx, 1);
     assert_eq!(format_sse_done(), "data: [DONE]\n\n");
 
-    let r_events = format_responses_stream_delta("item_0", 0, &tc_delta)?;
-    assert_eq!(r_events.len(), 3);
+    let mut encoder = ResponsesEncoder::new("id2".to_owned(), 1, "m".to_owned());
+    let r_events = encoder.push(&tc_delta)?;
+    let names: Vec<&str> = r_events
+        .lines()
+        .filter_map(|l| l.strip_prefix("event: "))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "response.output_item.added",
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+        ]
+    );
 
     let out = AssistantOutput {
         reasoning_content: Some("r".to_owned()),
@@ -441,11 +473,15 @@ fn openai_sse_responses_and_health_endpoints() -> Result<(), CodecError> {
         finish_reason: FinishReason::ToolCalls,
         usage: Usage::new(5, 7),
     };
-    let c_resp = build_chat_completion_response("id1".to_owned(), 1, "m".to_owned(), out.clone());
+    let c_resp = build_chat_completion_response("id1".to_owned(), 1, "m".to_owned(), out);
     assert_eq!(c_resp.choices[0].finish_reason, FinishReason::ToolCalls);
-    let r_resp = build_responses_response("id2".to_owned(), 1, "m".to_owned(), out);
+    let mut encoder = ResponsesEncoder::new("id2".to_owned(), 1, "m".to_owned());
+    encoder.push(&StreamDelta::Reasoning("r".to_owned()))?;
+    encoder.push(&StreamDelta::Content("c".to_owned()))?;
+    encoder.push(&tc_delta)?;
+    let (frames, r_resp) = encoder.finish(FinishReason::ToolCalls, &Usage::new(5, 7))?;
     assert_eq!(r_resp.output.len(), 3);
-    assert!(format_responses_completed_event(&r_resp)?.contains("response.completed"));
+    assert!(frames.contains("response.completed"));
 
     let models = build_model_list("qwen4", 1, "local");
     assert_eq!(models.data.len(), 1);

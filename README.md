@@ -21,9 +21,28 @@ Then run:
 
     nc --model offline
 
+## HTTP API
+
+GET /health, /ready, /status and /v1/models. POST /v1/chat/completions and /v1/responses, both with or without "stream". The server listens on 127.0.0.1 unless --host says otherwise. It has no authentication, so keep it there.
+
+It follows the OpenAI API, with these differences:
+
+- temperature defaults to 0 (greedy), not 1. Greedy decoding is the fastest path. Send a temperature to sample.
+- top_k is an extension. It defaults to 40, and the engine caps it at 64.
+- reasoning_effort is off, low, high or xhigh. "none" means off, "minimal" means low, "medium" means high. The default is high.
+- tool_choice "none" is honoured. "required" and a named tool are treated as "auto".
+- response_format, logprobs and the penalties are ignored. n other than 1 is refused.
+- /v1/responses does not store responses, so previous_response_id is refused.
+- The connection closes after every response. There is no keep-alive.
+
+Without "seed" every request gets a random one. Without a token limit a reply may use the rest of the context window.
+
 ## Verification
 
     cargo test --workspace
+
+crates/engine-server/tests/protocol.rs starts the real server binary with a stub HAL on a free port and tests it over HTTP. It needs no GPU and no model. On macOS the first run also builds the stub server.
+
     cargo build --release -p engine-sim
     ./target/release/engine-sim --all-canaries
     ./crates/engine-sim/sweep.sh 0 2000 6

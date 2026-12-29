@@ -1,8 +1,7 @@
-use serde_json::{Map, Value};
-
 use crate::error::CodecError;
 use crate::openai::{AssistantToolCall, ChatMessage, MessageContent, ToolDefinition};
 use crate::tokenizer::Tokenizer;
+use crate::tool_args::OrderedArgs;
 
 const TOOLS_HEADER: &str = "# Tools\n\nYou may call one or more functions to assist with the user \
 query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
@@ -39,11 +38,13 @@ impl ReasoningEffort {
         enabled
     }
 
+    /// Accepts the usual API names too. The model only knows off, low, high and xhigh, so
+    /// the others map to the nearest: "medium", the default there, becomes "high", the default here.
     pub fn parse_label(label: &str) -> Result<Self, CodecError> {
         let effort = match label {
-            "off" => Self::Off,
-            "low" => Self::Low,
-            "high" => Self::High,
+            "off" | "none" => Self::Off,
+            "low" | "minimal" => Self::Low,
+            "high" | "medium" => Self::High,
             "xhigh" => Self::XHigh,
             _ => {
                 return Err(CodecError::InvalidRequest(format!(
@@ -51,7 +52,6 @@ impl ReasoningEffort {
                 )));
             }
         };
-        assert_eq!(effort.as_str(), label);
         assert!(!label.is_empty());
         Ok(effort)
     }
@@ -388,13 +388,14 @@ fn render_tool_call_segments(
     segments.push(PromptSegment::Framing(">\n".to_owned()));
 
     let arg_map = parse_tool_arguments(&call.function.arguments)?;
-    for (arg_name, arg_value) in &arg_map {
+    for (arg_name, arg_value) in &arg_map.0 {
         segments.push(PromptSegment::Framing("<parameter=".to_owned()));
         segments.push(PromptSegment::Data(arg_name.clone()));
         segments.push(PromptSegment::Framing(">\n".to_owned()));
-        let rendered_val = match arg_value {
-            Value::String(s) => s.clone(),
-            other => serde_json::to_string(other)?,
+        let rendered_val = if arg_value.get().starts_with('"') {
+            serde_json::from_str::<String>(arg_value.get())?
+        } else {
+            arg_value.get().to_owned()
         };
         segments.push(PromptSegment::Data(rendered_val));
         segments.push(PromptSegment::Framing("\n</parameter>\n".to_owned()));
@@ -408,31 +409,17 @@ fn render_tool_call_segments(
     Ok(())
 }
 
-fn parse_tool_arguments(raw: &str) -> Result<Map<String, Value>, CodecError> {
+fn parse_tool_arguments(raw: &str) -> Result<OrderedArgs, CodecError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        let empty = Map::new();
-        assert!(empty.is_empty());
-        assert!(trimmed.is_empty());
-        return Ok(empty);
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(OrderedArgs::default());
     }
-    let parsed: Value = serde_json::from_str(trimmed)?;
-    match parsed {
-        Value::Object(map) => {
-            assert!(!trimmed.is_empty());
-            assert!(trimmed.starts_with('{'));
-            Ok(map)
-        }
-        Value::Null => {
-            let empty = Map::new();
-            assert!(empty.is_empty());
-            assert_eq!(trimmed, "null");
-            Ok(empty)
-        }
-        _ => Err(CodecError::InvalidRequest(
+    if !trimmed.starts_with('{') {
+        return Err(CodecError::InvalidRequest(
             "tool_call arguments must be a json object".to_owned(),
-        )),
+        ));
     }
+    Ok(serde_json::from_str(trimmed)?)
 }
 
 fn render_content_segments(
