@@ -111,9 +111,18 @@ kernel void gdn_recurrence_gate(
     device ushort *S_row = ssm_state + s_head_off + ulong(val_row) * Q4_GDN_HEAD_DIM + j0;
 
     float s[32];
+    device const uint4 *S_row_u4 = reinterpret_cast<device const uint4 *>(S_row);
     #pragma unroll
-    for (uint c = 0u; c < 32u; ++c) {
-        s[c] = q4_bf16_to_f32(S_row[c]);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint4 v = S_row_u4[k];
+        s[k * 8u + 0u] = as_type<float>(v.x << 16);
+        s[k * 8u + 1u] = as_type<float>(v.x & 0xFFFF0000u);
+        s[k * 8u + 2u] = as_type<float>(v.y << 16);
+        s[k * 8u + 3u] = as_type<float>(v.y & 0xFFFF0000u);
+        s[k * 8u + 4u] = as_type<float>(v.z << 16);
+        s[k * 8u + 5u] = as_type<float>(v.z & 0xFFFF0000u);
+        s[k * 8u + 6u] = as_type<float>(v.w << 16);
+        s[k * 8u + 7u] = as_type<float>(v.w & 0xFFFF0000u);
     }
 
     threadgroup float tg_q[128];
@@ -229,13 +238,21 @@ kernel void gdn_recurrence_gate(
             float zv = qkv_gate[ulong(row) * 12288u + 8192u + vh * 128u + tid];
             out_hidden[ulong(row) * 4096u + vh * 128u + tid] = y_norm * q4_sigmoid(zv);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t + 1u < ld.n_tokens) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     if (p.commit_direct) {
+        device uint4 *S_row_dst = reinterpret_cast<device uint4 *>(S_row);
         #pragma unroll
-        for (uint c = 0u; c < 32u; ++c) {
-            S_row[c] = q4_f32_to_bf16(s[c]);
+        for (uint k = 0u; k < 4u; ++k) {
+            uint4 v;
+            v.x = uint(q4_f32_to_bf16(s[k * 8u + 0u])) | (uint(q4_f32_to_bf16(s[k * 8u + 1u])) << 16);
+            v.y = uint(q4_f32_to_bf16(s[k * 8u + 2u])) | (uint(q4_f32_to_bf16(s[k * 8u + 3u])) << 16);
+            v.z = uint(q4_f32_to_bf16(s[k * 8u + 4u])) | (uint(q4_f32_to_bf16(s[k * 8u + 5u])) << 16);
+            v.w = uint(q4_f32_to_bf16(s[k * 8u + 6u])) | (uint(q4_f32_to_bf16(s[k * 8u + 7u])) << 16);
+            S_row_dst[k] = v;
         }
     }
 }

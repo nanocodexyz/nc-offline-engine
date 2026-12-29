@@ -204,6 +204,10 @@ struct Pipelines {
     id<MTLComputePipelineState> gemm_q8_0_small_n = nil;
     id<MTLComputePipelineState> gemm_q8_0_m8_mma = nil;
     id<MTLComputePipelineState> gemm_q8_0_m8_mma_bn16 = nil;
+    id<MTLComputePipelineState> gemm_q8_0_m8_mma_splitk_bn16 = nil;
+    id<MTLComputePipelineState> gemm_q8_0_m8_mma_splitk_bn32 = nil;
+    id<MTLComputePipelineState> gemm_splitk_reduce = nil;
+    id<MTLComputePipelineState> hc_down_splitk_reduce_silu = nil;
     id<MTLComputePipelineState> gemm_q5_soa32_m8_mma = nil;
     id<MTLComputePipelineState> gemm_q5_soa32_64x64 = nil;
     id<MTLComputePipelineState> gemm_q5_soa32_tiled = nil;
@@ -311,12 +315,16 @@ struct Pipelines {
     id<MTLComputePipelineState> moe_prefill_reduce_routes = nil;
     id<MTLComputePipelineState> moe_shared_gate_up_q8_0[4] = {nil, nil, nil, nil};
     id<MTLComputePipelineState> moe_shared_down_add_q8_0[4] = {nil, nil, nil, nil};
+    id<MTLComputePipelineState> moe_shared_gate_up_q8_0_mma_splitk = nil;
+    id<MTLComputePipelineState> moe_shared_swiglu_reduce = nil;
+    id<MTLComputePipelineState> moe_shared_down_add_q8_0_mma_m8 = nil;
     id<MTLComputePipelineState> moe_shared_scale_add = nil;
 
     // dflash
     id<MTLComputePipelineState> dflash_rmsnorm = nil;
     id<MTLComputePipelineState> dflash_conv_stage = nil;
     id<MTLComputePipelineState> dflash_context_kv_store = nil;
+    id<MTLComputePipelineState> dflash_context_kv_store_lanes = nil;
     id<MTLComputePipelineState> dflash_qkv_prepare = nil;
     id<MTLComputePipelineState> dflash_sliding_gqa = nil;
     id<MTLComputePipelineState> dflash_gate_up_swiglu_q8_0_m8 = nil;
@@ -407,6 +415,7 @@ struct Qwen4Engine::Impl {
     id<MTLBuffer> buf_hc_weights = nil;   // [kMaxM, 4] f32
     id<MTLBuffer> buf_mixed = nil;        // [kMaxM, 2048] f32
     id<MTLBuffer> buf_branch = nil;       // [kMaxM, 2048] f32
+    id<MTLBuffer> buf_splitk_part = nil;  // [16, 8, 2048] f32 (1 MiB) for M=3..8 Split-K MMA
 
     // PLE scratch
     id<MTLBuffer> buf_ple_fp16 = nil;     // [kMaxM, 2048] f16
@@ -813,6 +822,10 @@ struct Qwen4Engine::Impl {
         LOAD_K(gemm_q8_0_small_n, "gemm_q8_0_small_n");
         LOAD_K(gemm_q8_0_m8_mma, "gemm_q8_0_m8_mma");
         LOAD_K(gemm_q8_0_m8_mma_bn16, "gemm_q8_0_m8_mma_bn16");
+        LOAD_K(gemm_q8_0_m8_mma_splitk_bn16, "gemm_q8_0_m8_mma_splitk_bn16");
+        LOAD_K(gemm_q8_0_m8_mma_splitk_bn32, "gemm_q8_0_m8_mma_splitk_bn32");
+        LOAD_K(gemm_splitk_reduce, "gemm_splitk_reduce");
+        LOAD_K(hc_down_splitk_reduce_silu, "hc_down_splitk_reduce_silu");
         LOAD_K(gemm_q5_soa32_m8_mma, "gemm_q5_soa32_m8_mma");
         LOAD_K(gemm_q5_soa32_64x64, "gemm_q5_soa32_64x64");
         LOAD_K(gemm_q5_soa32_tiled, "gemm_q5_soa32_tiled");
@@ -916,11 +929,15 @@ struct Qwen4Engine::Impl {
         LOAD_K(moe_prefill_reduce_routes, "moe_prefill_reduce_routes");
         LOAD_K4(moe_shared_gate_up_q8_0, "moe_shared_gate_up_q8_0");
         LOAD_K4(moe_shared_down_add_q8_0, "moe_shared_down_add_q8_0");
+        LOAD_K(moe_shared_gate_up_q8_0_mma_splitk, "moe_shared_gate_up_q8_0_mma_splitk");
+        LOAD_K(moe_shared_swiglu_reduce, "moe_shared_swiglu_reduce");
+        LOAD_K(moe_shared_down_add_q8_0_mma_m8, "moe_shared_down_add_q8_0_mma_m8");
         LOAD_K(moe_shared_scale_add, "moe_shared_scale_add");
 
         LOAD_K(dflash_rmsnorm, "dflash_rmsnorm");
         LOAD_K(dflash_conv_stage, "dflash_conv_stage");
         LOAD_K(dflash_context_kv_store, "dflash_context_kv_store");
+        LOAD_K(dflash_context_kv_store_lanes, "dflash_context_kv_store_lanes");
         LOAD_K(dflash_qkv_prepare, "dflash_qkv_prepare");
         LOAD_K(dflash_sliding_gqa, "dflash_sliding_gqa");
         LOAD_K(dflash_gate_up_swiglu_q8_0_m8, "dflash_gate_up_swiglu_q8_0_m8");
@@ -1203,6 +1220,26 @@ struct Qwen4Engine::Impl {
         if (M <= 8u) {
             const uint32_t mb = m_bucket_idx(M);
             if (w->type == GgmlType::Q8_0 && M >= 3u && N > 512u) {
+                if (N <= 2048u && K >= 4096u && (K % 128u) == 0u && buf_splitk_part != nil) {
+                    const uint32_t sk = 2u;
+                    [enc setComputePipelineState:pso.gemm_q8_0_m8_mma_splitk_bn32];
+                    [enc setBuffer:wbuf offset:w_off atIndex:0];
+                    [enc setBuffer:x_buf offset:x_off atIndex:1];
+                    [enc setBuffer:buf_splitk_part offset:0 atIndex:2];
+                    [enc setBytes:&p length:sizeof(p) atIndex:3];
+                    [enc setBytes:&sk length:sizeof(sk) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(div_ceil(N, 32u), sk, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:pso.gemm_splitk_reduce];
+                    [enc setBuffer:buf_splitk_part offset:0 atIndex:0];
+                    [enc setBuffer:y_buf offset:y_off atIndex:1];
+                    [enc setBytes:&p length:sizeof(p) atIndex:2];
+                    [enc setBytes:&sk length:sizeof(sk) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(div_ceil(N, 256u), M, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    return;
+                }
                 [enc setComputePipelineState:pso.gemm_q8_0_m8_mma];
                 [enc setBuffer:wbuf offset:w_off atIndex:0];
                 [enc setBuffer:x_buf offset:x_off atIndex:1];
@@ -1212,14 +1249,24 @@ struct Qwen4Engine::Impl {
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return;
             }
-            if (w->type == GgmlType::Q8_0 && M >= 3u && N <= 512u && K >= 2048u && (K % 128u) == 0u) {
-                [enc setComputePipelineState:pso.gemm_q8_0_m8_mma_bn16];
+            if (w->type == GgmlType::Q8_0 && M >= 3u && N >= 128u && N <= 512u && K >= 2048u && (K % 256u) == 0u && buf_splitk_part != nil) {
+                const uint32_t sk = 4u;
+                [enc setComputePipelineState:pso.gemm_q8_0_m8_mma_splitk_bn16];
                 [enc setBuffer:wbuf offset:w_off atIndex:0];
                 [enc setBuffer:x_buf offset:x_off atIndex:1];
-                [enc setBuffer:y_buf offset:y_off atIndex:2];
+                [enc setBuffer:buf_splitk_part offset:0 atIndex:2];
                 [enc setBytes:&p length:sizeof(p) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(div_ceil(N, 16u), 1, 1)
+                [enc setBytes:&sk length:sizeof(sk) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(div_ceil(N, 16u), sk, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:pso.gemm_splitk_reduce];
+                [enc setBuffer:buf_splitk_part offset:0 atIndex:0];
+                [enc setBuffer:y_buf offset:y_off atIndex:1];
+                [enc setBytes:&p length:sizeof(p) atIndex:2];
+                [enc setBytes:&sk length:sizeof(sk) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(div_ceil(N, 256u), M, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 return;
             }
             if (w->type == GgmlType::Q8_0 && N <= 512u && K >= 1024u) {
@@ -1435,13 +1482,22 @@ struct Qwen4Engine::Impl {
             dp.K = Q4_STREAM_WIDTH;
             dp.row_stride = down_n;
             dp.in_stride = Q4_STREAM_WIDTH;
-            [enc setComputePipelineState:pso.gemm_q8_0_m8_mma_hc_down_silu];
+            const uint32_t sk = 16u;
+            [enc setComputePipelineState:pso.gemm_q8_0_m8_mma_splitk_bn16];
             [enc setBuffer:tv_buf(tv_down_inj) offset:tv_down_inj->metal_offset atIndex:0];
             [enc setBuffer:buf_hc_norm offset:0 atIndex:1];
-            [enc setBuffer:buf_hc_low offset:0 atIndex:2];
-            [enc setBuffer:buf_hc_weights offset:0 atIndex:3];
-            [enc setBytes:&dp length:sizeof(dp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(div_ceil(down_n, 8u), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setBuffer:buf_splitk_part offset:0 atIndex:2];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:3];
+            [enc setBytes:&sk length:sizeof(sk) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(div_ceil(down_n, 16u), sk, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:pso.hc_down_splitk_reduce_silu];
+            [enc setBuffer:buf_splitk_part offset:0 atIndex:0];
+            [enc setBuffer:buf_hc_low offset:0 atIndex:1];
+            [enc setBuffer:buf_hc_weights offset:0 atIndex:2];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:3];
+            [enc setBytes:&sk length:sizeof(sk) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             encode_linear(enc, tv_down_inj, buf_hc_norm, 0, buf_hc_low, 0, M, down_n, Q4_STREAM_WIDTH, down_n);
 
@@ -1506,7 +1562,7 @@ struct Qwen4Engine::Impl {
             [enc setBuffer:buf_hc_norm offset:0 atIndex:2];
             [enc setBuffer:dst_mixed offset:0 atIndex:3];
             [enc setBytes:&hp length:sizeof(hp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 64u, 1, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 16u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (M <= 8u && (tv_up->type == GgmlType::Q8_0 || tv_up->type == GgmlType::Q6_K)) {
             const uint32_t mb = m_bucket_idx(M);
@@ -1818,7 +1874,7 @@ struct Qwen4Engine::Impl {
         mp.top_k = Q4_TOP_K;
 
         // 1. Router matmul [M, 2048] x [256, 2048]^T -> buf_moe_route_out [M, 256]
-        //    (Split-K F32 for M<=8 -> 256 TGs! FP16 MMA GEMM for M>8!)
+        //    (Split-K F32 for M<=8 -> 256 TGs, FP32-exact! FP16 MMA GEMM for M>8!)
         encode_linear(enc, lv.ffn_gate_inp, buf_mixed, 0, buf_moe_route_out, 0, M, Q4_EXPERTS, Q4_HIDDEN);
 
         // 2. Top-8 softmax + shared expert scalar gate
@@ -1877,8 +1933,8 @@ struct Qwen4Engine::Impl {
             }
 
             if (M < 16u) {
-                mp.pad0 = Q4_EXPERT_FFN / 8u;
-                mp.pad1 = Q4_HIDDEN / 8u;
+                mp.pad0 = Q4_EXPERT_FFN / 32u;
+                mp.pad1 = Q4_HIDDEN / 64u;
 
                 [enc setComputePipelineState:pso.moe_bucket_sort_compact];
                 [enc setBuffer:buf_exp_ids offset:0 atIndex:0];
@@ -2074,7 +2130,35 @@ struct Qwen4Engine::Impl {
         mp.num_experts = Q4_EXPERTS;
         mp.top_k = Q4_TOP_K;
 
-        if (M <= 8u) {
+        if (M >= 5u && M <= 8u && buf_splitk_part != nil) {
+            const uint32_t sk = 4u;
+            [enc setComputePipelineState:pso.moe_shared_gate_up_q8_0_mma_splitk];
+            [enc setBuffer:tv_buf(lv.ffn_gate_shexp) offset:lv.ffn_gate_shexp->metal_offset atIndex:0];
+            [enc setBuffer:tv_buf(lv.ffn_up_shexp) offset:lv.ffn_up_shexp->metal_offset atIndex:1];
+            [enc setBuffer:buf_mixed offset:0 atIndex:2];
+            [enc setBuffer:buf_splitk_part offset:0 atIndex:3];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+            [enc setBytes:&sk length:sizeof(sk) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_EXPERT_FFN / 16u, sk, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:pso.moe_shared_swiglu_reduce];
+            [enc setBuffer:buf_splitk_part offset:0 atIndex:0];
+            [enc setBuffer:buf_moe_sh_inter offset:0 atIndex:1];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:2];
+            [enc setBytes:&sk length:sizeof(sk) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:pso.moe_shared_down_add_q8_0_mma_m8];
+            [enc setBuffer:tv_buf(lv.ffn_down_shexp) offset:lv.ffn_down_shexp->metal_offset atIndex:0];
+            [enc setBuffer:buf_moe_sh_inter offset:0 atIndex:1];
+            [enc setBuffer:buf_shexp_gate offset:0 atIndex:2];
+            [enc setBuffer:buf_branch offset:0 atIndex:3];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_HIDDEN / 32u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (M <= 8u) {
             const uint32_t mb = m_bucket_idx(M);
             [enc setComputePipelineState:pso.moe_shared_gate_up_q8_0[mb]];
             [enc setBuffer:tv_buf(lv.ffn_gate_shexp) offset:lv.ffn_gate_shexp->metal_offset atIndex:0];
@@ -2397,6 +2481,49 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    // Batched DFlash2 context KV ring ingestion for n_lanes non-spec decode lanes (1 token/lane, rows 0..n_lanes-1)
+    void encode_dflash_context_ingest_lanes(id<MTLComputeCommandEncoder> enc, uint32_t n_lanes) {
+        if (!dflash_ready || n_lanes == 0) return;
+
+        // fc.weight: [2048, 10240] read ONCE for all n_lanes!
+        encode_dflash_linear(enc, df_fc, buf_df_taps, 0, buf_df_ctx_proj, 0, n_lanes);
+
+        Q4DFlashParams dp{};
+        dp.slot_id = 0u;
+        dp.n_rows = n_lanes;
+        dp.start_pos = 0u;
+        dp.hidden = Q4_DFLASH_HEAD_DIM * Q4_DFLASH_Q_HEADS;
+        dp.ffn_dim = Q4_DFLASH_FFN;
+        dp.rms_eps = store.dflash_cfg().rms_eps;
+        dp.rope_theta = store.dflash_cfg().rope_theta;
+        dp.attn_scale = 1.0f / std::sqrt(static_cast<float>(Q4_DFLASH_HEAD_DIM));
+        dp.weight_is_f32 = 1u;
+
+        [enc setComputePipelineState:pso.dflash_rmsnorm];
+        [enc setBuffer:buf_df_ctx_proj offset:0 atIndex:0];
+        [enc setBuffer:df_buf() offset:df_hidden_norm->metal_offset atIndex:1];
+        [enc setBuffer:buf_df_ctx_hid offset:0 atIndex:2];
+        [enc setBytes:&dp length:sizeof(dp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(n_lanes, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        for (uint32_t dl = 0; dl < Q4_DFLASH_LAYERS; ++dl) {
+            dp.layer_idx = dl;
+            encode_dflash_linear(enc, df_layers[dl].k_proj, buf_df_ctx_hid, 0, buf_df_k, 0, n_lanes);
+            encode_dflash_linear(enc, df_layers[dl].v_proj, buf_df_ctx_hid, 0, buf_df_v, 0, n_lanes);
+
+            [enc setComputePipelineState:pso.dflash_context_kv_store_lanes];
+            [enc setBuffer:buf_df_k offset:0 atIndex:0];
+            [enc setBuffer:buf_df_v offset:0 atIndex:1];
+            [enc setBuffer:df_buf() offset:df_layers[dl].k_norm->metal_offset atIndex:2];
+            [enc setBuffer:df_ring_k offset:0 atIndex:3];
+            [enc setBuffer:df_ring_v offset:0 atIndex:4];
+            [enc setBuffer:buf_lanes offset:0 atIndex:5];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(Q4_DFLASH_KV_HEADS, n_lanes, 1)
+                threadsPerThreadgroup:MTLSizeMake(Q4_DFLASH_HEAD_DIM, 1, 1)];
+        }
+    }
+
     // Encode a single full GPU-only layer L (used by both decode_batch and GPU prefill path)
     void encode_layer_gpu(id<MTLComputeCommandEncoder> enc, uint32_t L, uint32_t M,
                           uint32_t n_lanes, uint32_t max_lane_toks,
@@ -2658,6 +2785,7 @@ q4_status_t Qwen4Engine::init(const q4_hal_config_t &cfg, q4_model_info_t *info,
         ALLOC_P(buf_hc_weights, kM * Q4_HC_STREAMS * sizeof(float));
         ALLOC_P(buf_mixed, kM * Q4_HIDDEN * sizeof(float));
         ALLOC_P(buf_branch, kM * Q4_HIDDEN * sizeof(float));
+        ALLOC_P(buf_splitk_part, 16ULL * 8ULL * Q4_HIDDEN * sizeof(float));
 
         ALLOC_S(buf_ple_fp16, kM * Q4_HIDDEN * sizeof(uint16_t));
         ALLOC_P(buf_ple_conv_in, kM * Q4_STREAM_WIDTH * sizeof(float));
@@ -3781,10 +3909,15 @@ q4_status_t Qwen4Engine::decode_batch(const q4_decode_lane_t *lanes, uint32_t n_
                 impl_->encode_lm_head_chunk(enc, impl_->buf_mixed, 0u, total_M, any_stochastic);
             }
             if (fused_df_ingest) {
-                for (uint32_t l = 0; l < n_lanes; ++l) {
-                    impl_->encode_dflash_context_ingest(enc, lanes[l].slot_id, lanes[l].pos,
-                                                        descs[l].row_offset, descs[l].n_tokens);
-                    impl_->slot_df_ctx_len[lanes[l].slot_id] = lanes[l].pos + descs[l].n_tokens;
+                if (n_lanes > 1u) {
+                    impl_->encode_dflash_context_ingest_lanes(enc, n_lanes);
+                    for (uint32_t l = 0; l < n_lanes; ++l) {
+                        impl_->slot_df_ctx_len[lanes[l].slot_id] = lanes[l].pos + descs[l].n_tokens;
+                    }
+                } else {
+                    impl_->encode_dflash_context_ingest(enc, lanes[0].slot_id, lanes[0].pos,
+                                                        descs[0].row_offset, descs[0].n_tokens);
+                    impl_->slot_df_ctx_len[lanes[0].slot_id] = lanes[0].pos + descs[0].n_tokens;
                 }
             }
 

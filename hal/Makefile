@@ -22,7 +22,7 @@ ENGINE_OBJS := $(BUILD_DIR)/qwen4_engine.o $(BUILD_DIR)/hal_capi.o
 ALL_OBJS := $(BUILD_DIR)/gguf_loader.o $(BUILD_DIR)/ane_prefill.o $(ENGINE_OBJS)
 LIB_OUT := $(BUILD_DIR)/libqwen4_hal.a
 
-.PHONY: all shaders engine_objs lib clean test-topk test-residency
+.PHONY: all shaders engine_objs lib clean test-topk test-residency test-decode
 
 all: shaders engine_objs
 
@@ -63,6 +63,12 @@ test-topk: $(BUILD_DIR)/test_topk $(METALLIB_OUT)
 # Idle-residency contract on the real GPU, without the model.
 test-residency: $(BUILD_DIR)/test_idle_residency
 	$(BUILD_DIR)/test_idle_residency $(BUILD_DIR)
+
+$(BUILD_DIR)/test_decode_kernels: tests/test_decode_kernels.mm $(KERNEL_DIR)/qwen4_abi.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< -framework Metal -framework Foundation -o $@
+
+test-decode: $(BUILD_DIR)/test_decode_kernels $(METALLIB_OUT)
+	$(BUILD_DIR)/test_decode_kernels $(METALLIB_OUT)
 
 $(BUILD_DIR)/test_idle_residency: tests/test_idle_residency.mm $(BUILD_DIR)/gguf_loader.o
 	$(CXX) $(CXXFLAGS) $^ -framework Metal -framework Foundation -framework Accelerate -o $@

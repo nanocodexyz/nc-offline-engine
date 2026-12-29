@@ -36,6 +36,7 @@ step simulator-sweep env ENGINE_SIM="$PWD/target-stub/release/engine-sim" crates
 if [[ $(uname) == Darwin ]]; then
   step gpu-top64 make -C hal test-topk
   step gpu-residency make -C hal test-residency
+  step gpu-decode make -C hal test-decode
 fi
 if ((model)); then
   dir=${MODEL_DIR:-$HOME/.cache/nanocode/offline/models/spellbreaker-v2-qwen4-35b-a3b-iq4-xs}
