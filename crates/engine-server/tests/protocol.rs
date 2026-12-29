@@ -626,7 +626,7 @@ fn a_reader_that_pauses_still_gets_the_whole_stream_and_blocks_nobody() {
         thread::sleep(Duration::from_millis(50));
     }
     assert!(
-        worst < Duration::from_millis(1000),
+        worst < Duration::from_secs(1),
         "a slow reader stalled others for {worst:?}"
     );
     let resp = read_after(slow, Duration::from_secs(1));

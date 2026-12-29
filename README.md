@@ -39,10 +39,7 @@ Without "seed" every request gets a random one. Without a token limit a reply ma
 
 ## Verification
 
-    cargo test --workspace
+    scripts/check            # formatting, lints, tests, simulator; on macOS also the GPU kernel and residency tests
+    scripts/check --model    # also the real model: isolation between requests, sampled speed, first request after a pause
 
-crates/engine-server/tests/protocol.rs starts the real server binary with a stub HAL on a free port and tests it over HTTP. It needs no GPU and no model. On macOS the first run also builds the stub server.
-
-    cargo build --release -p engine-sim
-    ./target/release/engine-sim --all-canaries
-    ./crates/engine-sim/sweep.sh 0 2000 6
+crates/engine-server/tests/protocol.rs starts the real server binary with a stub HAL on a free port and tests it over HTTP. It needs no GPU and no model. SEEDS=20000 scripts/check widens the simulator sweep.

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# scripts/check            formatting, lints, tests, simulator; on macOS also the GPU kernel and residency tests
+# scripts/check --model    also loads the real model (23 GB): isolation, sampled speed and idle gates, about 5 minutes
+# SEEDS=20000 widens the simulator sweep. MODEL_DIR overrides the model.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+model=0
+for arg in "$@"; do
+  case $arg in
+    --model) model=1 ;;
+    *) echo "usage: scripts/check [--model]" >&2; exit 2 ;;
+  esac
+done
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+step() {
+  local name=$1 start=$SECONDS
+  shift
+  if "$@" >"$log" 2>&1; then
+    echo "ok    $name ($((SECONDS - start))s)"
+  else
+    echo "FAIL  $name"
+    tail -60 "$log"
+    exit 1
+  fi
+}
+# The stub build has its own target directory, so it never replaces a server built for the GPU.
+stub() { NC_OFFLINE_STUB_HAL=1 CARGO_TARGET_DIR=target-stub "$@"; }
+
+step format cargo fmt --all --check
+step lint stub cargo clippy --workspace --all-targets --release -- -D warnings
+step test stub cargo test --workspace --release
+step simulator-build stub cargo build --release -p engine-sim
+step simulator-canaries target-stub/release/engine-sim --all-canaries
+step simulator-sweep env ENGINE_SIM="$PWD/target-stub/release/engine-sim" crates/engine-sim/sweep.sh 0 "${SEEDS:-2000}" 4
+if [[ $(uname) == Darwin ]]; then
+  step gpu-top64 make -C hal test-topk
+  step gpu-residency make -C hal test-residency
+fi
+if ((model)); then
+  dir=${MODEL_DIR:-$HOME/.cache/nanocode/offline/models/spellbreaker-v2-qwen4-35b-a3b-iq4-xs}
+  args=(--server target/release/nc-offline-server --metallib hal/build/qwen4.metallib --model-dir "$dir")
+  step hal make -C hal -j4 lib
+  step server cargo build --release -p engine-server
+  step model-isolation-and-speed python3 hal/tests/model_gate.py "${args[@]}"
+  step model-idle python3 hal/tests/idle_gate.py "${args[@]}" --release 60
+fi
+echo "all checks passed"
