@@ -42,6 +42,7 @@ pub struct AnePolicyStats {
     pub total_ane_us: u64,
     pub trips_open: u64,
     pub half_open_probes: u64,
+    pub probe_in_flight: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +132,13 @@ impl AnePolicy {
         assert!(self.total_successes >= prev_successes);
     }
 
+    /// The chunk finished without an ANE verdict: the HAL chose the GPU, or the prefill failed.
+    /// Ends the probe so a later chunk can try again; otherwise the breaker never closes.
+    pub fn record_unused(&mut self) {
+        self.probe_in_flight = false;
+        assert!(!self.probe_in_flight);
+    }
+
     pub fn record_fault(&mut self, now_ms: u64) {
         let prev_faults = self.total_faults;
         self.total_faults = self.total_faults.saturating_add(1);
@@ -175,6 +183,7 @@ impl AnePolicy {
             total_ane_us: self.total_ane_us,
             trips_open: self.trips_open,
             half_open_probes: self.half_open_probes,
+            probe_in_flight: self.probe_in_flight,
         }
     }
 }

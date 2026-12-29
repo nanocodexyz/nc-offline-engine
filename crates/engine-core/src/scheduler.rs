@@ -14,8 +14,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const MIN_SSD_PREFIX_TOKENS: u32 = 256;
 const SHORT_SUFFIX_PREFILL_TOKENS: u32 = 64;
+const RETAINED_TERMINAL_PHASES: usize = 1_024;
+/// A weight release or restore still unacknowledged after this long has failed; issue it again.
+const WEIGHT_OP_RETRY_MS: u64 = 1_000;
 const MIN_SPLIT_PREFILL_TOKENS: u32 = KV_PAGE_TOKENS * 2;
 const QUEUE_SHORT_SUFFIX_SCAN_LIMIT: usize = 8;
+/// How many later requests may take a waiting request's turn, in the queue or while prefilling.
+pub const MAX_REQUEST_BYPASS: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSsdSave {
@@ -53,6 +58,9 @@ pub struct PrefillPlan {
     pub kv_pages: Vec<PageId>,
     pub use_ane: bool,
     pub want_logits: bool,
+    /// The slot still holds an earlier request's recurrent state. The backend must reset it before
+    /// this chunk; true exactly when `start_pos` is 0.
+    pub reset_state: bool,
     pub prev_token_1: u32,
     pub prev_token_2: u32,
     pub sampling: SamplingParams,
@@ -155,6 +163,8 @@ pub struct InvariantSnapshot {
     pub total_prefix_prompt_tokens: u64,
     /// Times memory pressure forced out cached state a queued request was waiting to reuse.
     pub total_queued_prefix_evictions: u64,
+    /// Lanes sent back to the queue so an older request could have their KV pages.
+    pub total_preempted: u64,
     pub spec_pos_consistent: bool,
     pub prefix_match_valid: bool,
     pub kv_budget_matches: bool,
@@ -197,6 +207,10 @@ enum Eviction {
 struct QueuedRequest {
     id: RequestId,
     req: SubmitRequest,
+    bypassed: u32,
+    /// Tokens already streamed to the client, for a preempted request. They are part of
+    /// `req.prompt_tokens` so the lane can be rebuilt.
+    resumed_after: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -215,6 +229,8 @@ struct ActiveLane {
     prefix_hints: Vec<u32>,
     kv_pos: u32,
     in_flight_chunk_len: u32,
+    bypassed: u32,
+    resumed_after: Option<u32>,
     decode_cp_key: Option<(u64, u32)>,
     prefill_cp_key: Option<(u64, u32)>,
     suffix_cache: SuffixCache,
@@ -242,6 +258,11 @@ pub struct Scheduler {
     prefill_in_flight: Option<RequestId>,
     decode_in_flight: bool,
     prefer_decode_next: bool,
+    prefills_since_decode: u32,
+    admission_recheck: bool,
+    terminal_order: VecDeque<RequestId>,
+    weight_op_issued_ms: u64,
+    total_preempted: u64,
     total_submitted: u64,
     total_completed: u64,
     total_aborted: u64,
@@ -290,6 +311,11 @@ impl Scheduler {
             prefill_in_flight: None,
             decode_in_flight: false,
             prefer_decode_next: false,
+            prefills_since_decode: 0,
+            admission_recheck: true,
+            terminal_order: VecDeque::new(),
+            weight_op_issued_ms: now_ms,
+            total_preempted: 0,
             total_submitted: 0,
             total_completed: 0,
             total_aborted: 0,
@@ -306,7 +332,7 @@ impl Scheduler {
 
     pub fn submit_request(
         &mut self,
-        req: SubmitRequest,
+        mut req: SubmitRequest,
         now_ms: u64,
     ) -> Result<RequestId, CoreError> {
         if req.prompt_tokens.is_empty() || req.max_tokens == 0 {
@@ -317,10 +343,25 @@ impl Scheduler {
             return Err(CoreError::QueueFull);
         }
         let _ = now_ms;
+        // A request larger than the whole pool could never finish and would block it for good.
+        let capacity = self.max_request_tokens();
+        let prompt_len = u32::try_from(req.prompt_tokens.len()).unwrap_or(u32::MAX);
+        if prompt_len > capacity {
+            return Err(CoreError::OutOfMemory);
+        }
+        req.max_tokens = req
+            .max_tokens
+            .min((capacity - prompt_len).saturating_add(1));
         let id = RequestId(self.next_request_id);
         self.next_request_id = self.next_request_id.saturating_add(1);
-        self.queue.push_back(QueuedRequest { id, req });
+        self.queue.push_back(QueuedRequest {
+            id,
+            req,
+            bypassed: 0,
+            resumed_after: None,
+        });
         self.queue_demand = None;
+        self.admission_recheck = true;
         let _ = self.phases.insert(id, RequestPhase::Queued);
         self.total_submitted = self.total_submitted.saturating_add(1);
         assert!(id.0 > 0);
@@ -332,7 +373,8 @@ impl Scheduler {
         if let Some(pos) = self.queue.iter().position(|item| item.id == id) {
             let _ = self.queue.remove(pos);
             self.queue_demand = None;
-            let _ = self.phases.insert(id, RequestPhase::Aborted);
+            self.admission_recheck = true;
+            self.record_terminal_phase(id, RequestPhase::Aborted);
             self.total_aborted = self.total_aborted.saturating_add(1);
             assert_eq!(self.phases.get(&id), Some(&RequestPhase::Aborted));
             assert!(self.total_aborted > 0);
@@ -347,12 +389,39 @@ impl Scheduler {
         let slot_id = lane.slot_id;
         self.cancel_pending_copies_for_slot(slot_id, now_ms);
         self.release_lane_resources(&lane, now_ms)?;
-        let _ = self.phases.insert(id, RequestPhase::Aborted);
+        self.record_terminal_phase(id, RequestPhase::Aborted);
         self.total_aborted = self.total_aborted.saturating_add(1);
         self.last_active_ms = now_ms;
         assert!(self.lanes[lane_idx].is_none());
         assert_eq!(self.phases.get(&id), Some(&RequestPhase::Aborted));
         Ok(vec![HalOp::ResetSlot { slot_id }])
+    }
+
+    /// Remembers how a request ended. Only recent ones: a server handles requests without end.
+    fn record_terminal_phase(&mut self, id: RequestId, phase: RequestPhase) {
+        assert!(phase.is_terminal());
+        let _ = self.phases.insert(id, phase);
+        self.terminal_order.push_back(id);
+        while self.terminal_order.len() > RETAINED_TERMINAL_PHASES {
+            if let Some(old) = self.terminal_order.pop_front() {
+                let _ = self.phases.remove(&old);
+            }
+        }
+    }
+
+    /// Most tokens one request can hold in KV when it has the pool and the budget to itself.
+    fn max_request_tokens(&self) -> u32 {
+        let fixed = self
+            .config
+            .weights_bytes
+            .saturating_add(self.config.ane_bytes)
+            .saturating_add(self.config.state_slot_bytes);
+        let spare = self.config.metal_budget_bytes.saturating_sub(fixed);
+        let budget_pages = u32::try_from(spare / self.config.kv_page_bytes).unwrap_or(u32::MAX);
+        self.config
+            .max_kv_pages
+            .min(budget_pages)
+            .saturating_mul(KV_PAGE_TOKENS)
     }
 
     pub fn request_phase(&self, id: RequestId) -> Option<RequestPhase> {
@@ -370,6 +439,11 @@ impl Scheduler {
         let matched = self.cached_prefix_tokens(prompt_tokens);
         assert!(usize::try_from(matched).unwrap_or(usize::MAX) < prompt_tokens.len());
         matched
+    }
+
+    /// Tokens of this prefix whose KV pages are cached, with or without a checkpoint to resume from.
+    pub fn resident_prefix_len(&self, tokens: &[u32]) -> u32 {
+        self.kv_pool.match_prefix(tokens).matched_tokens
     }
 
     pub fn latest_saved_checkpoint(&self) -> Option<(u64, SlotId, Vec<PageId>, u32)> {
@@ -481,6 +555,7 @@ impl Scheduler {
             let _ = self.free_state_slot_governed(slot_id, now_ms);
             return;
         }
+        self.admission_recheck = true;
         let after_resident = self.state_resident_slots();
         if before_resident > after_resident {
             let delta = u64::from(before_resident - after_resident)
@@ -509,13 +584,13 @@ impl Scheduler {
             self.weight_phase,
             WeightPhase::Releasing | WeightPhase::Restoring
         ) {
-            return SchedulerAction::Idle;
+            return self.retry_weight_op(now_ms);
         }
         if self.prefill_in_flight.is_some() || self.decode_in_flight {
             return SchedulerAction::Idle;
         }
         if self.weight_phase == WeightPhase::Released {
-            return self.next_action_while_released();
+            return self.next_action_while_released(now_ms);
         }
         assert_eq!(self.weight_phase, WeightPhase::Loaded);
         self.queue_demand = None;
@@ -589,9 +664,9 @@ impl Scheduler {
         if let Some(reason) = finish_reason {
             self.finish_lane(lane_idx, reason, now_ms, &mut events)?;
         } else if new_cursor == prompt_len {
-            let _ = self
-                .phases
-                .insert(req_id, RequestPhase::Decoding { generated: 1 });
+            if let Some(lane) = self.lanes[lane_idx].as_ref() {
+                let _ = self.phases.insert(req_id, lane.phase);
+            }
         } else {
             let _ = self.phases.insert(
                 req_id,
@@ -666,6 +741,7 @@ impl Scheduler {
             total_prefix_hit_tokens: self.total_prefix_hit_tokens,
             total_prefix_prompt_tokens: self.total_prefix_prompt_tokens,
             total_queued_prefix_evictions: self.total_queued_prefix_evictions,
+            total_preempted: self.total_preempted,
             spec_pos_consistent,
             prefix_match_valid,
             kv_budget_matches: budget.kv_bytes == expected_kv_bytes,
@@ -673,9 +749,23 @@ impl Scheduler {
         }
     }
 
-    fn next_action_while_released(&mut self) -> SchedulerAction {
+    fn retry_weight_op(&mut self, now_ms: u64) -> SchedulerAction {
+        let waited = now_ms.saturating_sub(self.weight_op_issued_ms);
+        if waited < WEIGHT_OP_RETRY_MS || self.canary.skip_weight_retry {
+            return SchedulerAction::Idle;
+        }
+        self.weight_op_issued_ms = now_ms;
+        if self.weight_phase == WeightPhase::Releasing {
+            SchedulerAction::ReleaseWeights
+        } else {
+            SchedulerAction::RestoreWeights
+        }
+    }
+
+    fn next_action_while_released(&mut self, now_ms: u64) -> SchedulerAction {
         assert_eq!(self.weight_phase, WeightPhase::Released);
         if !self.queue.is_empty() || self.active_lane_count() > 0 {
+            self.weight_op_issued_ms = now_ms;
             self.weight_phase = WeightPhase::Restoring;
             assert_eq!(self.weight_phase, WeightPhase::Restoring);
             SchedulerAction::RestoreWeights
@@ -700,6 +790,7 @@ impl Scheduler {
         if !should_release {
             return None;
         }
+        self.weight_op_issued_ms = now_ms;
         self.weight_phase = WeightPhase::Releasing;
         assert_eq!(self.weight_phase, WeightPhase::Releasing);
         Some(SchedulerAction::ReleaseWeights)
@@ -707,62 +798,171 @@ impl Scheduler {
 
     fn select_compute_action(&mut self, now_ms: u64) -> SchedulerAction {
         assert_eq!(self.weight_phase, WeightPhase::Loaded);
-        let has_prefill = self.find_prefilling_lane().is_some();
-        let has_decode = self.has_decoding_lane();
-        let prioritize_short_prefill = self.has_short_suffix_prefill();
         assert!(self.active_lane_count() <= self.config.max_lanes);
-        if !prioritize_short_prefill
-            && self.prefer_decode_next
-            && has_decode
-            && let Some(plan) = self.build_decode_batch_plan(now_ms)
+        // Finishing short prefills first fills the decode batch, but a stream of them must not
+        // keep running decodes waiting.
+        let short_prefill_first = self.has_short_suffix_prefill()
+            && (self.prefills_since_decode < self.config.max_lanes || self.canary.starve_decode);
+        if self.prefer_decode_next
+            && !short_prefill_first
+            && let Some(action) = self.try_decode_action(now_ms)
         {
-            self.prefer_decode_next = false;
-            self.decode_in_flight = true;
-            self.last_active_ms = now_ms;
-            return SchedulerAction::RunDecodeBatch(plan);
+            return action;
         }
-        if let Some(lane_idx) = self.find_prefilling_lane()
-            && self.advance_lane_from_cache(lane_idx, now_ms)
-            && let Some(copy_op) = self.pending_copies.pop_front()
-        {
-            self.last_active_ms = now_ms;
-            return SchedulerAction::CopyStateSlot {
-                src_slot: copy_op.src_slot,
-                dst_slot: copy_op.dst_slot,
-            };
+        if let Some(action) = self.try_prefill_action(now_ms) {
+            return action;
         }
-        if has_prefill && let Some(plan) = self.build_prefill_plan(now_ms) {
-            self.prefer_decode_next = true;
-            self.prefill_in_flight = Some(plan.request_id);
-            self.last_active_ms = now_ms;
-            return SchedulerAction::RunPrefill(plan);
+        self.try_decode_action(now_ms)
+            .unwrap_or(SchedulerAction::Idle)
+    }
+
+    fn try_decode_action(&mut self, now_ms: u64) -> Option<SchedulerAction> {
+        if !self.has_decoding_lane() {
+            return None;
         }
-        if has_decode && let Some(plan) = self.build_decode_batch_plan(now_ms) {
-            self.prefer_decode_next = false;
-            self.decode_in_flight = true;
-            self.last_active_ms = now_ms;
-            return SchedulerAction::RunDecodeBatch(plan);
+        let plan = self.build_decode_batch_plan(now_ms)?;
+        self.prefer_decode_next = false;
+        self.prefills_since_decode = 0;
+        self.decode_in_flight = true;
+        self.last_active_ms = now_ms;
+        Some(SchedulerAction::RunDecodeBatch(plan))
+    }
+
+    /// Runs the preferred prefill, or the oldest one when the preferred lane cannot get KV pages:
+    /// the oldest request is the one that may preempt others, so it always progresses.
+    fn try_prefill_action(&mut self, now_ms: u64) -> Option<SchedulerAction> {
+        let preferred = self.find_prefilling_lane()?;
+        let oldest = self.oldest_prefilling_lane()?;
+        for lane_idx in [preferred, oldest] {
+            if self.advance_lane_from_cache(lane_idx, now_ms)
+                && let Some(copy_op) = self.pending_copies.pop_front()
+            {
+                self.last_active_ms = now_ms;
+                return Some(SchedulerAction::CopyStateSlot {
+                    src_slot: copy_op.src_slot,
+                    dst_slot: copy_op.dst_slot,
+                });
+            }
+            if let Some(plan) = self.build_prefill_plan(lane_idx, now_ms) {
+                self.record_prefill_turn(plan.request_id);
+                self.prefer_decode_next = true;
+                self.prefill_in_flight = Some(plan.request_id);
+                self.last_active_ms = now_ms;
+                return Some(SchedulerAction::RunPrefill(plan));
+            }
         }
-        SchedulerAction::Idle
+        None
+    }
+
+    fn record_prefill_turn(&mut self, request_id: RequestId) {
+        self.prefills_since_decode = if self.has_decoding_lane() {
+            self.prefills_since_decode.saturating_add(1)
+        } else {
+            0
+        };
+        for lane in self.lanes.iter_mut().flatten() {
+            if lane.request_id == request_id {
+                lane.bypassed = 0;
+            } else if lane.request_id < request_id
+                && matches!(lane.phase, RequestPhase::Prefilling { .. })
+            {
+                lane.bypassed = lane.bypassed.saturating_add(1);
+            }
+        }
     }
 
     fn admit_queued(&mut self, now_ms: u64) {
         assert_eq!(self.weight_phase, WeightPhase::Loaded);
         while let Some(free_idx) = self.lanes.iter().position(Option::is_none) {
-            if self.queue.is_empty() {
+            if self.queue.is_empty() || (!self.admission_recheck && self.active_lane_count() > 0) {
                 break;
             }
-            let free_lanes = self.lanes.iter().filter(|l| l.is_none()).count();
-            let queue_idx = if self.queue.len() > free_lanes {
-                self.select_short_suffix_queued_index().unwrap_or(0)
-            } else {
-                0
+            let Some(queue_idx) = self.select_queued_index() else {
+                self.admission_recheck = false;
+                break;
             };
             if !self.try_admit_queued(queue_idx, free_idx, now_ms) {
                 break;
             }
+            for overtaken in self.queue.iter_mut().take(queue_idx) {
+                overtaken.bypassed = overtaken.bypassed.saturating_add(1);
+            }
         }
         assert!(self.active_lane_count() <= self.config.max_lanes);
+    }
+
+    /// Picks the queued request to admit next, or none while KV pages for it are not in sight.
+    fn select_queued_index(&self) -> Option<usize> {
+        let overdue = self
+            .queue
+            .iter()
+            .position(|queued| queued.bypassed >= MAX_REQUEST_BYPASS && !self.canary.unfair_queue);
+        if let Some(idx) = overdue {
+            return self.admission_fits(idx).then_some(idx);
+        }
+        let free_lanes = self.lanes.iter().filter(|lane| lane.is_none()).count();
+        let preferred = if self.queue.len() > free_lanes {
+            self.select_short_suffix_queued_index().unwrap_or(0)
+        } else {
+            0
+        };
+        if self.admission_fits(preferred) {
+            return Some(preferred);
+        }
+        let scan_len = self.queue.len().min(QUEUE_SHORT_SUFFIX_SCAN_LIMIT);
+        (0..scan_len).find(|idx| *idx != preferred && self.admission_fits(*idx))
+    }
+
+    /// Whether the prompt fits next to the prefills already admitted, leaving each running lane a
+    /// page to grow into. Admitting more only makes lanes preempt each other.
+    fn admission_fits(&self, queue_idx: usize) -> bool {
+        let running = self.active_lane_count();
+        let Some(queued) = self.queue.get(queue_idx) else {
+            return false;
+        };
+        if running == 0 {
+            return true;
+        }
+        let full_pages = |prompt: &[u32]| {
+            let len = u32::try_from(prompt.len()).unwrap_or(u32::MAX);
+            self.config.pages_for_tokens(len.saturating_add(1))
+        };
+        let already_pinned = self
+            .find_best_prefix(&queued.req.prompt_tokens)
+            .map_or(0, |best| {
+                let pages = best.pages.iter();
+                pages
+                    .filter(|page| !self.kv_pool.is_unreferenced(**page))
+                    .count()
+            });
+        let already_pinned = u32::try_from(already_pinned).unwrap_or(0);
+        let mut needed = full_pages(&queued.req.prompt_tokens)
+            .saturating_sub(already_pinned)
+            .saturating_add(running);
+        for lane in self.lanes.iter().flatten() {
+            if matches!(lane.phase, RequestPhase::Prefilling { .. }) {
+                let held = u32::try_from(lane.kv_pages.len()).unwrap_or(u32::MAX);
+                needed =
+                    needed.saturating_add(full_pages(&lane.prompt_tokens).saturating_sub(held));
+            }
+        }
+        needed <= self.obtainable_kv_pages()
+    }
+
+    /// KV pages that are free or can be freed without preempting a lane, within the budget.
+    fn obtainable_kv_pages(&self) -> u32 {
+        let kv = self.kv_pool.stats();
+        let checkpoints = u64::from(self.gdn_bank.stats().checkpoint_slots);
+        let spare_bytes = self
+            .governor
+            .available_bytes()
+            .saturating_add(checkpoints.saturating_mul(self.config.state_slot_bytes))
+            .saturating_sub(self.config.state_slot_bytes);
+        let budget_pages =
+            u32::try_from(spare_bytes / self.config.kv_page_bytes).unwrap_or(u32::MAX);
+        kv.free_pages
+            .min(budget_pages)
+            .saturating_add(kv.cached_pages)
     }
 
     fn select_short_suffix_queued_index(&self) -> Option<usize> {
@@ -840,12 +1040,15 @@ impl Scheduler {
             return false;
         };
         let prompt_len_u64 = u64::try_from(queued.req.prompt_tokens.len()).unwrap_or(0);
-        self.total_prefix_prompt_tokens = self
-            .total_prefix_prompt_tokens
-            .saturating_add(prompt_len_u64);
-        self.total_prefix_hit_tokens = self
-            .total_prefix_hit_tokens
-            .saturating_add(u64::from(matched_tokens));
+        // A resumed request was counted when it was first admitted.
+        if queued.resumed_after.is_none() {
+            self.total_prefix_prompt_tokens = self
+                .total_prefix_prompt_tokens
+                .saturating_add(prompt_len_u64);
+            self.total_prefix_hit_tokens = self
+                .total_prefix_hit_tokens
+                .saturating_add(u64::from(matched_tokens));
+        }
         assert!(self.total_prefix_hit_tokens <= self.total_prefix_prompt_tokens);
         if let Some(src_slot) = claimed.slot
             && let Ok(copy_op) = self.gdn_bank.copy_plan(src_slot, slot_id)
@@ -879,6 +1082,8 @@ impl Scheduler {
             prefix_hints,
             kv_pos: matched_tokens,
             in_flight_chunk_len: 0,
+            bypassed: 0,
+            resumed_after: queued.resumed_after,
             decode_cp_key: None,
             prefill_cp_key: None,
             suffix_cache,
@@ -961,6 +1166,7 @@ impl Scheduler {
             return false;
         }
         let (request_id, lane_slot) = (lane.request_id, lane.slot_id);
+        let first_run = lane.resumed_after.is_none();
         let Ok(copy_op) = self.gdn_bank.copy_plan(best.slot, lane_slot) else {
             return false;
         };
@@ -983,9 +1189,11 @@ impl Scheduler {
         }
         let _ = self.phases.insert(request_id, phase);
         self.pending_copies.push_back(copy_op);
-        self.total_prefix_hit_tokens = self
-            .total_prefix_hit_tokens
-            .saturating_add(u64::from(best.tokens - prompt_cursor));
+        if first_run {
+            self.total_prefix_hit_tokens = self
+                .total_prefix_hit_tokens
+                .saturating_add(u64::from(best.tokens - prompt_cursor));
+        }
         assert!(self.total_prefix_hit_tokens <= self.total_prefix_prompt_tokens);
         true
     }
@@ -1014,8 +1222,7 @@ impl Scheduler {
         }
     }
 
-    fn build_prefill_plan(&mut self, now_ms: u64) -> Option<PrefillPlan> {
-        let lane_idx = self.find_prefilling_lane()?;
+    fn build_prefill_plan(&mut self, lane_idx: usize, now_ms: u64) -> Option<PrefillPlan> {
         let (start_pos, end_pos, prompt_len) = {
             let lane = self.lanes[lane_idx].as_ref()?;
             let RequestPhase::Prefilling { prompt_cursor } = lane.phase else {
@@ -1027,7 +1234,7 @@ impl Scheduler {
         };
         let needed_pages = self.config.pages_for_tokens(end_pos);
         if self
-            .ensure_lane_kv_pages(lane_idx, needed_pages, Eviction::AllowQueued, now_ms)
+            .ensure_pages_or_preempt(lane_idx, needed_pages, now_ms)
             .is_err()
         {
             return None;
@@ -1059,6 +1266,7 @@ impl Scheduler {
             kv_pages: lane.kv_pages.clone(),
             use_ane,
             want_logits: end_pos == prompt_len,
+            reset_state: start_pos == 0 && !self.canary.skip_slot_reset,
             prev_token_1,
             prev_token_2,
             sampling: lane.sampling,
@@ -1067,7 +1275,8 @@ impl Scheduler {
 
     fn build_decode_batch_plan(&mut self, now_ms: u64) -> Option<DecodeBatchPlan> {
         let mut decode_lanes = Vec::new();
-        for lane_idx in 0..self.lanes.len() {
+        // Oldest first: it may preempt a younger lane, which must not be in the batch by then.
+        for lane_idx in self.lanes_by_age() {
             let Some(plan) = self.build_single_decode_lane(lane_idx, now_ms) else {
                 continue;
             };
@@ -1077,10 +1286,76 @@ impl Scheduler {
         if decode_lanes.is_empty() {
             return None;
         }
-        assert!(!decode_lanes.is_empty());
+        decode_lanes.sort_by_key(|plan| plan.lane_id);
         Some(DecodeBatchPlan {
             lanes: decode_lanes,
         })
+    }
+
+    fn lanes_by_age(&self) -> Vec<usize> {
+        let mut order: Vec<(RequestId, usize)> = self
+            .lanes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, lane)| lane.as_ref().map(|lane| (lane.request_id, idx)))
+            .collect();
+        order.sort_unstable();
+        order.into_iter().map(|(_, idx)| idx).collect()
+    }
+
+    /// Gives a lane its KV pages. The oldest request may take them from the youngest, so when the
+    /// pool is full someone always finishes; every other lane waits its turn.
+    fn ensure_pages_or_preempt(
+        &mut self,
+        lane_idx: usize,
+        needed_pages: u32,
+        now_ms: u64,
+    ) -> Result<(), CoreError> {
+        loop {
+            let result =
+                self.ensure_lane_kv_pages(lane_idx, needed_pages, Eviction::AllowQueued, now_ms);
+            let by_age = self.lanes_by_age();
+            let victim = by_age.last().copied().filter(|victim| *victim != lane_idx);
+            let (Err(err), Some(victim)) = (result, victim) else {
+                return result;
+            };
+            if by_age.first() != Some(&lane_idx) || self.canary.skip_preemption {
+                return Err(err);
+            }
+            self.preempt_lane(victim, now_ms)?;
+        }
+    }
+
+    /// Returns a lane to the queue with everything it has generated so far. Resuming prefills that
+    /// history and samples the next token, so the client sees one uninterrupted stream.
+    fn preempt_lane(&mut self, lane_idx: usize, now_ms: u64) -> Result<(), CoreError> {
+        let Some(lane) = self.lanes[lane_idx].take() else {
+            return Err(CoreError::UnknownRequest);
+        };
+        self.cancel_pending_copies_for_slot(lane.slot_id, now_ms);
+        self.release_lane_resources(&lane, now_ms)?;
+        let generated = match lane.phase {
+            RequestPhase::Decoding { generated } => generated,
+            _ => lane.resumed_after.unwrap_or(0),
+        };
+        let queued = QueuedRequest {
+            id: lane.request_id,
+            req: SubmitRequest {
+                prompt_tokens: lane.history,
+                max_tokens: lane.max_tokens,
+                sampling: lane.sampling,
+                stop_tokens: lane.stop_tokens,
+                prefix_hints: lane.prefix_hints,
+            },
+            bypassed: 0,
+            resumed_after: Some(generated),
+        };
+        let at = self.queue.partition_point(|other| other.id < queued.id);
+        let _ = self.phases.insert(queued.id, RequestPhase::Queued);
+        self.queue.insert(at, queued);
+        self.queue_demand = None;
+        self.total_preempted = self.total_preempted.saturating_add(1);
+        Ok(())
     }
 
     fn build_single_decode_lane(&mut self, lane_idx: usize, now_ms: u64) -> Option<DecodeLanePlan> {
@@ -1111,7 +1386,7 @@ impl Scheduler {
             draft.horizon = 0;
             let base_pages = self.config.pages_for_tokens(pos.saturating_add(1));
             if self
-                .ensure_lane_kv_pages(lane_idx, base_pages, Eviction::AllowQueued, now_ms)
+                .ensure_pages_or_preempt(lane_idx, base_pages, now_ms)
                 .is_err()
             {
                 return None;
@@ -1154,6 +1429,8 @@ impl Scheduler {
             self.ane_policy.record_fault(now_ms);
         } else if result.ane_used {
             self.ane_policy.record_success(result.ane_us);
+        } else if !self.canary.leak_ane_probe {
+            self.ane_policy.record_unused();
         }
         if result.ane_faulted {
             assert!(self.ane_policy.stats().total_faults > 0);
@@ -1224,18 +1501,20 @@ impl Scheduler {
         };
         lane.history.push(next_token);
         lane.suffix_cache.push_token(next_token);
-        lane.phase = RequestPhase::Decoding { generated: 1 };
+        let already_sent = lane.resumed_after.unwrap_or(0);
+        let generated = already_sent.saturating_add(1);
+        lane.phase = RequestPhase::Decoding { generated };
         self.total_decode_tokens = self.total_decode_tokens.saturating_add(1);
         events.push(RequestEvent::Token {
             request_id: req_id,
             token: next_token,
-            generated_index: 0,
+            generated_index: already_sent,
         });
         let is_stop =
             next_token == self.config.eos_token_id || lane.stop_tokens.contains(&next_token);
         let finish = if is_stop {
             Some(FinishReason::Stop)
-        } else if lane.max_tokens <= 1 {
+        } else if generated >= lane.max_tokens {
             Some(FinishReason::Length)
         } else {
             None
@@ -1335,6 +1614,7 @@ impl Scheduler {
             src_slot,
             dst_slot: cp_slot,
         });
+        self.admission_recheck = true;
         if let Some(lane) = self.lanes[lane_idx].as_mut() {
             let durable = lane.prefix_hints.contains(&cursor);
             lane.prefill_cp_key = (!durable).then_some((prefix_hash, cursor));
@@ -1485,6 +1765,7 @@ impl Scheduler {
             src_slot,
             dst_slot: cp_slot,
         });
+        self.admission_recheck = true;
         if let Some(lane_mut) = self.lanes[lane_idx].as_mut() {
             lane_mut.decode_cp_key = Some((prefix_hash, cursor));
         }
@@ -1564,7 +1845,7 @@ impl Scheduler {
             _ => 0,
         };
         self.release_lane_resources(&lane, now_ms)?;
-        let _ = self.phases.insert(
+        self.record_terminal_phase(
             lane.request_id,
             RequestPhase::Completed {
                 finish_reason: reason,
@@ -1604,6 +1885,7 @@ impl Scheduler {
             self.release_kv_page_governed(*page_id, now_ms)?;
         }
         self.free_state_slot_governed(lane.slot_id, now_ms)?;
+        self.admission_recheck = true;
         self.speculator.remove_lane(lane.request_id);
         assert!(self.speculator.lane_state(lane.request_id).is_none());
         assert!(lane.slot_id.0 < self.config.max_state_slots);
@@ -1892,35 +2174,38 @@ impl Scheduler {
         Some(prompt_len.saturating_sub(prompt_cursor))
     }
 
+    fn oldest_prefilling_lane(&self) -> Option<usize> {
+        self.prefilling_lanes_by_age().first().map(|(_, idx)| *idx)
+    }
+
+    /// Prefilling lanes as (tokens remaining, lane index), oldest request first.
+    fn prefilling_lanes_by_age(&self) -> Vec<(u32, usize)> {
+        self.lanes_by_age()
+            .into_iter()
+            .filter_map(|idx| {
+                let lane = self.lanes[idx].as_ref()?;
+                Some((Self::lane_remaining_prefill(lane)?, idx))
+            })
+            .collect()
+    }
+
+    /// Oldest request first, except that a nearly finished prefill may go ahead of it a bounded
+    /// number of times.
     fn find_prefilling_lane(&self) -> Option<usize> {
-        assert!(!self.lanes.is_empty());
-        let mut first: Option<usize> = None;
-        let mut best_short: Option<(u32, usize)> = None;
-        for (idx, slot) in self.lanes.iter().enumerate() {
-            let Some(lane) = slot.as_ref() else {
-                continue;
-            };
-            let Some(remaining) = Self::lane_remaining_prefill(lane) else {
-                continue;
-            };
-            if first.is_none() {
-                first = Some(idx);
-            }
-            if remaining <= SHORT_SUFFIX_PREFILL_TOKENS {
-                let is_better = match best_short {
-                    None => true,
-                    Some((best_rem, _)) => remaining < best_rem,
-                };
-                if is_better {
-                    best_short = Some((remaining, idx));
-                }
-            }
-        }
-        let chosen = best_short.map(|(_, idx)| idx).or(first);
-        if let Some(idx) = chosen {
-            assert!(idx < self.lanes.len());
-        }
-        chosen
+        let by_age = self.prefilling_lanes_by_age();
+        let is_overdue = |idx: usize| {
+            self.lanes[idx]
+                .as_ref()
+                .is_some_and(|lane| lane.bypassed >= MAX_REQUEST_BYPASS)
+        };
+        let overdue = by_age
+            .iter()
+            .find(|(_, idx)| is_overdue(*idx) && !self.canary.unfair_prefill);
+        let short = by_age
+            .iter()
+            .filter(|(remaining, _)| *remaining <= SHORT_SUFFIX_PREFILL_TOKENS)
+            .min_by_key(|(remaining, _)| *remaining);
+        overdue.or(short).or(by_age.first()).map(|(_, idx)| *idx)
     }
 
     fn has_short_suffix_prefill(&self) -> bool {
@@ -1966,7 +2251,10 @@ impl Scheduler {
                     }
                 }
                 RequestPhase::Decoding { generated } => {
-                    let expected = prompt_len.saturating_add(generated).saturating_sub(1);
+                    let expected = prompt_len
+                        .saturating_add(generated)
+                        .saturating_sub(lane.resumed_after.unwrap_or(0))
+                        .saturating_sub(1);
                     if lane.kv_pos != expected {
                         ok = false;
                     }
