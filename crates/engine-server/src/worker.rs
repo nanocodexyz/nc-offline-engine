@@ -1123,23 +1123,33 @@ impl HardwareWorker {
 
     fn prepare_decode_lanes(&mut self, lanes: &[DecodeLanePlan]) -> Vec<PreparedDecodeLane> {
         let mut prepared = Vec::with_capacity(lanes.len());
+        let allow_spec = lanes.len() <= 4;
+        let mut multi_budget = if lanes.len() >= 2 && lanes.len() <= 4 {
+            8usize.saturating_sub(lanes.len())
+        } else {
+            usize::MAX
+        };
         for plan in lanes {
             let mut tokens = Vec::with_capacity(Q4_MAX_SPEC_TOKENS);
             tokens.push(plan.anchor_token);
-            let allow_spec = lanes.len() == 1;
             match plan.draft_strategy {
                 DraftStrategy::Pld if allow_spec => {
-                    let max_pld =
-                        usize::try_from(plan.draft_horizon.min(MAX_PLD_DRAFT_TOKENS)).unwrap_or(0);
+                    let max_pld = usize::try_from(plan.draft_horizon.min(MAX_PLD_DRAFT_TOKENS))
+                        .unwrap_or(0)
+                        .min(multi_budget);
                     let take = plan.draft_tokens.len().min(max_pld);
                     tokens.extend_from_slice(&plan.draft_tokens[..take]);
                 }
                 DraftStrategy::None | DraftStrategy::Pld => {}
                 DraftStrategy::DFlash2 { horizon } => {
-                    let max_df =
-                        usize::try_from(plan.draft_horizon.min(MAX_DRAFT_TOKENS)).unwrap_or(0);
-                    if allow_spec && self.dflash_ready && plan.draft_horizon > 0 {
-                        let effective = plan.draft_horizon.min(horizon).min(MAX_DRAFT_TOKENS);
+                    let max_df = usize::try_from(plan.draft_horizon.min(MAX_DRAFT_TOKENS))
+                        .unwrap_or(0)
+                        .min(multi_budget);
+                    if allow_spec && self.dflash_ready && max_df > 0 {
+                        let effective = u32::try_from(max_df)
+                            .unwrap_or(0)
+                            .min(horizon)
+                            .min(MAX_DRAFT_TOKENS);
                         let block_size = effective.saturating_add(1).clamp(2, 8);
                         if let Ok(draft) = self.hal.dflash_draft(
                             plan.slot_id.0,
@@ -1152,6 +1162,9 @@ impl HardwareWorker {
                         }
                     }
                 }
+            }
+            if lanes.len() >= 2 {
+                multi_budget = multi_budget.saturating_sub(tokens.len().saturating_sub(1));
             }
             let kv_pages = plan.kv_pages.iter().map(|p| p.0).collect();
             prepared.push(PreparedDecodeLane { tokens, kv_pages });

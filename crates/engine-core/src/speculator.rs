@@ -24,9 +24,9 @@ const PLD_COOLDOWN_MID_STEPS: u32 = 12;
 const PLD_COOLDOWN_MAX_STEPS: u32 = 32;
 const DFLASH_PROBE_HORIZON: u32 = 1;
 const DFLASH_HOT_EMA_BPS: u32 = 5_000;
-const DFLASH_COOLDOWN_BASE_STEPS: u32 = 8;
-const DFLASH_COOLDOWN_MID_STEPS: u32 = 24;
-const DFLASH_COOLDOWN_MAX_STEPS: u32 = 64;
+const DFLASH_COOLDOWN_BASE_STEPS: u32 = 12;
+const DFLASH_COOLDOWN_MID_STEPS: u32 = 36;
+const DFLASH_COOLDOWN_MAX_STEPS: u32 = 108;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuffixCache {
@@ -236,6 +236,7 @@ pub struct SpecLaneState {
     pub low_accept_streak: u32,
     pub marginal_streak: u32,
     pub probe_next: bool,
+    pub probe_hits: u32,
     pub pld_cooldown_steps: u32,
     pub pld_low_streak: u32,
     pub pld_copy_streak: u32,
@@ -278,6 +279,7 @@ impl SpecController {
             low_accept_streak: 0,
             marginal_streak: 0,
             probe_next: false,
+            probe_hits: 0,
             pld_cooldown_steps: 0,
             pld_low_streak: 0,
             pld_copy_streak: 0,
@@ -317,8 +319,27 @@ impl SpecController {
         history: &[u32],
         remaining_tokens: u32,
     ) -> DraftPlan {
+        self.plan_draft_with_budget(
+            req_id,
+            cache,
+            history,
+            remaining_tokens,
+            MAX_PLD_DRAFT_TOKENS,
+            self.dflash_enabled,
+        )
+    }
+
+    pub fn plan_draft_with_budget(
+        &mut self,
+        req_id: RequestId,
+        cache: &SuffixCache,
+        history: &[u32],
+        remaining_tokens: u32,
+        budget_cap: u32,
+        allow_dflash: bool,
+    ) -> DraftPlan {
         assert!(req_id.0 > 0);
-        let rem_draft = remaining_tokens.saturating_sub(1);
+        let rem_draft = remaining_tokens.saturating_sub(1).min(budget_cap);
         let max_draft = rem_draft.min(MAX_DRAFT_TOKENS);
         if max_draft == 0 {
             return DraftPlan {
@@ -331,7 +352,7 @@ impl SpecController {
         if let Some(plan) = self.try_plan_pld(req_id, cache, history, max_pld) {
             return plan;
         }
-        if self.dflash_enabled {
+        if self.dflash_enabled && allow_dflash {
             if let Some(lane) = self.lanes.get_mut(&req_id)
                 && lane.cooldown_steps > 0
             {
@@ -407,8 +428,9 @@ impl SpecController {
                 .min(usize::try_from(MAX_DRAFT_TOKENS).unwrap_or(7))
         };
         pld_tokens.truncate(target_len);
-        let strong_bypass =
-            match_len >= BYPASS_PLD_CONTEXT_LEN && pld_tokens.len() >= MIN_PLD_MATCH_TOKENS;
+        let cap_u = usize::try_from(max_draft).unwrap_or(0);
+        let strong_bypass = match_len >= BYPASS_PLD_CONTEXT_LEN
+            && pld_tokens.len() >= MIN_PLD_MATCH_TOKENS.min(cap_u).max(1);
         let (cooling, pld_low_streak) = self.lanes.get_mut(&req_id).map_or((false, 0), |lane| {
             lane.last_was_pld = false;
             if strong_bypass {
@@ -424,10 +446,16 @@ impl SpecController {
         if cooling {
             return None;
         }
-        let min_tokens = if match_len >= STRONG_PLD_CONTEXT_LEN {
-            MIN_STRONG_PLD_MATCH_TOKENS
+        let is_multistream_cap = max_draft < MAX_DRAFT_TOKENS;
+        let required_ctx = if is_multistream_cap {
+            STRONG_PLD_CONTEXT_LEN + 1
         } else {
-            if pld_low_streak > 0 {
+            STRONG_PLD_CONTEXT_LEN
+        };
+        let min_tokens = if match_len >= required_ctx {
+            MIN_STRONG_PLD_MATCH_TOKENS.min(cap_u).max(1)
+        } else {
+            if is_multistream_cap || pld_low_streak > 0 || cap_u < MIN_PLD_MATCH_TOKENS {
                 return None;
             }
             MIN_PLD_MATCH_TOKENS
@@ -520,10 +548,18 @@ impl SpecController {
                 }
             } else if draft_len == DFLASH_PROBE_HORIZON {
                 if accepted >= 1 {
-                    lane.probe_next = false;
+                    lane.probe_hits = lane.probe_hits.saturating_add(1);
+                    let needed_hits = if lane.low_accept_streak >= 2 { 2 } else { 1 };
                     lane.cooldown_steps = 0;
                     lane.marginal_streak = 0;
+                    if lane.probe_hits >= needed_hits {
+                        lane.probe_next = false;
+                        lane.probe_hits = 0;
+                    } else {
+                        lane.probe_next = true;
+                    }
                 } else {
+                    lane.probe_hits = 0;
                     lane.marginal_streak = 0;
                     lane.low_accept_streak = lane.low_accept_streak.saturating_add(1).min(3);
                     lane.cooldown_steps = Self::cooldown_for_streak(lane.low_accept_streak);
@@ -534,6 +570,7 @@ impl SpecController {
                 if accepted >= breakeven {
                     lane.low_accept_streak = 0;
                     lane.marginal_streak = 0;
+                    lane.probe_hits = 0;
                     lane.cooldown_steps = 0;
                     lane.probe_next = false;
                 } else if accepted.saturating_add(1) == breakeven
@@ -544,6 +581,7 @@ impl SpecController {
                     lane.cooldown_steps = 0;
                     lane.probe_next = false;
                 } else {
+                    lane.probe_hits = 0;
                     lane.marginal_streak = 0;
                     lane.low_accept_streak = lane.low_accept_streak.saturating_add(1).min(3);
                     lane.cooldown_steps = Self::cooldown_for_streak(lane.low_accept_streak);

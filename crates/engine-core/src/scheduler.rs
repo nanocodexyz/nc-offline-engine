@@ -6,8 +6,8 @@ use crate::radix_kv::{KvPoolStats, RadixKvPool};
 use crate::speculator::{DEFAULT_SUFFIX_CAPACITY, DraftStrategy, SpecController, SuffixCache};
 use crate::types::{
     CoreError, EngineConfig, FNV1A_OFFSET_BASIS, FinishReason, KV_PAGE_TOKENS, LaneId,
-    MAX_BATCH_LANES, MAX_QUEUE_DEPTH, PageId, RequestId, RequestPhase, SamplingParams, SlotId,
-    WeightPhase, fnv1a_u32_slice,
+    MAX_BATCH_LANES, MAX_PLD_DRAFT_TOKENS, MAX_QUEUE_DEPTH, PageId, RequestId, RequestPhase,
+    SamplingParams, SlotId, WeightPhase, fnv1a_u32_slice,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1274,12 +1274,56 @@ impl Scheduler {
     }
 
     fn build_decode_batch_plan(&mut self, now_ms: u64) -> Option<DecodeBatchPlan> {
+        let by_age = self.lanes_by_age();
+        let decoding_count = u32::try_from(
+            by_age
+                .iter()
+                .filter(|&&idx| {
+                    self.lanes[idx].as_ref().is_some_and(|lane| {
+                        matches!(lane.phase, RequestPhase::Decoding { generated } if generated < lane.max_tokens)
+                    })
+                })
+                .count(),
+        )
+        .unwrap_or(0);
+        // For multi-stream batches (B=2..4), keep total_M <= 8 to stay below the M>=9 prefill cliff
+        // and use zero-cost PLD only (serial per-lane DFlash2 drafts exceed the B>=2 breakeven).
+        // B>=5 disables speculation so no speculator state or KV pages are wasted.
+        let mut batch_draft_budget = match decoding_count {
+            0 => return None,
+            1 => MAX_PLD_DRAFT_TOKENS,
+            2..=4 => 8u32.saturating_sub(decoding_count),
+            _ => 0,
+        };
+        let allow_dflash = decoding_count == 1;
+        let mut remaining_decoding = decoding_count;
         let mut decode_lanes = Vec::new();
         // Oldest first: it may preempt a younger lane, which must not be in the batch by then.
-        for lane_idx in self.lanes_by_age() {
-            let Some(plan) = self.build_single_decode_lane(lane_idx, now_ms) else {
+        for lane_idx in by_age {
+            let is_decoding = self.lanes[lane_idx].as_ref().is_some_and(|lane| {
+                matches!(lane.phase, RequestPhase::Decoding { generated } if generated < lane.max_tokens)
+            });
+            if !is_decoding {
+                continue;
+            }
+            let lane_cap = if decoding_count == 1 {
+                batch_draft_budget
+            } else if batch_draft_budget == 0 || remaining_decoding == 0 {
+                0
+            } else {
+                // Fair share for DFlash2, while allowing PLD to use remaining budget on the last lane.
+                let share = batch_draft_budget / remaining_decoding;
+                if share > 0 { share } else { batch_draft_budget }
+            };
+            remaining_decoding = remaining_decoding.saturating_sub(1);
+            let Some(plan) =
+                self.build_single_decode_lane(lane_idx, lane_cap, allow_dflash, now_ms)
+            else {
                 continue;
             };
+            if decoding_count > 1 {
+                batch_draft_budget = batch_draft_budget.saturating_sub(plan.draft_horizon);
+            }
             decode_lanes.push(plan);
         }
         assert!(decode_lanes.len() <= usize::try_from(self.config.max_lanes).unwrap_or(8));
@@ -1358,7 +1402,13 @@ impl Scheduler {
         Ok(())
     }
 
-    fn build_single_decode_lane(&mut self, lane_idx: usize, now_ms: u64) -> Option<DecodeLanePlan> {
+    fn build_single_decode_lane(
+        &mut self,
+        lane_idx: usize,
+        draft_budget: u32,
+        allow_dflash: bool,
+        now_ms: u64,
+    ) -> Option<DecodeLanePlan> {
         let (req_id, pos, remaining) = {
             let lane = self.lanes[lane_idx].as_ref()?;
             let RequestPhase::Decoding { generated } = lane.phase else {
@@ -1372,8 +1422,14 @@ impl Scheduler {
         }
         let mut draft = {
             let lane = self.lanes[lane_idx].as_ref()?;
-            self.speculator
-                .plan_draft(req_id, &lane.suffix_cache, &lane.history, remaining)
+            self.speculator.plan_draft_with_budget(
+                req_id,
+                &lane.suffix_cache,
+                &lane.history,
+                remaining,
+                draft_budget,
+                allow_dflash,
+            )
         };
         let spec_end = pos.saturating_add(1).saturating_add(draft.horizon);
         let needed_pages = self.config.pages_for_tokens(spec_end);

@@ -700,8 +700,10 @@ fn speculator_dflash_cooldown_and_cheap_probe() -> Result<(), CoreError> {
     let mut ctrl = SpecController::new(true, CanaryFlags::none());
     let req_id = RequestId(9);
     ctrl.register_lane(req_id);
+    let initial = ctrl.plan_draft(req_id, &cache, &history, 32);
+    assert_eq!(initial.strategy, DraftStrategy::DFlash2 { horizon: 7 });
     let _ = ctrl.verify_and_update(req_id, 6, 7, 0, 1)?;
-    for _ in 0..8 {
+    for _ in 0..12 {
         let plan = ctrl.plan_draft(req_id, &cache, &history, 32);
         assert_eq!(plan.strategy, DraftStrategy::None);
     }
@@ -737,29 +739,32 @@ fn speculator_dflash_probe_backoff_promotion_and_marginal_tolerance() -> Result<
     let first = ctrl.plan_draft(req_id, &cache, &history, 32);
     assert_eq!(first.strategy, DraftStrategy::DFlash2 { horizon: 7 });
 
-    let _ = ctrl.verify_and_update(req_id, 6, 7, 1, 2)?;
+    let _ = ctrl.verify_and_update(req_id, 8, 7, 1, 2)?;
     let state1 = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
     assert_eq!(state1.low_accept_streak, 1);
-    assert_eq!(state1.cooldown_steps, 8);
+    assert_eq!(state1.cooldown_steps, 12);
     assert!(state1.probe_next);
-    assert_dflash_probe_after_cooldown(&mut ctrl, req_id, &cache, &history, 8);
+    assert_dflash_probe_after_cooldown(&mut ctrl, req_id, &cache, &history, 12);
 
-    // Failed cheap probe backs off to 24 steps.
-    let _ = ctrl.verify_and_update(req_id, 15, 1, 0, 1)?;
+    // Failed cheap probe backs off to 36 steps.
+    let _ = ctrl.verify_and_update(req_id, 21, 1, 0, 1)?;
     let state2 = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
     assert_eq!(state2.low_accept_streak, 2);
-    assert_eq!(state2.cooldown_steps, 24);
-    assert_dflash_probe_after_cooldown(&mut ctrl, req_id, &cache, &history, 24);
+    assert_eq!(state2.cooldown_steps, 36);
+    assert_dflash_probe_after_cooldown(&mut ctrl, req_id, &cache, &history, 36);
 
-    // Another failed probe backs off to 64 steps (cap).
-    let _ = ctrl.verify_and_update(req_id, 40, 1, 0, 1)?;
+    // Another failed probe backs off to 108 steps (cap).
+    let _ = ctrl.verify_and_update(req_id, 58, 1, 0, 1)?;
     let state3 = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
     assert_eq!(state3.low_accept_streak, 3);
-    assert_eq!(state3.cooldown_steps, 64);
-    assert_dflash_probe_after_cooldown(&mut ctrl, req_id, &cache, &history, 64);
+    assert_eq!(state3.cooldown_steps, 108);
+    assert_dflash_probe_after_cooldown(&mut ctrl, req_id, &cache, &history, 108);
 
-    // Accepted cheap probe promotes immediately to horizon 7.
-    let _ = ctrl.verify_and_update(req_id, 57, 1, 1, 2)?;
+    // At streak >= 2, promotion requires two consecutive K=1 probe hits.
+    let _ = ctrl.verify_and_update(req_id, 167, 1, 1, 2)?;
+    let confirm = ctrl.plan_draft(req_id, &cache, &history, 32);
+    assert_eq!(confirm.strategy, DraftStrategy::DFlash2 { horizon: 1 });
+    let _ = ctrl.verify_and_update(req_id, 169, 1, 1, 2)?;
     let promoted = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
     assert!(!promoted.probe_next);
     assert_eq!(promoted.cooldown_steps, 0);
@@ -767,9 +772,9 @@ fn speculator_dflash_probe_backoff_promotion_and_marginal_tolerance() -> Result<
     assert_eq!(full.strategy, DraftStrategy::DFlash2 { horizon: 7 });
 
     // Hot streak tolerates a single marginal (accepted=3) without cooling down.
-    let _ = ctrl.verify_and_update(req_id, 59, 7, 7, 8)?;
-    let _ = ctrl.verify_and_update(req_id, 67, 7, 7, 8)?;
-    let _ = ctrl.verify_and_update(req_id, 75, 7, 3, 4)?;
+    let _ = ctrl.verify_and_update(req_id, 171, 7, 7, 8)?;
+    let _ = ctrl.verify_and_update(req_id, 179, 7, 7, 8)?;
+    let _ = ctrl.verify_and_update(req_id, 187, 7, 3, 4)?;
     let after_marginal = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
     assert_eq!(after_marginal.cooldown_steps, 0);
     assert_eq!(after_marginal.marginal_streak, 1);
@@ -777,9 +782,9 @@ fn speculator_dflash_probe_backoff_promotion_and_marginal_tolerance() -> Result<
     assert_eq!(stay_hot.strategy, DraftStrategy::DFlash2 { horizon: 7 });
 
     // A second consecutive marginal step triggers cooldown.
-    let _ = ctrl.verify_and_update(req_id, 79, 7, 3, 4)?;
+    let _ = ctrl.verify_and_update(req_id, 191, 7, 3, 4)?;
     let cooled = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
-    assert_eq!(cooled.cooldown_steps, 8);
+    assert_eq!(cooled.cooldown_steps, 12);
     assert!(cooled.probe_next);
     Ok(())
 }
@@ -861,6 +866,83 @@ fn speculator_pld_escalates_on_long_copies_and_skips_cliff() -> Result<(), CoreE
 }
 
 #[test]
+fn scheduler_multistream_spec_budget_stays_within_eight_rows() -> Result<(), CoreError> {
+    let mut cfg = test_config();
+    cfg.max_lanes = 8;
+    cfg.max_state_slots = 16;
+    cfg.max_kv_pages = 256;
+    let mut sched = Scheduler::new(
+        cfg,
+        AnePolicyConfig::default(),
+        true,
+        CanaryFlags::none(),
+        0,
+    )?;
+
+    // Submit 2 requests with >=6-token repeated suffixes so both can use multi-stream PLD.
+    let mut prompt = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+    prompt.extend_from_slice(&[20, 30, 40, 50, 60, 70]);
+    for i in 0..2u32 {
+        let mut p = prompt.clone();
+        p[0] = 10 + i;
+        let _ = sched.submit_request(
+            SubmitRequest {
+                prompt_tokens: p,
+                max_tokens: 64,
+                sampling: SamplingParams::default(),
+                stop_tokens: Vec::new(),
+                prefix_hints: Vec::new(),
+            },
+            u64::from(i),
+        )?;
+    }
+
+    // Complete prefills until we see a 2-lane decode batch.
+    let mut now = 10u64;
+    let batch2 = loop {
+        match sched.next_action(now) {
+            SchedulerAction::RunPrefill(plan) => {
+                let _ = sched.apply_prefill_result(
+                    plan.request_id,
+                    PrefillResult {
+                        next_token: 80,
+                        ane_used: false,
+                        ane_faulted: false,
+                        gpu_us: 100,
+                        ane_us: 0,
+                    },
+                    now,
+                )?;
+            }
+            SchedulerAction::RunDecodeBatch(batch) if batch.lanes.len() == 2 => break batch,
+            SchedulerAction::RunDecodeBatch(batch) => {
+                let lanes = batch
+                    .lanes
+                    .iter()
+                    .map(|l| DecodeLaneResult {
+                        request_id: l.request_id,
+                        draft_len: l.draft_horizon,
+                        accepted_count: 0,
+                        emitted_tokens: vec![77],
+                    })
+                    .collect();
+                let _ = sched.apply_decode_result(DecodeBatchResult { lanes, gpu_us: 100 }, now)?;
+            }
+            SchedulerAction::CopyStateSlot { .. } | SchedulerAction::Idle => {}
+            _ => return Err(CoreError::InvalidState),
+        }
+        now += 1;
+    };
+    let total_rows_2: u32 = batch2.lanes.iter().map(|l| 1 + l.draft_horizon).sum();
+    assert!(total_rows_2 <= 8, "B=2 total_M={total_rows_2} exceeded 8");
+    assert!(
+        batch2.lanes.iter().any(|l| l.draft_horizon > 0),
+        "expected speculation at B=2"
+    );
+    Ok(())
+}
+
+#[test]
 fn speculator_pld_unaffected_by_dflash_backoff() -> Result<(), CoreError> {
     let mut cache = SuffixCache::new(64);
     let prompt = vec![10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30, 40];
@@ -870,13 +952,13 @@ fn speculator_pld_unaffected_by_dflash_backoff() -> Result<(), CoreError> {
     ctrl.register_lane(req_id);
     let _ = ctrl.verify_and_update(req_id, 12, 7, 0, 1)?;
     let state = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
-    assert_eq!(state.cooldown_steps, 8);
+    assert_eq!(state.cooldown_steps, 12);
     let plan = ctrl.plan_draft(req_id, &cache, &prompt, 32);
     assert_eq!(plan.strategy, DraftStrategy::Pld);
     let _ = ctrl.verify_and_update(req_id, 12, 4, 3, 4)?;
     let after = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
     assert_eq!(after.low_accept_streak, 1);
-    assert_eq!(after.cooldown_steps, 8);
+    assert_eq!(after.cooldown_steps, 12);
     Ok(())
 }
 
