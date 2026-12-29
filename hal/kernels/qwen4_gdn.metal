@@ -257,7 +257,7 @@ kernel void gdn_commit_conv_spec(
     if (lane_idx >= p.n_lanes || c >= Q4_GDN_CONV_DIM) return;
 
     Q4LaneDesc ld = lanes[lane_idx];
-    if (ld.accepted == 0u || ld.n_tokens <= 1u) return;
+    if (ld.accepted == 0u || ld.n_tokens == 0u) return;
 
     const ulong state_off = (ulong(ld.slot_id) * Q4_GDN_LAYERS + p.layer_gdn_idx) * (3u * Q4_GDN_CONV_DIM);
     device ushort *cs = conv_state + state_off;
@@ -309,7 +309,7 @@ kernel void gdn_commit_ssm_spec(
     if (vh >= Q4_GDN_V_HEADS || lane_idx >= p.n_lanes) return;
 
     Q4LaneDesc ld = lanes[lane_idx];
-    if (ld.accepted == 0u || ld.n_tokens <= 1u) return;
+    if (ld.accepted == 0u || ld.n_tokens == 0u) return;
 
     const uint val_row = tid >> 2;
     const uint col_grp = tid & 3u;
