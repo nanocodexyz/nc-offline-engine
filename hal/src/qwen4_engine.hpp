@@ -26,6 +26,10 @@ public:
     q4_status_t release_weights(std::string &err);
     q4_status_t restore_weights(std::string &err);
 
+    q4_status_t acquire_residency(q4_residency_t *out, std::string &err);
+    q4_status_t keep_residency(uint32_t *held);
+    q4_status_t drop_residency();
+
     q4_status_t reset_slot(uint32_t slot_id);
     q4_status_t copy_slot(uint32_t src_slot, uint32_t dst_slot);
     q4_status_t save_prefix_cache(uint32_t slot_id, const uint32_t *kv_pages, uint32_t n_kv_pages,

@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <memory>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 namespace q4hal {
@@ -484,6 +485,9 @@ struct Qwen4Engine::Impl {
     uint64_t kv_pool_bytes = 0;
     uint64_t state_pool_bytes = 0;
     uint64_t scratch_bytes = 0;
+    id<MTLResidencySet> state_set = nil;  // KV pages, lane state, scratch: anonymous memory
+    id<MTLResidencySet> weight_set = nil; // clean file pages; nil until first use or when unsupported
+    bool residency_held = false;
     bool weights_loaded = false;
     bool ane_loaded = false;
     bool ane_requested = false;
@@ -699,6 +703,40 @@ struct Qwen4Engine::Impl {
             "qsa_lin=%.2f qsa_core=%.2f moe_route=%.2f moe_routed=%.2f moe_shared=%.2f outhc=%.2f lmhead=%.2f\n",
             tag, M, tot, ms_embed, ms_ple, ms_hc, ms_gdn_lin, ms_gdn_core,
             ms_qsa_lin, ms_qsa_core, ms_moe_route, ms_moe_routed, ms_moe_shared, ms_outhc, ms_lmhead);
+    }
+
+    // Rebuilt whenever weights are loaded. Sets retain their allocations, so clear them before weights are freed.
+    void build_residency_sets() {
+        MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
+        NSError *nserr = nil;
+        state_set = [device newResidencySetWithDescriptor:desc error:&nserr];
+        weight_set = [device newResidencySetWithDescriptor:desc error:&nserr];
+        for (void *p : store.all_buffers()) [weight_set addAllocation:(__bridge id<MTLBuffer>)p];
+        [weight_set commit];
+        const id<MTLAllocation> state[] = {kv_pool, idx_pool, gdn_conv_state, gdn_ssm_state, ple_history,
+                                           qsa_pending_k, df_ring_k, df_ring_v, scratch_heap};
+        for (id<MTLAllocation> a : state) {
+            if (a) [state_set addAllocation:a];
+        }
+        [state_set commit];
+    }
+
+    void unwire() {
+        if (residency_held) {
+            [weight_set endResidency];
+            [state_set endResidency];
+        }
+        residency_held = false;
+    }
+
+    void clear_residency_sets() {
+        unwire();
+        for (id<MTLResidencySet> set : {weight_set, state_set}) {
+            [set removeAllAllocations];
+            [set commit];
+        }
+        weight_set = nil;
+        state_set = nil;
     }
 
     std::atomic<uint64_t> stat_ane_calls{0};
@@ -2792,7 +2830,7 @@ q4_status_t Qwen4Engine::init(const q4_hal_config_t &cfg, q4_model_info_t *info,
             info->total_metal_bytes = impl_->store.metal_bytes() + impl_->kv_pool_bytes +
                                       impl_->state_pool_bytes + impl_->scratch_bytes;
         }
-        // Zero-copy mmap buffers fault on demand so startup is sub-second; optional eager warmup via Q4_EAGER_WARMUP=1.
+        // Weights fault in on demand unless the caller acquires residency first; optional eager warmup via Q4_EAGER_WARMUP=1.
         if (std::getenv("Q4_EAGER_WARMUP") != nullptr) {
             uint32_t warm_tok = impl_->store.dims().pad_token_id;
             uint32_t warm_page = 0u;
@@ -2833,6 +2871,7 @@ void Qwen4Engine::shutdown() {
                 impl_->cs2_verify_max_surv);
     }
     @autoreleasepool {
+        impl_->clear_residency_sets();
         impl_->ane.unload();
         impl_->store.unload_metal();
         impl_->weights_loaded = false;
@@ -2844,6 +2883,7 @@ q4_status_t Qwen4Engine::release_weights(std::string &err) {
     std::lock_guard<std::mutex> lock(impl_->mu);
     (void)err;
     @autoreleasepool {
+        impl_->clear_residency_sets();
         impl_->ane.unload();
         impl_->store.unload_metal();
         impl_->weights_loaded = false;
@@ -2881,6 +2921,51 @@ q4_status_t Qwen4Engine::restore_weights(std::string &err) {
         }
         return Q4_OK;
     }
+}
+
+q4_status_t Qwen4Engine::acquire_residency(q4_residency_t *out, std::string &err) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    *out = q4_residency_t{};
+    if (!impl_->weights_loaded) {
+        err = "weights are released";
+        return Q4_ERR_STATE;
+    }
+    @autoreleasepool {
+        const auto t0 = Clock::now();
+        if (!impl_->weight_set) impl_->build_residency_sets();
+        // State first: reading 22 GB of weights would otherwise push it into the compressor just before it is needed.
+        [impl_->state_set requestResidency];
+        if (!impl_->residency_held) {
+            const uint64_t mapped = impl_->store.mapped_bytes();
+            out->paged_in_bytes = mapped - std::min(mapped, impl_->store.resident_bytes());
+            impl_->store.wire((__bridge void *)impl_->device, (__bridge void *)impl_->weight_set);
+        }
+        impl_->residency_held = impl_->weight_set != nil && impl_->state_set != nil;
+        out->elapsed_us = elapsed_us(t0);
+        return Q4_OK;
+    }
+}
+
+q4_status_t Qwen4Engine::keep_residency(uint32_t *held) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    int level = 0;
+    size_t len = sizeof(level);
+    constexpr int kPressureCritical = 4; // DISPATCH_MEMORYPRESSURE_CRITICAL
+    if (::sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, nullptr, 0) == 0 && level >= kPressureCritical) {
+        impl_->unwire();
+    }
+    if (impl_->residency_held) {
+        [impl_->state_set requestResidency];
+        [impl_->weight_set requestResidency];
+    }
+    *held = impl_->residency_held ? 1u : 0u;
+    return Q4_OK;
+}
+
+q4_status_t Qwen4Engine::drop_residency() {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->unwire();
+    return Q4_OK;
 }
 
 q4_status_t Qwen4Engine::reset_slot(uint32_t slot_id) {
@@ -4117,6 +4202,9 @@ q4_status_t Qwen4Engine::stats(q4_hal_stats_t *out) const {
     out->dflash_accepted_total = impl_->stat_dflash_accepted.load(std::memory_order_relaxed);
     out->weights_loaded = impl_->weights_loaded ? 1u : 0u;
     out->ane_loaded = impl_->ane_loaded ? 1u : 0u;
+    out->residency_held = impl_->residency_held ? 1u : 0u;
+    out->weights_mapped_bytes = impl_->store.mapped_bytes();
+    out->weights_resident_bytes = impl_->residency_held ? out->weights_mapped_bytes : impl_->store.resident_bytes();
     return Q4_OK;
 }
 

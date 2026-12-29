@@ -1330,7 +1330,7 @@ bool try_mmap_dflash_cache(id<MTLDevice> device, const std::string &cache_path,
                            uint64_t src_size, int64_t src_mtime_sec,
                            DFlashConfig &cfg,
                            std::unordered_map<std::string, DFlashTensorView> &views,
-                           void *&dflash_buf_out, void *&mmap_base_out, uint64_t &mmap_size_out) {
+                           MappedFile &map_out, void *&dflash_buf_out) {
     int fd = ::open(cache_path.c_str(), O_RDONLY);
     if (fd < 0) return false;
     struct stat st{};
@@ -1393,79 +1393,25 @@ bool try_mmap_dflash_cache(id<MTLDevice> device, const std::string &cache_path,
         parsed_views[tv.name] = std::move(tv);
     }
 
-    void *mapped = nullptr;
-    uint64_t mapped_sz = 0;
-    id<MTLBuffer> buf = [device newBufferWithLength:hdr.buf_size options:MTLResourceStorageModeShared];
-    bool loaded_direct = false;
-    if (buf) {
-        ::fcntl(fd, F_NOCACHE, 1);
-        uint8_t *dst = static_cast<uint8_t *>([buf contents]);
-        const uint64_t chunk_sz = 16ULL * 1024ULL * 1024ULL;
-        const size_t n_chunks = static_cast<size_t>((hdr.buf_size + chunk_sz - 1ULL) / chunk_sz);
-        std::atomic<bool> io_ok{true};
-        std::atomic<bool> *io_ok_ptr = &io_ok;
-        dispatch_apply(n_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
-            if (!io_ok_ptr->load(std::memory_order_relaxed)) return;
-            const uint64_t rel = static_cast<uint64_t>(c) * chunk_sz;
-            const uint64_t len = std::min(chunk_sz, hdr.buf_size - rel);
-            uint64_t done = 0;
-            while (done < len) {
-                ssize_t got = ::pread(fd, dst + rel + done, static_cast<size_t>(len - done),
-                                      static_cast<off_t>(hdr.buf_file_offset + rel + done));
-                if (got <= 0) {
-                    io_ok_ptr->store(false, std::memory_order_relaxed);
-                    return;
-                }
-                done += static_cast<uint64_t>(got);
-            }
-        });
-        loaded_direct = io_ok.load();
-        if (!loaded_direct) {
-            buf = nil;
-            ::fcntl(fd, F_NOCACHE, 0);
-        }
+    std::vector<void *> bufs;
+    MappedFile map;
+    if (!load_file_buffers((__bridge void *)device, fd, file_size, 1u, &hdr.buf_file_offset, &hdr.buf_size, map, bufs)) {
+        return false;
     }
-    if (!loaded_direct) {
-        auto map_and_wrap = [&](int prot, void *&base_out, id<MTLBuffer> __strong &buf_out) -> bool {
-            void *p = ::mmap(nullptr, static_cast<size_t>(file_size), prot, MAP_PRIVATE, fd, 0);
-            if (p == MAP_FAILED) return false;
-            ::madvise(p, static_cast<size_t>(file_size), MADV_RANDOM);
-            id<MTLBuffer> b = [device newBufferWithBytesNoCopy:static_cast<char *>(p) + hdr.buf_file_offset
-                                                        length:hdr.buf_size
-                                                       options:MTLResourceStorageModeShared
-                                                   deallocator:nil];
-            if (!b) {
-                ::munmap(p, static_cast<size_t>(file_size));
-                return false;
-            }
-            base_out = p;
-            buf_out = b;
-            return true;
-        };
-        if (!map_and_wrap(PROT_READ, mapped, buf)) {
-            if (!map_and_wrap(PROT_READ | PROT_WRITE, mapped, buf)) {
-                ::close(fd);
-                return false;
-            }
-        }
-        mapped_sz = file_size;
-    }
-    ::close(fd);
 
     views = std::move(parsed_views);
     cfg = hdr.cfg;
     cfg.metal_bytes = hdr.buf_size;
     cfg.loaded = true;
-    dflash_buf_out = (__bridge_retained void *)buf;
-    mmap_base_out = mapped;
-    mmap_size_out = mapped_sz;
+    dflash_buf_out = bufs[0];
+    map_out = map;
     return true;
 }
 
 bool load_dflash_into_metal(id<MTLDevice> device, const std::string &draft_dir_path,
                             DFlashConfig &cfg,
                             std::unordered_map<std::string, DFlashTensorView> &views,
-                            void *&dflash_buf_out, void *&mmap_base_out, uint64_t &mmap_size_out,
+                            MappedFile &map_out, void *&dflash_buf_out,
                             std::string &err) {
     if (draft_dir_path.empty()) return true;
 
@@ -1480,7 +1426,7 @@ bool load_dflash_into_metal(id<MTLDevice> device, const std::string &draft_dir_p
     const std::string cache_path = draft_dir_path + "/dflash-q8-v1.bin";
 
     if (try_mmap_dflash_cache(device, cache_path, src_size, src_mtime_sec,
-                              cfg, views, dflash_buf_out, mmap_base_out, mmap_size_out)) {
+                              cfg, views, map_out, dflash_buf_out)) {
         return true;
     }
 
@@ -1657,7 +1603,7 @@ bool load_dflash_into_metal(id<MTLDevice> device, const std::string &draft_dir_p
     }
 
     if (!try_mmap_dflash_cache(device, cache_path, src_size, src_mtime_sec,
-                               cfg, views, dflash_buf_out, mmap_base_out, mmap_size_out)) {
+                               cfg, views, map_out, dflash_buf_out)) {
         err = "failed to mmap newly built DFlash2 cache '" + cache_path + "'";
         return false;
     }
@@ -2032,116 +1978,12 @@ bool GgufStore::try_mmap_weight_cache(void *mtl_device, const std::string &cache
     }
 
     @autoreleasepool {
-        id<MTLDevice> device = (__bridge id<MTLDevice>)mtl_device;
-        void *mapped = nullptr;
-        uint64_t mapped_sz = 0;
+        MappedFile map;
         std::vector<void *> bufs;
-        bufs.reserve(hdr.n_metal_bufs);
-
-        // Prefer resident anonymous Metal shared buffers loaded via F_NOCACHE parallel pread so macOS
-        // does not evict file-backed weight pages between turns; fall back to mmap if allocation fails.
-        bool direct_ok = (std::getenv("Q4_USE_MMAP_WEIGHTS") == nullptr);
-        if (direct_ok) {
-            for (uint32_t b = 0; b < hdr.n_metal_bufs; ++b) {
-                id<MTLBuffer> mb = [device newBufferWithLength:hdr.buf_sizes[b]
-                                                       options:MTLResourceStorageModeShared];
-                if (!mb) {
-                    direct_ok = false;
-                    break;
-                }
-                bufs.push_back((__bridge_retained void *)mb);
-            }
-            if (direct_ok) {
-                ::fcntl(fd, F_NOCACHE, 1);
-                struct ReadChunk {
-                    uint8_t *dst;
-                    uint64_t file_off;
-                    uint64_t len;
-                };
-                const uint64_t kChunk = 16ULL * 1024ULL * 1024ULL;
-                std::vector<ReadChunk> chunks;
-                for (uint32_t b = 0; b < hdr.n_metal_bufs; ++b) {
-                    id<MTLBuffer> mb = (__bridge id<MTLBuffer>)bufs[b];
-                    uint8_t *base = static_cast<uint8_t *>([mb contents]);
-                    for (uint64_t rel = 0; rel < hdr.buf_sizes[b]; rel += kChunk) {
-                        chunks.push_back(ReadChunk{
-                            base + rel,
-                            hdr.buf_file_offsets[b] + rel,
-                            std::min(kChunk, hdr.buf_sizes[b] - rel),
-                        });
-                    }
-                }
-                std::atomic<bool> io_ok{true};
-                std::atomic<bool> *io_ok_ptr = &io_ok;
-                const size_t n_chunks = chunks.size();
-                const size_t n_workers = std::min<size_t>(8u, n_chunks);
-                const ReadChunk *cptr = chunks.data();
-                dispatch_apply(n_workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
-                    const size_t lo = (w * n_chunks) / n_workers;
-                    const size_t hi = ((w + 1u) * n_chunks) / n_workers;
-                    for (size_t i = lo; i < hi; ++i) {
-                        if (!io_ok_ptr->load(std::memory_order_relaxed)) return;
-                        uint64_t done = 0;
-                        while (done < cptr[i].len) {
-                            ssize_t got = ::pread(fd, cptr[i].dst + done,
-                                                  static_cast<size_t>(cptr[i].len - done),
-                                                  static_cast<off_t>(cptr[i].file_off + done));
-                            if (got <= 0) {
-                                io_ok_ptr->store(false, std::memory_order_relaxed);
-                                return;
-                            }
-                            done += static_cast<uint64_t>(got);
-                        }
-                    }
-                });
-                direct_ok = io_ok.load();
-            }
-            if (!direct_ok) {
-                for (void *prev : bufs) {
-                    id<MTLBuffer> tmp = (__bridge_transfer id<MTLBuffer>)prev;
-                    (void)tmp;
-                }
-                bufs.clear();
-                ::fcntl(fd, F_NOCACHE, 0);
-            }
+        if (!load_file_buffers(mtl_device, fd, file_size, hdr.n_metal_bufs, hdr.buf_file_offsets, hdr.buf_sizes, map, bufs)) {
+            err = "could not map or read weight cache '" + cache_path + "'";
+            return false;
         }
-
-        if (!direct_ok) {
-            auto map_and_wrap = [&](int prot, void *&base_out, std::vector<void *> &bufs_out) -> bool {
-                void *p = ::mmap(nullptr, static_cast<size_t>(file_size), prot, MAP_PRIVATE, fd, 0);
-                if (p == MAP_FAILED) return false;
-                ::madvise(p, static_cast<size_t>(file_size), MADV_RANDOM);
-                bufs_out.clear();
-                bufs_out.reserve(hdr.n_metal_bufs);
-                for (uint32_t b = 0; b < hdr.n_metal_bufs; ++b) {
-                    id<MTLBuffer> mb = [device newBufferWithBytesNoCopy:static_cast<char *>(p) + hdr.buf_file_offsets[b]
-                                                                 length:hdr.buf_sizes[b]
-                                                                options:MTLResourceStorageModeShared
-                                                            deallocator:nil];
-                    if (!mb) {
-                        for (void *prev : bufs_out) {
-                            id<MTLBuffer> tmp = (__bridge_transfer id<MTLBuffer>)prev;
-                            (void)tmp;
-                        }
-                        bufs_out.clear();
-                        ::munmap(p, static_cast<size_t>(file_size));
-                        return false;
-                    }
-                    bufs_out.push_back((__bridge_retained void *)mb);
-                }
-                base_out = p;
-                return true;
-            };
-            if (!map_and_wrap(PROT_READ, mapped, bufs)) {
-                if (!map_and_wrap(PROT_READ | PROT_WRITE, mapped, bufs)) {
-                    ::close(fd);
-                    err = "newBufferWithBytesNoCopy failed on mmap weight cache '" + cache_path + "'";
-                    return false;
-                }
-            }
-            mapped_sz = file_size;
-        }
-        ::close(fd);
 
         // Preserve shard 2 PLE fields if shard 2 was already mapped (e.g. reload_metal after unload_metal)
         const bool keep_ple = ple_ready_;
@@ -2159,8 +2001,7 @@ bool GgufStore::try_mmap_weight_cache(void *mtl_device, const std::string &cache
         }
         tensors_ = std::move(parsed);
         metal_buffers_ = std::move(bufs);
-        cache_mmap_ = mapped;
-        cache_mmap_size_ = mapped_sz;
+        weight_map_ = map;
         total_metal_bytes_ = sum_bytes;
         return true;
     }
@@ -2625,16 +2466,8 @@ void GgufStore::unload_metal() {
             dflash_buf_ = nullptr;
         }
     }
-    if (cache_mmap_ != nullptr && cache_mmap_ != MAP_FAILED) {
-        ::munmap(cache_mmap_, static_cast<size_t>(cache_mmap_size_));
-        cache_mmap_ = nullptr;
-        cache_mmap_size_ = 0;
-    }
-    if (dflash_cache_mmap_ != nullptr && dflash_cache_mmap_ != MAP_FAILED) {
-        ::munmap(dflash_cache_mmap_, static_cast<size_t>(dflash_cache_mmap_size_));
-        dflash_cache_mmap_ = nullptr;
-        dflash_cache_mmap_size_ = 0;
-    }
+    weight_map_.close();
+    dflash_map_.close();
     total_metal_bytes_ = 0;
     dflash_cfg_.metal_bytes = 0;
     dflash_cfg_.loaded = false;
@@ -2681,8 +2514,7 @@ bool GgufStore::reload_metal(void *mtl_device, std::string &err) {
         // 2. Optionally load DFlash2 draft model via zero-copy mmap cache (draft_dir + "/dflash-q8-v1.bin").
         if (enable_dflash_ && !draft_dir_path_.empty()) {
             if (!load_dflash_into_metal(device, draft_dir_path_, dflash_cfg_,
-                                        dflash_tensors_, dflash_buf_,
-                                        dflash_cache_mmap_, dflash_cache_mmap_size_, err)) {
+                                        dflash_tensors_, dflash_map_, dflash_buf_, err)) {
                 unload_metal();
                 return false;
             }
@@ -3170,6 +3002,183 @@ void GgufStore::gather_ple_fp16(const uint32_t *tokens, uint32_t n_tokens,
     } else {
         for (size_t i = 0; i < n_pend; ++i) finish_item(i);
     }
+}
+
+bool MappedFile::map(void *mtl_device, int src_fd, uint64_t file_size, uint32_t n_bufs, const uint64_t *offsets,
+                     const uint64_t *sizes, std::vector<void *> &bufs_out) {
+    id<MTLDevice> device = (__bridge id<MTLDevice>)mtl_device;
+    // MAP_SHARED is load-bearing. With MAP_PRIVATE the GPU's mapping copies every page into anonymous memory, which
+    // macOS can only reclaim by compressing it or writing it to swap. Shared pages of a read-only descriptor stay clean:
+    // the system drops them for free, and neither the CPU nor the GPU can write through to the file.
+    void *p = ::mmap(nullptr, static_cast<size_t>(file_size), PROT_READ, MAP_SHARED, src_fd, 0);
+    if (p == MAP_FAILED) return false;
+    std::vector<void *> bufs;
+    for (uint32_t b = 0; b < n_bufs; ++b) {
+        id<MTLBuffer> mb = [device newBufferWithBytesNoCopy:static_cast<char *>(p) + offsets[b]
+                                                     length:sizes[b]
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:nil];
+        if (!mb) {
+            for (void *prev : bufs) CFRelease(prev);
+            ::munmap(p, static_cast<size_t>(file_size));
+            return false;
+        }
+        bufs.push_back((__bridge_retained void *)mb);
+    }
+    base = p;
+    size = file_size;
+    fd = src_fd;
+    bufs_out = std::move(bufs);
+    return true;
+}
+
+void MappedFile::close() {
+    if (base) ::munmap(base, static_cast<size_t>(size));
+    if (fd >= 0) ::close(fd);
+    base = nullptr;
+    size = 0;
+    fd = -1;
+}
+
+uint64_t MappedFile::resident_bytes() const {
+    if (!base) return 0;
+    // A full mincore scan of 21 GB takes about 0.6 s, so sample one page in every 4 MiB.
+    const uint64_t stride = 4ULL << 20;
+    uint64_t seen = 0, hits = 0;
+    for (uint64_t off = 0; off < size; off += stride, ++seen) {
+        char state = 0;
+        if (::mincore(static_cast<char *>(base) + off, 1, &state) == 0 && (state & MINCORE_INCORE)) ++hits;
+    }
+    return seen ? static_cast<uint64_t>(static_cast<double>(size) * static_cast<double>(hits) / static_cast<double>(seen)) : 0;
+}
+
+void MappedFile::page_in(void *mtl_device, void *residency_set) const {
+    id<MTLDevice> device = (__bridge id<MTLDevice>)mtl_device;
+    id<MTLResidencySet> set = (__bridge id<MTLResidencySet>)residency_set;
+    // Sequential read-ahead fills the page cache at SSD speed; letting the GPU fault the same pages is 2 to 3x slower.
+    // Each slice is wired as soon as it is read. Reading everything first lets a busy system reclaim the early slices
+    // again, and refaulting those one page at a time tripled the cold start.
+    const uint64_t page = kPageAlign;
+    const uint64_t slice = 1ULL << 30;
+    const uint64_t step = 256ULL << 20; // ra_count is an int
+    for (uint64_t off = 0; off < size; off += slice) {
+        const uint64_t end = std::min(off + slice, size);
+        for (uint64_t at = off; at < end; at += step) {
+            struct radvisory ra{};
+            ra.ra_offset = static_cast<off_t>(at);
+            ra.ra_count = static_cast<int>(std::min(step, end - at));
+            (void)::fcntl(fd, F_RDADVISE, &ra);
+        }
+        const uint64_t len = (end - off) / page * page;
+        id<MTLBuffer> view = len == 0 ? nil
+                                      : [device newBufferWithBytesNoCopy:static_cast<char *>(base) + off
+                                                                  length:len
+                                                                 options:MTLResourceStorageModeShared
+                                                             deallocator:nil];
+        if (!view) continue;
+        [set addAllocation:view];
+        [set commit];
+        [set requestResidency];
+    }
+}
+
+namespace {
+
+// Fallback when the file cannot be mapped for the GPU: anonymous buffers filled with uncached reads. These are swappable.
+bool read_file_buffers(id<MTLDevice> device, int fd, uint32_t n_bufs, const uint64_t *offsets, const uint64_t *sizes,
+                       std::vector<void *> &bufs_out) {
+    struct ReadChunk {
+        uint8_t *dst;
+        uint64_t file_off;
+        uint64_t len;
+    };
+    const uint64_t kChunk = 16ULL * 1024ULL * 1024ULL;
+    std::vector<ReadChunk> chunks;
+    std::vector<void *> bufs;
+    bool ok = true;
+    for (uint32_t b = 0; b < n_bufs && ok; ++b) {
+        id<MTLBuffer> mb = [device newBufferWithLength:sizes[b] options:MTLResourceStorageModeShared];
+        if (!mb) {
+            ok = false;
+            break;
+        }
+        uint8_t *base = static_cast<uint8_t *>([mb contents]);
+        for (uint64_t rel = 0; rel < sizes[b]; rel += kChunk) {
+            chunks.push_back(ReadChunk{base + rel, offsets[b] + rel, std::min(kChunk, sizes[b] - rel)});
+        }
+        bufs.push_back((__bridge_retained void *)mb);
+    }
+    if (ok) {
+        ::fcntl(fd, F_NOCACHE, 1);
+        std::atomic<bool> io_ok{true};
+        std::atomic<bool> *io_ok_ptr = &io_ok;
+        const size_t n_chunks = chunks.size();
+        const size_t n_workers = std::min<size_t>(8u, n_chunks);
+        const ReadChunk *cptr = chunks.data();
+        dispatch_apply(n_workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+            const size_t lo = (w * n_chunks) / n_workers;
+            const size_t hi = ((w + 1u) * n_chunks) / n_workers;
+            for (size_t i = lo; i < hi; ++i) {
+                uint64_t done = 0;
+                while (done < cptr[i].len) {
+                    if (!io_ok_ptr->load(std::memory_order_relaxed)) return;
+                    ssize_t got = ::pread(fd, cptr[i].dst + done, static_cast<size_t>(cptr[i].len - done),
+                                          static_cast<off_t>(cptr[i].file_off + done));
+                    if (got < 0 && errno == EINTR) continue;
+                    if (got <= 0) {
+                        io_ok_ptr->store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                    done += static_cast<uint64_t>(got);
+                }
+            }
+        });
+        ok = io_ok.load();
+    }
+    if (!ok) {
+        for (void *prev : bufs) CFRelease(prev);
+        return false;
+    }
+    bufs_out = std::move(bufs);
+    return true;
+}
+
+} // namespace
+
+bool load_file_buffers(void *mtl_device, int fd, uint64_t file_size, uint32_t n_bufs, const uint64_t *offsets,
+                       const uint64_t *sizes, MappedFile &map_out, std::vector<void *> &bufs_out) {
+    // Q4_ANON_WEIGHTS=1 forces the fallback, so the difference stays measurable.
+    if (std::getenv("Q4_ANON_WEIGHTS") == nullptr &&
+        map_out.map(mtl_device, fd, file_size, n_bufs, offsets, sizes, bufs_out)) {
+        return true; // map_out owns fd
+    }
+    const bool ok = read_file_buffers((__bridge id<MTLDevice>)mtl_device, fd, n_bufs, offsets, sizes, bufs_out);
+    ::close(fd);
+    return ok;
+}
+
+uint64_t GgufStore::mapped_bytes() const { return weight_map_.size + dflash_map_.size; }
+
+uint64_t GgufStore::resident_bytes() const { return weight_map_.resident_bytes() + dflash_map_.resident_bytes(); }
+
+void GgufStore::wire(void *mtl_device, void *weight_set) const {
+    @autoreleasepool {
+        // Temporary views over the same pages as the real buffers. They only hold the pages until those are wired.
+        id<MTLDevice> device = (__bridge id<MTLDevice>)mtl_device;
+        id<MTLResidencySet> views = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+        weight_map_.page_in(mtl_device, (__bridge void *)views);
+        dflash_map_.page_in(mtl_device, (__bridge void *)views);
+        [(__bridge id<MTLResidencySet>)weight_set requestResidency];
+        [views endResidency];
+        [views removeAllAllocations];
+        [views commit];
+    }
+}
+
+std::vector<void *> GgufStore::all_buffers() const {
+    std::vector<void *> out = metal_buffers_;
+    if (dflash_buf_) out.push_back(dflash_buf_);
+    return out;
 }
 
 } // namespace q4hal

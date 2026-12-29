@@ -45,6 +45,9 @@ struct q4_hal {
     uint32_t max_kv_pages;
     uint32_t max_state_slots;
     uint32_t weights_loaded;
+    uint32_t residency_held;
+    uint32_t weights_cold;
+    uint32_t fail_next_restore;
     uint32_t ane_ready;
     uint32_t dflash_ready;
     uint64_t weights_bytes;
@@ -250,6 +253,7 @@ q4_status_t q4_hal_create(const q4_hal_config_t *cfg, q4_hal_t **out, q4_model_i
         hal->max_state_slots = STUB_MAX_SLOTS;
     }
     hal->weights_loaded = 1u;
+    hal->fail_next_restore = cfg->metallib_path && strstr(cfg->metallib_path, "fail-next-restore") != NULL;
     hal->ane_ready = cfg->enable_ane ? 1u : 0u;
     hal->dflash_ready = cfg->enable_dflash ? 1u : 0u;
     hal->weights_bytes = 64ULL * 1024ULL * 1024ULL;
@@ -291,6 +295,45 @@ q4_status_t q4_hal_release_weights(q4_hal_t *hal, char *err_buf, uint32_t err_ca
         return Q4_ERR_ARG;
     }
     hal->weights_loaded = 0u;
+    hal->residency_held = 0u;
+    hal->weights_cold = 1u;
+    return Q4_OK;
+}
+
+q4_status_t q4_hal_acquire_residency(q4_hal_t *hal, q4_residency_t *out, char *err_buf, uint32_t err_cap) {
+    if (!hal || !out) {
+        write_err(err_buf, err_cap, "stub: null argument");
+        return Q4_ERR_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!hal->weights_loaded) {
+        write_err(err_buf, err_cap, "stub: weights released");
+        return Q4_ERR_STATE;
+    }
+    if (hal->weights_cold) {
+        out->paged_in_bytes = hal->weights_bytes;
+        out->elapsed_us = 1000u;
+    }
+    hal->weights_cold = 0u;
+    hal->residency_held = 1u;
+    return Q4_OK;
+}
+
+q4_status_t q4_hal_keep_residency(q4_hal_t *hal, uint32_t *held) {
+    if (!hal || !held) {
+        return Q4_ERR_ARG;
+    }
+    *held = hal->residency_held;
+    return Q4_OK;
+}
+
+/* The stub evicts everything as soon as the hold ends, the worst case on a busy machine. */
+q4_status_t q4_hal_drop_residency(q4_hal_t *hal) {
+    if (!hal) {
+        return Q4_ERR_ARG;
+    }
+    hal->residency_held = 0u;
+    hal->weights_cold = 1u;
     return Q4_OK;
 }
 
@@ -298,6 +341,11 @@ q4_status_t q4_hal_restore_weights(q4_hal_t *hal, char *err_buf, uint32_t err_ca
     if (!hal) {
         write_err(err_buf, err_cap, "stub: null hal");
         return Q4_ERR_ARG;
+    }
+    if (hal->fail_next_restore) {
+        hal->fail_next_restore = 0u;
+        write_err(err_buf, err_cap, "stub: restore failed");
+        return Q4_ERR_IO;
     }
     hal->weights_loaded = 1u;
     return Q4_OK;
@@ -327,6 +375,11 @@ q4_status_t q4_hal_prefill(q4_hal_t *hal, const q4_prefill_req_t *req, q4_prefil
     }
     if (!hal->weights_loaded) {
         write_err(err_buf, err_cap, "stub: weights released");
+        return Q4_ERR_STATE;
+    }
+    /* Contract: computing without residency costs tens of seconds on the real HAL, so the stub refuses it. */
+    if (!hal->residency_held) {
+        write_err(err_buf, err_cap, "stub: prefill without residency");
         return Q4_ERR_STATE;
     }
     memset(out, 0, sizeof(*out));
@@ -378,6 +431,10 @@ q4_status_t q4_hal_decode_batch(q4_hal_t *hal, const q4_decode_lane_t *lanes, ui
     }
     if (!hal->weights_loaded) {
         write_err(err_buf, err_cap, "stub: weights released");
+        return Q4_ERR_STATE;
+    }
+    if (!hal->residency_held) {
+        write_err(err_buf, err_cap, "stub: decode without residency");
         return Q4_ERR_STATE;
     }
     memset(out, 0, sizeof(*out));
@@ -486,5 +543,8 @@ q4_status_t q4_hal_stats(const q4_hal_t *hal, q4_hal_stats_t *out) {
     out->dflash_accepted_total = hal->dflash_accepted_total;
     out->weights_loaded = hal->weights_loaded;
     out->ane_loaded = hal->weights_loaded ? hal->ane_ready : 0u;
+    out->weights_mapped_bytes = resident_weights;
+    out->weights_resident_bytes = hal->weights_cold ? 0ULL : resident_weights;
+    out->residency_held = hal->residency_held;
     return Q4_OK;
 }

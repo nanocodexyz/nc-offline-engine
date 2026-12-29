@@ -142,6 +142,17 @@ pub(crate) struct Q4HalStats {
     pub dflash_accepted_total: u64,
     pub weights_loaded: u32,
     pub ane_loaded: u32,
+    pub weights_mapped_bytes: u64,
+    pub weights_resident_bytes: u64,
+    pub residency_held: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Q4Residency {
+    pub paged_in_bytes: u64,
+    pub elapsed_us: u64,
 }
 
 #[repr(C)]
@@ -169,6 +180,14 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: u32,
     ) -> Q4Status;
+    fn q4_hal_acquire_residency(
+        hal: *mut Q4HalOpaque,
+        out: *mut Q4Residency,
+        err_buf: *mut c_char,
+        err_cap: u32,
+    ) -> Q4Status;
+    fn q4_hal_keep_residency(hal: *mut Q4HalOpaque, held: *mut u32) -> Q4Status;
+    fn q4_hal_drop_residency(hal: *mut Q4HalOpaque) -> Q4Status;
     fn q4_hal_reset_slot(hal: *mut Q4HalOpaque, slot_id: u32) -> Q4Status;
     fn q4_hal_copy_slot(hal: *mut Q4HalOpaque, src_slot: u32, dst_slot: u32) -> Q4Status;
     fn q4_hal_prefill(
@@ -355,6 +374,35 @@ impl HalHandle {
             return Err(format_hal_err("q4_hal_restore_weights", status, &err_buf));
         }
         Ok(())
+    }
+
+    pub(crate) fn acquire_residency(&mut self) -> Result<Q4Residency, String> {
+        assert!(!self.ptr.is_null());
+        let mut out = Q4Residency::default();
+        let mut err_buf = [0 as c_char; ERR_BUF_CAP];
+        let cap = u32::try_from(ERR_BUF_CAP).unwrap_or(512);
+        #[expect(unsafe_code, reason = "C FFI boundary to libqwen4_hal")]
+        let status =
+            unsafe { q4_hal_acquire_residency(self.ptr, &raw mut out, err_buf.as_mut_ptr(), cap) };
+        if status != Q4_OK {
+            return Err(format_hal_err("q4_hal_acquire_residency", status, &err_buf));
+        }
+        Ok(out)
+    }
+
+    /// Returns whether the hold is still in place.
+    pub(crate) fn keep_residency(&mut self) -> bool {
+        assert!(!self.ptr.is_null());
+        let mut held: u32 = 0;
+        #[expect(unsafe_code, reason = "C FFI boundary to libqwen4_hal")]
+        let status = unsafe { q4_hal_keep_residency(self.ptr, &raw mut held) };
+        status == Q4_OK && held != 0
+    }
+
+    pub(crate) fn drop_residency(&mut self) {
+        assert!(!self.ptr.is_null());
+        #[expect(unsafe_code, reason = "C FFI boundary to libqwen4_hal")]
+        let _ = unsafe { q4_hal_drop_residency(self.ptr) };
     }
 
     pub(crate) fn reset_slot(&mut self, slot_id: u32) -> Result<(), String> {

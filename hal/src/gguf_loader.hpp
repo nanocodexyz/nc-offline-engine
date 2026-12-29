@@ -125,6 +125,27 @@ struct DFlashConfig {
     uint64_t metal_bytes = 0;
 };
 
+// A weight file mapped for the GPU as clean, evictable pages.
+struct MappedFile {
+    void *base = nullptr;
+    uint64_t size = 0;
+    int fd = -1;
+
+    // Maps the file and wraps each region in a retained id<MTLBuffer>. Takes ownership of src_fd on success only.
+    bool map(void *mtl_device, int src_fd, uint64_t file_size, uint32_t n_bufs, const uint64_t *offsets,
+             const uint64_t *sizes, std::vector<void *> &bufs_out);
+    // Unmaps and closes. The caller releases the buffers first.
+    void close();
+    // Estimate from sampled pages.
+    uint64_t resident_bytes() const;
+    // Reads missing pages back and adds a wired view of each slice to the residency set.
+    void page_in(void *mtl_device, void *residency_set) const;
+};
+
+// Maps fd, or reads it into anonymous buffers if mapping fails. Always consumes fd.
+bool load_file_buffers(void *mtl_device, int fd, uint64_t file_size, uint32_t n_bufs, const uint64_t *offsets,
+                       const uint64_t *sizes, MappedFile &map_out, std::vector<void *> &bufs_out);
+
 class GgufStore {
 public:
     GgufStore();
@@ -144,6 +165,13 @@ public:
     const DFlashConfig &dflash_cfg() const { return dflash_cfg_; }
     bool is_loaded() const { return loaded_; }
     uint64_t metal_bytes() const { return total_metal_bytes_; }
+
+    // Bytes backed by clean file pages, and how many of them are in memory now. Both are 0 for the anonymous fallback.
+    uint64_t mapped_bytes() const;
+    uint64_t resident_bytes() const;
+    // Pages the mapped files in and wires weight_set, the id<MTLResidencySet> holding all_buffers().
+    void wire(void *mtl_device, void *weight_set) const;
+    std::vector<void *> all_buffers() const; // unretained id<MTLBuffer>: weights and DFlash2
 
     const TensorView *find(const std::string &name) const;
     const TensorView &require(const std::string &name) const;
@@ -194,13 +222,11 @@ private:
     };
     mutable std::vector<PleCacheSlot> ple_cache_;
 
-    void *cache_mmap_ = nullptr;
-    uint64_t cache_mmap_size_ = 0;
+    MappedFile weight_map_;
 
     std::unordered_map<std::string, DFlashTensorView> dflash_tensors_;
     void *dflash_buf_ = nullptr; // retained id<MTLBuffer>
-    void *dflash_cache_mmap_ = nullptr;
-    uint64_t dflash_cache_mmap_size_ = 0;
+    MappedFile dflash_map_;
 
     bool parse_shard1_and_plan(std::string &err);
     bool try_mmap_weight_cache(void *mtl_device, const std::string &cache_path,

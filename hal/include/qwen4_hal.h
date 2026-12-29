@@ -121,7 +121,16 @@ typedef struct {
     uint64_t dflash_accepted_total;
     uint32_t weights_loaded;
     uint32_t ane_loaded;
+    uint64_t weights_mapped_bytes;   // weights backed by clean file pages (0: anonymous, swappable fallback)
+    uint64_t weights_resident_bytes; // estimate of how much of them is in memory now
+    uint32_t residency_held;         // 1 while the GPU keeps everything wired
+    uint32_t reserved;
 } q4_hal_stats_t;
+
+typedef struct {
+    uint64_t paged_in_bytes; // weights that had to come back from SSD (estimate)
+    uint64_t elapsed_us;
+} q4_residency_t;
 
 typedef struct q4_hal q4_hal_t;
 
@@ -130,6 +139,14 @@ q4_status_t q4_hal_create(const q4_hal_config_t *cfg, q4_hal_t **out, q4_model_i
 void q4_hal_destroy(q4_hal_t *hal);
 q4_status_t q4_hal_release_weights(q4_hal_t *hal, char *err_buf, uint32_t err_cap);
 q4_status_t q4_hal_restore_weights(q4_hal_t *hal, char *err_buf, uint32_t err_cap);
+// Brings weights and GPU state into memory and wires them. Call it before the first compute after idling: the GPU would
+// otherwise fault everything in page by page.
+q4_status_t q4_hal_acquire_residency(q4_hal_t *hal, q4_residency_t *out, char *err_buf, uint32_t err_cap);
+// Metal unwires idle allocations after about two seconds, so repeat this at least once a second to stay resident.
+// Drops the hold instead, and writes 0 to held, when the system is critically short of memory.
+q4_status_t q4_hal_keep_residency(q4_hal_t *hal, uint32_t *held);
+// Unwires. Weights stay mapped as clean pages that macOS can reclaim without writing to swap.
+q4_status_t q4_hal_drop_residency(q4_hal_t *hal);
 q4_status_t q4_hal_reset_slot(q4_hal_t *hal, uint32_t slot_id);
 q4_status_t q4_hal_copy_slot(q4_hal_t *hal, uint32_t src_slot, uint32_t dst_slot);
 q4_status_t q4_hal_save_prefix_cache(q4_hal_t *hal, uint32_t slot_id,

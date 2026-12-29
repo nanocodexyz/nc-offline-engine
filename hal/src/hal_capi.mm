@@ -71,6 +71,27 @@ q4_status_t q4_hal_restore_weights(q4_hal_t *hal, char *err_buf, uint32_t err_ca
     return st;
 }
 
+q4_status_t q4_hal_acquire_residency(q4_hal_t *hal, q4_residency_t *out, char *err_buf, uint32_t err_cap) {
+    if (!hal || !out) {
+        write_err(err_buf, err_cap, "q4_hal_acquire_residency: null argument");
+        return Q4_ERR_ARG;
+    }
+    std::string err;
+    q4_status_t st = hal->engine.acquire_residency(out, err);
+    if (st != Q4_OK) write_err(err_buf, err_cap, err);
+    return st;
+}
+
+q4_status_t q4_hal_keep_residency(q4_hal_t *hal, uint32_t *held) {
+    if (!hal || !held) return Q4_ERR_ARG;
+    return hal->engine.keep_residency(held);
+}
+
+q4_status_t q4_hal_drop_residency(q4_hal_t *hal) {
+    if (!hal) return Q4_ERR_ARG;
+    return hal->engine.drop_residency();
+}
+
 q4_status_t q4_hal_reset_slot(q4_hal_t *hal, uint32_t slot_id) {
     if (!hal) return Q4_ERR_ARG;
     return hal->engine.reset_slot(slot_id);

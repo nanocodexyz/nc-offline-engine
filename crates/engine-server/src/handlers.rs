@@ -22,7 +22,8 @@ use crate::http::{
     write_sse_headers,
 };
 use crate::worker::{
-    SharedState, StatusSnapshot, StreamEvent, WorkerCommand, prepare_submit_request,
+    ResidencyStatus, SharedState, StatusSnapshot, StreamEvent, WorkerCommand,
+    prepare_submit_request,
 };
 
 const DISCONNECT_POLL_MS: u64 = 25;
@@ -157,6 +158,7 @@ fn handle_status(
             prefix_prompt_tokens_total: 0,
             ssd_prefix_hits: 0,
             uptime_seconds: shared.uptime_seconds(),
+            residency: ResidencyStatus::default(),
         };
         let _ = write_json_response(stream, 200, &body);
         return;

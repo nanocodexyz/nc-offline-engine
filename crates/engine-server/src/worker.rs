@@ -38,6 +38,11 @@ use crate::hal_ffi::{
 };
 
 const IDLE_POLL_MS: u64 = 25;
+/// How long the GPU keeps 23 GB wired after the last compute. Afterwards macOS may reclaim the weights, and the next
+/// request pays for whatever it took. Long enough for a pause between turns, short enough to give the memory back.
+const DEFAULT_RESIDENCY_HOLD_SECS: u64 = 60;
+/// Metal unwires idle allocations after about two seconds unless residency is requested again.
+const RESIDENCY_BEAT_MS: u64 = 500;
 const PREFILL_CHUNK_TOKENS: u32 = 1024;
 const DEFAULT_ANE_MIN_TOKENS: u32 = 64;
 const MIN_SSD_PREFIX_PAGES: u32 = MIN_SSD_PREFIX_TOKENS / KV_PAGE_TOKENS;
@@ -228,6 +233,68 @@ pub(crate) struct StatusSnapshot {
     pub prefix_prompt_tokens_total: u64,
     pub ssd_prefix_hits: u64,
     pub uptime_seconds: u64,
+    #[serde(flatten)]
+    pub residency: ResidencyStatus,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub(crate) struct ResidencyStatus {
+    /// True while the GPU keeps weights wired, so a request starts warm.
+    pub residency_held: bool,
+    /// 0 when weights are anonymous memory, which macOS can only swap out.
+    pub weights_mapped_bytes: u64,
+    pub weights_resident_bytes: u64,
+    pub cold_starts_total: u64,
+    pub last_cold_start_ms: u64,
+    pub last_cold_start_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStep {
+    None,
+    Beat,
+    Drop,
+}
+
+/// Decides when an idle worker keeps, or gives up, wired memory.
+#[derive(Debug, Clone, Copy)]
+struct ResidencyHold {
+    hold_ms: u64,
+    held: bool,
+    last_compute_ms: u64,
+    last_beat_ms: u64,
+}
+
+impl ResidencyHold {
+    fn new(hold_ms: u64) -> Self {
+        Self {
+            hold_ms,
+            held: false,
+            last_compute_ms: 0,
+            last_beat_ms: 0,
+        }
+    }
+
+    fn on_compute(&mut self, now_ms: u64) {
+        self.held = true;
+        self.last_compute_ms = now_ms;
+        self.last_beat_ms = now_ms;
+    }
+
+    fn on_idle(&mut self, now_ms: u64) -> HoldStep {
+        if !self.held {
+            return HoldStep::None;
+        }
+        if now_ms.saturating_sub(self.last_compute_ms) >= self.hold_ms {
+            self.held = false;
+            return HoldStep::Drop;
+        }
+        if now_ms.saturating_sub(self.last_beat_ms) < RESIDENCY_BEAT_MS {
+            return HoldStep::None;
+        }
+        self.last_beat_ms = now_ms;
+        HoldStep::Beat
+    }
 }
 
 pub(crate) enum WorkerCommand {
@@ -313,6 +380,9 @@ struct RequestTrace {
     ssd_hit_tok: u32,
     ssd_load_ms: u64,
     ssd_save_ms: u64,
+    idle_ms: u64,
+    cold_ms: u64,
+    cold_bytes: u64,
     prev_lcp_tok: u32,
     prev_full_lcp_tok: u32,
     diff_snippet: String,
@@ -363,6 +433,9 @@ struct HardwareWorker {
     started_at: Instant,
     last_prompt_tokens: Vec<u32>,
     last_full_tokens: Vec<u32>,
+    hold: ResidencyHold,
+    residency: ResidencyStatus,
+    restore_failed: bool,
 }
 
 pub(crate) fn run_worker_thread(
@@ -460,10 +533,42 @@ impl HardwareWorker {
             started_at,
             last_prompt_tokens: Vec::new(),
             last_full_tokens: Vec::new(),
+            hold: ResidencyHold::new(residency_hold_ms()),
+            residency: ResidencyStatus::default(),
+            restore_failed: false,
         })
     }
 
+    /// Every path that computes goes through here first. Returns what a cold start cost.
+    fn ensure_resident(&mut self) -> (u64, u64) {
+        if self.hold.held {
+            self.hold.on_compute(self.now_ms());
+            return (0, 0);
+        }
+        // On failure the request still runs: the GPU faults the weights in itself, only slower.
+        let Ok(res) = self.hal.acquire_residency() else {
+            return (0, 0);
+        };
+        self.hold.on_compute(self.now_ms());
+        let cold_ms = res.elapsed_us / 1000;
+        if res.paged_in_bytes > 0 {
+            self.residency.cold_starts_total = self.residency.cold_starts_total.saturating_add(1);
+            self.residency.last_cold_start_ms = cold_ms;
+            self.residency.last_cold_start_bytes = res.paged_in_bytes;
+        }
+        (cold_ms, res.paged_in_bytes)
+    }
+
+    fn step_residency_hold(&mut self) {
+        match self.hold.on_idle(self.now_ms()) {
+            HoldStep::None => {}
+            HoldStep::Beat => self.hold.held = self.hal.keep_residency(),
+            HoldStep::Drop => self.hal.drop_residency(),
+        }
+    }
+
     fn warm_metal_tables(&mut self) {
+        let _ = self.ensure_resident();
         let tok = [self.stop_filter.pad];
         let pages = [0_u32];
         let args = PrefillArgs {
@@ -500,6 +605,7 @@ impl HardwareWorker {
             let action = self.scheduler.next_action(now);
             match action {
                 SchedulerAction::Idle => {
+                    self.step_residency_hold();
                     if self.wait_for_command(cmd_rx) {
                         break;
                     }
@@ -570,6 +676,7 @@ impl HardwareWorker {
             meta,
         } = prepared;
         let submitted_at = Instant::now();
+        let idle_ms = self.now_ms().saturating_sub(self.hold.last_compute_ms);
         let prompt_len = u32::try_from(submit.prompt_tokens.len()).unwrap_or(u32::MAX);
         let hints = submit.prefix_hints.clone();
         let prompt_ids = submit.prompt_tokens.clone();
@@ -581,6 +688,12 @@ impl HardwareWorker {
         let ram_hit_before = self
             .scheduler
             .find_ram_prefix_match_len(&submit.prompt_tokens);
+        // Released weights are restored by the scheduler, which charges the cost to this request.
+        let (cold_ms, cold_bytes) = if self.weights_loaded() {
+            self.ensure_resident()
+        } else {
+            (0, 0)
+        };
         let (ssd_hit_tok, ssd_load_ms) = self.try_hydrate_ssd_prefix(&submit.prompt_tokens, now);
         let ram_hit_tok = if ssd_hit_tok > 0 { 0 } else { ram_hit_before };
         let req_id = match self.scheduler.submit_request(submit, now) {
@@ -609,6 +722,9 @@ impl HardwareWorker {
             ssd_hit_tok,
             ssd_load_ms,
             ssd_save_ms: 0,
+            idle_ms,
+            cold_ms,
+            cold_bytes,
             prev_lcp_tok: u32::try_from(prev_lcp).unwrap_or(u32::MAX),
             prev_full_lcp_tok: u32::try_from(prev_full_lcp).unwrap_or(u32::MAX),
             diff_snippet,
@@ -646,6 +762,13 @@ impl HardwareWorker {
             trace,
         };
         let _ = self.active.insert(req_id, stream);
+        if self.restore_failed {
+            self.handle_restore_weights();
+        }
+    }
+
+    fn weights_loaded(&self) -> bool {
+        self.hold.held || self.hal.stats().is_ok_and(|s| s.weights_loaded != 0)
     }
 
     fn try_hydrate_ssd_prefix(&mut self, prompt_tokens: &[u32], now_ms: u64) -> (u32, u64) {
@@ -803,14 +926,31 @@ impl HardwareWorker {
 
     fn handle_release_weights(&mut self) {
         if self.hal.release_weights().is_ok() {
+            self.hold.held = false;
             let _ = self.scheduler.apply_weights_released(self.now_ms());
         }
     }
 
     fn handle_restore_weights(&mut self) {
-        if self.hal.restore_weights().is_ok() {
-            let _ = self.scheduler.apply_weights_restored(self.now_ms());
+        let t0 = Instant::now();
+        if let Err(err) = self.hal.restore_weights() {
+            // The scheduler stays in its restoring phase and would never answer. Fail these requests and let the
+            // next one try again.
+            self.restore_failed = true;
+            let waiting: Vec<RequestId> = self.active.keys().copied().collect();
+            for request_id in waiting {
+                self.fail_request(request_id, err.clone());
+            }
+            return;
         }
+        self.restore_failed = false;
+        let (_, cold_bytes) = self.ensure_resident();
+        let cold_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        for stream in self.active.values_mut() {
+            stream.trace.cold_ms = stream.trace.cold_ms.saturating_add(cold_ms);
+            stream.trace.cold_bytes = stream.trace.cold_bytes.saturating_add(cold_bytes);
+        }
+        let _ = self.scheduler.apply_weights_restored(self.now_ms());
     }
 
     fn handle_prefill(&mut self, plan: &PrefillPlan) {
@@ -829,6 +969,7 @@ impl HardwareWorker {
             top_p: plan.sampling.top_p,
             rng_seed: plan.sampling.seed,
         };
+        let _ = self.ensure_resident();
         let now = self.now_ms();
         let pf_t0 = Instant::now();
         // The HAL carries recurrent state per slot and never clears it by itself. Without a reset,
@@ -910,6 +1051,7 @@ impl HardwareWorker {
             })
             .collect();
 
+        let _ = self.ensure_resident();
         let now = self.now_ms();
         match self.hal.decode_batch(&lane_args) {
             Ok(out) => {
@@ -1171,6 +1313,12 @@ impl HardwareWorker {
             prefix_prompt_tokens_total: sched.total_prefix_prompt_tokens,
             ssd_prefix_hits: self.ssd_prefix_hits,
             uptime_seconds: self.shared.uptime_seconds(),
+            residency: ResidencyStatus {
+                residency_held: hal_stats.residency_held != 0,
+                weights_mapped_bytes: hal_stats.weights_mapped_bytes,
+                weights_resident_bytes: hal_stats.weights_resident_bytes,
+                ..self.residency
+            },
         }
     }
 }
@@ -1234,6 +1382,15 @@ fn send_content(tx: &Sender<StreamEvent>, text: String) -> bool {
         || tx
             .send(StreamEvent::Delta(StreamDelta::Content(text)))
             .is_ok()
+}
+
+/// `NC_OFFLINE_RESIDENCY_HOLD_SECS` overrides the hold; 0 gives memory back as soon as the server is idle.
+fn residency_hold_ms() -> u64 {
+    std::env::var("NC_OFFLINE_RESIDENCY_HOLD_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_RESIDENCY_HOLD_SECS)
+        .saturating_mul(1000)
 }
 
 /// Expects a validated request. Greedy unless the client asks for sampling, while the default in
@@ -1462,7 +1619,7 @@ fn build_trace_json(
     let decode_ms = total_ms.saturating_sub(ttft_ms);
     let decode_tok_s = rate_tok_s(gen_tok.saturating_sub(1), decode_ms);
     let pf_tok_s = rate_tok_s(t.prefill_tok, t.prefill_wall_ms);
-    serde_json::json!({
+    let mut entry = serde_json::json!({
         "event": "req_done", "req_id": request_id.0, "n_msgs": t.meta.n_msgs,
         "n_tools": t.meta.n_tools, "effort": t.meta.effort, "temp": t.meta.temperature,
         "max_tok": t.meta.max_tokens, "prompt_tok": prompt_tokens, "ram_hit": t.ram_hit_tok,
@@ -1477,7 +1634,18 @@ fn build_trace_json(
         "pld_steps": t.pld_steps, "pld_acc": t.pld_acc, "think_ch": t.think_chars,
         "content_ch": t.content_chars, "tools_out": t.tool_calls, "finish": finish,
         "diff_at": t.diff_snippet,
-    })
+    });
+    // Added separately: one more key in the literal above exceeds the macro recursion limit.
+    if let Some(map) = entry.as_object_mut() {
+        for (key, value) in [
+            ("idle_ms", t.idle_ms),
+            ("cold_ms", t.cold_ms),
+            ("cold_mb", t.cold_bytes / 1_000_000),
+        ] {
+            let _ = map.insert(key.to_owned(), value.into());
+        }
+    }
+    entry
 }
 
 fn rate_tok_s(tokens: u32, ms: u64) -> f64 {
@@ -1521,4 +1689,225 @@ fn format_diff_snippet(
         .take(120)
         .collect();
     format!("@{idx}: {cleaned}")
+}
+
+#[cfg(test)]
+mod residency_hold_tests {
+    use super::{HoldStep, RESIDENCY_BEAT_MS, ResidencyHold};
+
+    #[test]
+    fn hold_beats_while_idle_then_gives_memory_back_once() {
+        let mut hold = ResidencyHold::new(60_000);
+        assert_eq!(hold.on_idle(0), HoldStep::None);
+        hold.on_compute(1_000);
+        let (mut last_beat, mut drops) = (1_000, Vec::new());
+        for now in (1_000..200_000).step_by(25) {
+            match hold.on_idle(now) {
+                HoldStep::Beat => {
+                    // Metal unwires after about two seconds without a beat.
+                    assert!(now - last_beat <= 2 * RESIDENCY_BEAT_MS);
+                    last_beat = now;
+                }
+                HoldStep::Drop => drops.push(now),
+                HoldStep::None => {}
+            }
+        }
+        assert_eq!(drops, vec![61_000]);
+        assert!(last_beat >= 60_000);
+        assert!(!hold.held);
+    }
+
+    #[test]
+    fn compute_extends_the_hold_and_zero_drops_at_once() {
+        let mut hold = ResidencyHold::new(1_000);
+        hold.on_compute(0);
+        hold.on_compute(900);
+        assert_ne!(hold.on_idle(1_500), HoldStep::Drop);
+        assert_eq!(hold.on_idle(1_900), HoldStep::Drop);
+        let mut none = ResidencyHold::new(0);
+        none.on_compute(5);
+        assert_eq!(none.on_idle(5), HoldStep::Drop);
+    }
+}
+
+/// Idle-then-request cycles through the real worker loop. The stub refuses to compute without residency and forgets
+/// every page when the hold ends.
+#[cfg(all(test, stub_hal))]
+mod idle_cycle_tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
+    use std::thread;
+    use std::time::Duration;
+
+    use engine_core::scheduler::SubmitRequest;
+    use engine_core::types::SamplingParams;
+
+    use super::{
+        HardwareWorker, PreparedSubmit, RequestTraceMeta, ResidencyHold, SharedState,
+        StatusSnapshot, StreamEvent, WorkerCommand,
+    };
+    use crate::cli::{ResolvedModelPaths, ServerConfig};
+
+    struct StopOnDrop<'a>(&'a SyncSender<WorkerCommand>);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.send(WorkerCommand::Shutdown);
+        }
+    }
+
+    fn with_worker(
+        hold_ms: u64,
+        idle_release_secs: u64,
+        metallib: &str,
+        drive: impl FnOnce(&SyncSender<WorkerCommand>),
+    ) {
+        let cfg = ServerConfig {
+            idle_release_secs,
+            ..ServerConfig::default()
+        };
+        let paths = ResolvedModelPaths {
+            shard1: PathBuf::from("stub.gguf"),
+            shard2: None,
+            draft_dir: None,
+            metallib: PathBuf::from(metallib),
+            has_real_gguf: false,
+        };
+        let (tx, rx) = sync_channel(16);
+        thread::scope(|s| {
+            let _ = s.spawn(move || {
+                let worker = HardwareWorker::init(&cfg, &paths, Arc::new(SharedState::new(4096)));
+                assert!(worker.is_ok());
+                if let Ok(mut worker) = worker {
+                    worker.hold = ResidencyHold::new(hold_ms);
+                    worker.warm_metal_tables();
+                    worker.run_loop(&rx);
+                }
+            });
+            // Also stops the worker when an assertion in drive panics; the scope would otherwise wait forever.
+            let _stop = StopOnDrop(&tx);
+            drive(&tx);
+        });
+    }
+
+    fn submit(tx: &SyncSender<WorkerCommand>) -> Receiver<StreamEvent> {
+        let (stream_tx, stream_rx) = channel();
+        let sent = tx.send(WorkerCommand::Submit {
+            prepared: Box::new(PreparedSubmit {
+                submit: SubmitRequest {
+                    prompt_tokens: b"hello".iter().map(|&b| u32::from(b)).collect(),
+                    max_tokens: 32,
+                    sampling: SamplingParams {
+                        temperature: 0.0,
+                        top_k: 1,
+                        top_p: 1.0,
+                        seed: 0,
+                    },
+                    stop_tokens: vec![257],
+                    prefix_hints: Vec::new(),
+                },
+                thinking: false,
+                tool_schemas: super::ToolSchemas::default(),
+                stop_sequences: Vec::new(),
+                meta: RequestTraceMeta {
+                    n_msgs: 1,
+                    n_tools: 0,
+                    effort: "none",
+                    tokenize_ms: 0,
+                    temperature: 0.0,
+                    max_tokens: 32,
+                },
+            }),
+            stream_tx,
+        });
+        assert!(sent.is_ok());
+        stream_rx
+    }
+
+    /// True when the request finished, false when it failed. Never answering fails the test.
+    fn outcome(rx: &Receiver<StreamEvent>) -> bool {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(StreamEvent::Finished { .. }) => return true,
+                Ok(StreamEvent::Error { .. }) => return false,
+                Ok(_) => {}
+                Err(err) => {
+                    assert!(err.to_string().is_empty(), "request never answered: {err}");
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn status_when(
+        tx: &SyncSender<WorkerCommand>,
+        ready: impl Fn(&StatusSnapshot) -> bool,
+    ) -> Option<StatusSnapshot> {
+        for _ in 0..200 {
+            let (reply_tx, reply_rx) = sync_channel(1);
+            let _ = tx.send(WorkerCommand::Status { reply_tx });
+            if let Ok(snap) = reply_rx.recv_timeout(Duration::from_secs(5))
+                && ready(&snap)
+            {
+                return Some(snap);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    #[test]
+    fn request_after_the_hold_pages_weights_in_before_computing() {
+        with_worker(100, 0, "stub", |tx| {
+            assert!(outcome(&submit(tx)));
+            let idle = status_when(tx, |s| !s.residency.residency_held);
+            assert!(idle.is_some_and(|s| s.weights_loaded
+                && s.residency.weights_resident_bytes == 0
+                && s.residency.cold_starts_total == 0));
+            assert!(outcome(&submit(tx)));
+            let after = status_when(tx, |s| s.residency.cold_starts_total == 1);
+            assert!(after.is_some_and(|s| s.residency.last_cold_start_bytes > 0));
+        });
+    }
+
+    #[test]
+    fn requests_inside_the_hold_stay_warm() {
+        with_worker(60_000, 0, "stub", |tx| {
+            for _ in 0..3 {
+                assert!(outcome(&submit(tx)));
+                thread::sleep(Duration::from_millis(60));
+            }
+            let snap = status_when(tx, |_| true);
+            assert!(
+                snap.is_some_and(
+                    |s| s.residency.residency_held && s.residency.cold_starts_total == 0
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn full_release_drops_everything_and_the_next_request_restores_it() {
+        with_worker(100, 1, "stub", |tx| {
+            assert!(outcome(&submit(tx)));
+            let released = status_when(tx, |s| !s.weights_loaded);
+            assert!(released.is_some_and(
+                |s| !s.residency.residency_held && s.residency.weights_mapped_bytes == 0
+            ));
+            assert!(outcome(&submit(tx)));
+            let snap = status_when(tx, |s| s.residency.cold_starts_total == 1);
+            assert!(snap.is_some_and(|s| s.weights_loaded));
+        });
+    }
+
+    #[test]
+    fn failed_restore_answers_with_an_error_and_the_next_request_retries() {
+        with_worker(100, 1, "fail-next-restore", |tx| {
+            assert!(outcome(&submit(tx)));
+            assert!(status_when(tx, |s| !s.weights_loaded).is_some());
+            assert!(!outcome(&submit(tx)));
+            assert!(outcome(&submit(tx)));
+        });
+    }
 }

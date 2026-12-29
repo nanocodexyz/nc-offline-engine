@@ -648,7 +648,10 @@ fn a_large_json_response_reaches_a_slow_reader_whole() {
         json!({"max_tokens": 60_000}),
     );
     let conn = server.open(CHAT, &body);
-    server.wait_active(1);
+    // A fast machine can finish between two polls, so wait for the work and not for the lane.
+    server.wait_for("60000 tokens generated", |s| {
+        s.get("/status").json()["decode_tokens_total"].as_u64() >= Some(59_999)
+    });
     server.wait_active(0);
     let resp = read_after(conn, Duration::from_millis(500));
     let content = resp.json()["choices"][0]["message"]["content"].clone();
@@ -904,4 +907,24 @@ fn previous_response_id_is_refused_because_nothing_is_stored() {
     let server = Server::start();
     let body = json!({"model": "offline", "input": "hi", "previous_response_id": "resp_1"});
     server.responses(&body).assert_error(400);
+}
+
+#[test]
+fn a_small_kv_pool_shared_by_many_requests_still_finishes_all_of_them() {
+    let server = Server::start_with(&["--max-kv-pages", "40"]);
+    thread::scope(|scope| {
+        for i in 0..24 {
+            let server = &server;
+            scope.spawn(move || {
+                let body = with(
+                    chat_body(&format!("{i} stub_loop {}", emit("0123456789"))),
+                    json!({"max_tokens": 200}),
+                );
+                let resp = server.chat(&body);
+                assert_eq!(resp.status, 200, "{}", resp.text());
+                assert_eq!(resp.json()["usage"]["completion_tokens"], 200);
+            });
+        }
+    });
+    assert_eq!(server.chat(&chat_body("hi")).status, 200);
 }
