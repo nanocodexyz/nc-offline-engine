@@ -22,7 +22,7 @@ ENGINE_OBJS := $(BUILD_DIR)/qwen4_engine.o $(BUILD_DIR)/hal_capi.o
 ALL_OBJS := $(BUILD_DIR)/gguf_loader.o $(BUILD_DIR)/ane_prefill.o $(ENGINE_OBJS)
 LIB_OUT := $(BUILD_DIR)/libqwen4_hal.a
 
-.PHONY: all shaders engine_objs lib clean
+.PHONY: all shaders engine_objs lib clean test-topk
 
 all: shaders engine_objs
 
@@ -47,5 +47,18 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.mm $(INC_DIR)/*.h $(SRC_DIR)/*.hpp $(KERNEL_DIR)/
 $(LIB_OUT): $(ALL_OBJS)
 	$(AR) rcs $@ $(ALL_OBJS)
 
+# Sampling top-64 kernel + CPU sampler. Needs a GPU but no model: exits non-zero on a wrong
+# candidate, a broken seed, or a kernel over its time budget.
+TEST_FRAMEWORKS := -framework Metal -framework Foundation -framework IOSurface \
+                   -framework CoreFoundation -framework Accelerate
+
+$(BUILD_DIR)/test_topk: tests/test_topk.mm $(SRC_DIR)/qwen4_engine.mm $(INC_DIR)/*.h $(SRC_DIR)/*.hpp \
+                        $(KERNEL_DIR)/qwen4_abi.h $(BUILD_DIR)/gguf_loader.o $(BUILD_DIR)/ane_prefill.o
+	$(CXX) $(CXXFLAGS) -Wno-unused-function $< $(BUILD_DIR)/gguf_loader.o $(BUILD_DIR)/ane_prefill.o \
+		$(TEST_FRAMEWORKS) -o $@
+
+test-topk: $(BUILD_DIR)/test_topk $(METALLIB_OUT)
+	$(BUILD_DIR)/test_topk $(METALLIB_OUT)
+
 clean:
-	rm -rf $(BUILD_DIR)/*.air $(BUILD_DIR)/*.o $(METALLIB_OUT) $(LIB_OUT)
+	rm -rf $(BUILD_DIR)/*.air $(BUILD_DIR)/*.o $(METALLIB_OUT) $(LIB_OUT) $(BUILD_DIR)/test_topk

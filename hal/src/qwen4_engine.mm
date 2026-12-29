@@ -81,6 +81,14 @@ inline uint32_t sample_from_topk64(const Q4TopKCandidate *cands, uint32_t top_k,
     return cands[cutoff - 1u].token_id;
 }
 
+// RNG seed for the token sampled at the end of a prefill / for row `row` of a decode lane.
+inline uint64_t prefill_sample_seed(const q4_prefill_req_t &req) {
+    return req.rng_seed + req.start_pos + req.n_tokens;
+}
+inline uint64_t decode_sample_seed(const q4_decode_lane_t &lane, uint32_t row) {
+    return lane.rng_seed + lane.pos + row;
+}
+
 struct LayerViews {
     bool is_qsa = false;
     uint32_t gdn_idx = 0;
@@ -301,6 +309,19 @@ struct Pipelines {
     id<MTLComputePipelineState> dflash_gate_up_swiglu_q8_0_m8 = nil;
     id<MTLComputePipelineState> dflash_swiglu = nil;
 };
+
+// Exact top-64 of each logits row [M, vocab] -> out [M, 64], best first (higher logit, then lower token id).
+inline void encode_logits_topk64(id<MTLComputeCommandEncoder> enc, const Pipelines &pso,
+                                 id<MTLBuffer> logits, id<MTLBuffer> scratch, id<MTLBuffer> out,
+                                 uint32_t M, uint32_t vocab) {
+    (void)scratch;
+    [enc setComputePipelineState:pso.logits_topk64];
+    [enc setBuffer:logits offset:0 atIndex:0];
+    [enc setBuffer:out offset:0 atIndex:1];
+    [enc setBytes:&M length:sizeof(M) atIndex:2];
+    [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
 
 } // namespace
 
@@ -2100,12 +2121,7 @@ struct Qwen4Engine::Impl {
         }
 
         if (need_topk) {
-            [enc setComputePipelineState:pso.logits_topk64];
-            [enc setBuffer:buf_logits offset:0 atIndex:0];
-            [enc setBuffer:buf_topk_out offset:0 atIndex:1];
-            [enc setBytes:&M_chunk length:sizeof(M_chunk) atIndex:2];
-            [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(M_chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            encode_logits_topk64(enc, pso, buf_logits, buf_argmax_part, buf_topk_out, M_chunk, vocab);
         } else {
             [enc setComputePipelineState:pso.lm_head_argmax_finalize];
             [enc setBuffer:buf_argmax_part offset:0 atIndex:0];
@@ -3536,7 +3552,7 @@ q4_status_t Qwen4Engine::prefill(const q4_prefill_req_t &req, q4_prefill_out_t *
         if (req.temperature > 0.0f) {
             const auto *cands = static_cast<const Q4TopKCandidate *>([impl_->buf_topk_out contents]);
             next_tok = sample_from_topk64(cands, req.top_k, req.temperature, req.top_p,
-                                          req.rng_seed + req.start_pos + req.n_tokens, top_logit);
+                                          prefill_sample_seed(req), top_logit);
         } else {
             const auto *pr = static_cast<const Q4ArgmaxPair *>([impl_->buf_argmax_out contents]);
             next_tok = pr[0].idx;
@@ -3672,34 +3688,32 @@ q4_status_t Qwen4Engine::decode_batch(const q4_decode_lane_t *lanes, uint32_t n_
         uint32_t sampled_tokens[Q4_MAX_LANES * Q4_MAX_SPEC];
         float sampled_top_logits[Q4_MAX_LANES * Q4_MAX_SPEC];
 
+        // Token for batch row r, whose LM-head result sits at row k of the output buffers.
+        const auto collect_row = [&](uint32_t r, uint32_t k) {
+            uint32_t owner = 0u;
+            for (uint32_t l = 0; l < n_lanes; ++l) {
+                if (r >= descs[l].row_offset && r < descs[l].row_offset + descs[l].n_tokens) {
+                    owner = l; break;
+                }
+            }
+            const q4_decode_lane_t &ln = lanes[owner];
+            if (any_stochastic) {
+                const auto *cands = static_cast<const Q4TopKCandidate *>([impl_->buf_topk_out contents]) + k * 64u;
+                sampled_tokens[r] = sample_from_topk64(cands, ln.top_k, ln.temperature, ln.top_p,
+                                                       decode_sample_seed(ln, r - descs[owner].row_offset),
+                                                       sampled_top_logits[r]);
+            } else {
+                const auto *pr = static_cast<const Q4ArgmaxPair *>([impl_->buf_argmax_out contents]);
+                sampled_tokens[r] = pr[k].idx;
+                sampled_top_logits[r] = pr[k].val;
+            }
+        };
+
         if (total_M <= 8u) {
             if (!any_stochastic && impl_->cs2_verify) {
                 impl_->verify_cs2_against_full(impl_->buf_mixed, 0u, total_M);
             }
-            for (uint32_t r = 0; r < total_M; ++r) {
-                // Find owning lane for sampling params
-                uint32_t owner = 0u;
-                for (uint32_t l = 0; l < n_lanes; ++l) {
-                    if (r >= descs[l].row_offset && r < descs[l].row_offset + descs[l].n_tokens) {
-                        owner = l; break;
-                    }
-                }
-                if (any_stochastic && lanes[owner].temperature > 0.0f) {
-                    const auto *cands = static_cast<const Q4TopKCandidate *>([impl_->buf_topk_out contents]) + r * 64u;
-                    sampled_tokens[r] = sample_from_topk64(cands, lanes[owner].top_k, lanes[owner].temperature,
-                                                           lanes[owner].top_p,
-                                                           lanes[owner].rng_seed + lanes[owner].pos + (r - descs[owner].row_offset),
-                                                           sampled_top_logits[r]);
-                } else if (any_stochastic) {
-                    const auto *cands = static_cast<const Q4TopKCandidate *>([impl_->buf_topk_out contents]) + r * 64u;
-                    sampled_tokens[r] = cands[0].token_id;
-                    sampled_top_logits[r] = cands[0].logit;
-                } else {
-                    const auto *pr = static_cast<const Q4ArgmaxPair *>([impl_->buf_argmax_out contents]);
-                    sampled_tokens[r] = pr[r].idx;
-                    sampled_top_logits[r] = pr[r].val;
-                }
-            }
+            for (uint32_t r = 0; r < total_M; ++r) collect_row(r, r);
         } else {
             for (uint32_t r0 = 0; r0 < total_M; r0 += 8u) {
                 uint32_t chunk = std::min(8u, total_M - r0);
@@ -3709,31 +3723,7 @@ q4_status_t Qwen4Engine::decode_batch(const q4_decode_lane_t *lanes, uint32_t n_
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
-
-                for (uint32_t k = 0; k < chunk; ++k) {
-                    uint32_t r = r0 + k;
-                    uint32_t owner = 0u;
-                    for (uint32_t l = 0; l < n_lanes; ++l) {
-                        if (r >= descs[l].row_offset && r < descs[l].row_offset + descs[l].n_tokens) {
-                            owner = l; break;
-                        }
-                    }
-                    if (any_stochastic && lanes[owner].temperature > 0.0f) {
-                        const auto *cands = static_cast<const Q4TopKCandidate *>([impl_->buf_topk_out contents]) + k * 64u;
-                        sampled_tokens[r] = sample_from_topk64(cands, lanes[owner].top_k, lanes[owner].temperature,
-                                                               lanes[owner].top_p,
-                                                               lanes[owner].rng_seed + lanes[owner].pos + (r - descs[owner].row_offset),
-                                                               sampled_top_logits[r]);
-                    } else if (any_stochastic) {
-                        const auto *cands = static_cast<const Q4TopKCandidate *>([impl_->buf_topk_out contents]) + k * 64u;
-                        sampled_tokens[r] = cands[0].token_id;
-                        sampled_top_logits[r] = cands[0].logit;
-                    } else {
-                        const auto *pr = static_cast<const Q4ArgmaxPair *>([impl_->buf_argmax_out contents]);
-                        sampled_tokens[r] = pr[k].idx;
-                        sampled_top_logits[r] = pr[k].val;
-                    }
-                }
+                for (uint32_t k = 0; k < chunk; ++k) collect_row(r0 + k, k);
             }
         }
 
