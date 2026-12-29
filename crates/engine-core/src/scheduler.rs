@@ -10,7 +10,7 @@ use crate::types::{
     WeightPhase, fnv1a_u32_slice,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const MIN_SSD_PREFIX_TOKENS: u32 = 256;
 const SHORT_SUFFIX_PREFILL_TOKENS: u32 = 64;
@@ -153,10 +153,44 @@ pub struct InvariantSnapshot {
     pub total_accepted_tokens: u64,
     pub total_prefix_hit_tokens: u64,
     pub total_prefix_prompt_tokens: u64,
+    /// Times memory pressure forced out cached state a queued request was waiting to reuse.
+    pub total_queued_prefix_evictions: u64,
     pub spec_pos_consistent: bool,
     pub prefix_match_valid: bool,
     pub kv_budget_matches: bool,
     pub state_budget_matches: bool,
+}
+
+/// Deepest reusable prefix of a prompt: resident KV pages plus a GDN checkpoint at that depth.
+#[derive(Debug, Clone)]
+struct PrefixMatch {
+    pages: Vec<PageId>,
+    tokens: u32,
+    slot: SlotId,
+}
+
+/// Cached state a lane starts from: pages, token count and the checkpoint slot to copy.
+#[derive(Debug, Clone, Default)]
+struct ClaimedPrefix {
+    pages: Vec<PageId>,
+    tokens: u32,
+    slot: Option<SlotId>,
+}
+
+/// Cached state that requests near the head of the queue will reuse once a lane frees up.
+#[derive(Debug, Clone, Default)]
+struct QueueDemand {
+    slots: BTreeSet<SlotId>,
+    pages: BTreeSet<PageId>,
+}
+
+/// Who may lose cached state to an allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Eviction {
+    /// Opportunistic work: only state no queued request is waiting for.
+    SpareQueued,
+    /// A running or admitted request needs it: queued requests' state is the last resort.
+    AllowQueued,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +216,7 @@ struct ActiveLane {
     kv_pos: u32,
     in_flight_chunk_len: u32,
     decode_cp_key: Option<(u64, u32)>,
+    prefill_cp_key: Option<(u64, u32)>,
     suffix_cache: SuffixCache,
 }
 
@@ -198,6 +233,8 @@ pub struct Scheduler {
     lanes: Vec<Option<ActiveLane>>,
     phases: BTreeMap<RequestId, RequestPhase>,
     pending_copies: VecDeque<SlotCopyOp>,
+    admitting_checkpoint: Option<SlotId>,
+    queue_demand: Option<QueueDemand>,
     pending_ssd_save: Option<PendingSsdSave>,
     weight_phase: WeightPhase,
     last_active_ms: u64,
@@ -212,6 +249,7 @@ pub struct Scheduler {
     total_decode_tokens: u64,
     total_prefix_hit_tokens: u64,
     total_prefix_prompt_tokens: u64,
+    total_queued_prefix_evictions: u64,
 }
 
 impl Scheduler {
@@ -243,6 +281,8 @@ impl Scheduler {
             lanes: vec![None; lane_cap],
             phases: BTreeMap::new(),
             pending_copies: VecDeque::new(),
+            admitting_checkpoint: None,
+            queue_demand: None,
             pending_ssd_save: None,
             weight_phase: WeightPhase::Loaded,
             last_active_ms: now_ms,
@@ -257,6 +297,7 @@ impl Scheduler {
             total_decode_tokens: 0,
             total_prefix_hit_tokens: 0,
             total_prefix_prompt_tokens: 0,
+            total_queued_prefix_evictions: 0,
         };
         assert!(sched.lanes.len() <= usize::try_from(MAX_BATCH_LANES).unwrap_or(8));
         assert_eq!(sched.weight_phase, WeightPhase::Loaded);
@@ -279,6 +320,7 @@ impl Scheduler {
         let id = RequestId(self.next_request_id);
         self.next_request_id = self.next_request_id.saturating_add(1);
         self.queue.push_back(QueuedRequest { id, req });
+        self.queue_demand = None;
         let _ = self.phases.insert(id, RequestPhase::Queued);
         self.total_submitted = self.total_submitted.saturating_add(1);
         assert!(id.0 > 0);
@@ -289,6 +331,7 @@ impl Scheduler {
     pub fn abort_request(&mut self, id: RequestId, now_ms: u64) -> Result<Vec<HalOp>, CoreError> {
         if let Some(pos) = self.queue.iter().position(|item| item.id == id) {
             let _ = self.queue.remove(pos);
+            self.queue_demand = None;
             let _ = self.phases.insert(id, RequestPhase::Aborted);
             self.total_aborted = self.total_aborted.saturating_add(1);
             assert_eq!(self.phases.get(&id), Some(&RequestPhase::Aborted));
@@ -324,7 +367,7 @@ impl Scheduler {
         if prompt_tokens.is_empty() {
             return 0;
         }
-        let matched = self.peek_matched_checkpoint_tokens(prompt_tokens);
+        let matched = self.cached_prefix_tokens(prompt_tokens);
         assert!(usize::try_from(matched).unwrap_or(usize::MAX) < prompt_tokens.len());
         matched
     }
@@ -377,7 +420,9 @@ impl Scheduler {
         {
             return None;
         }
-        let slot_id = self.alloc_state_slot_governed(now_ms).ok()?;
+        let slot_id = self
+            .alloc_state_slot_governed(now_ms, Eviction::SpareQueued)
+            .ok()?;
         let n_pages_u = usize::try_from(n_pages).ok()?;
         let mut kv_pages = Vec::with_capacity(n_pages_u);
         let reuse_count = existing.page_ids.len().min(n_pages_u);
@@ -389,7 +434,7 @@ impl Scheduler {
             kv_pages.push(page_id);
         }
         for _ in reuse_count..n_pages_u {
-            let Ok(page_id) = self.alloc_kv_page_governed(now_ms) else {
+            let Ok(page_id) = self.alloc_kv_page_governed(now_ms, Eviction::SpareQueued) else {
                 self.rollback_ssd_hydrate(slot_id, &kv_pages, now_ms);
                 return None;
             };
@@ -473,6 +518,7 @@ impl Scheduler {
             return self.next_action_while_released();
         }
         assert_eq!(self.weight_phase, WeightPhase::Loaded);
+        self.queue_demand = None;
         if let Some(copy_op) = self.pending_copies.pop_front() {
             self.last_active_ms = now_ms;
             return SchedulerAction::CopyStateSlot {
@@ -619,6 +665,7 @@ impl Scheduler {
             total_accepted_tokens,
             total_prefix_hit_tokens: self.total_prefix_hit_tokens,
             total_prefix_prompt_tokens: self.total_prefix_prompt_tokens,
+            total_queued_prefix_evictions: self.total_queued_prefix_evictions,
             spec_pos_consistent,
             prefix_match_valid,
             kv_budget_matches: budget.kv_bytes == expected_kv_bytes,
@@ -674,6 +721,16 @@ impl Scheduler {
             self.last_active_ms = now_ms;
             return SchedulerAction::RunDecodeBatch(plan);
         }
+        if let Some(lane_idx) = self.find_prefilling_lane()
+            && self.advance_lane_from_cache(lane_idx, now_ms)
+            && let Some(copy_op) = self.pending_copies.pop_front()
+        {
+            self.last_active_ms = now_ms;
+            return SchedulerAction::CopyStateSlot {
+                src_slot: copy_op.src_slot,
+                dst_slot: copy_op.dst_slot,
+            };
+        }
         if has_prefill && let Some(plan) = self.build_prefill_plan(now_ms) {
             self.prefer_decode_next = true;
             self.prefill_in_flight = Some(plan.request_id);
@@ -715,7 +772,7 @@ impl Scheduler {
         for idx in 0..scan_len {
             let prompt = &self.queue[idx].req.prompt_tokens;
             let prompt_len = u32::try_from(prompt.len()).unwrap_or(u32::MAX);
-            let matched = self.peek_matched_checkpoint_tokens(prompt);
+            let matched = self.cached_prefix_tokens(prompt);
             let remaining = prompt_len.saturating_sub(matched);
             if remaining <= SHORT_SUFFIX_PREFILL_TOKENS {
                 let is_better = match best {
@@ -733,45 +790,51 @@ impl Scheduler {
         best.map(|(_, idx)| idx)
     }
 
-    fn peek_matched_checkpoint_tokens(&self, prompt_tokens: &[u32]) -> u32 {
+    fn cached_prefix_tokens(&self, prompt_tokens: &[u32]) -> u32 {
         assert!(!prompt_tokens.is_empty());
+        self.find_best_prefix(prompt_tokens)
+            .map_or(0, |best| best.tokens)
+    }
+
+    /// Finds the deepest checkpoint whose KV pages are also resident, leaving at least one token to
+    /// prefill. Hashes the prompt once: FNV-1a over a longer prefix continues the shorter one.
+    fn find_best_prefix(&self, prompt_tokens: &[u32]) -> Option<PrefixMatch> {
+        let page_tokens = usize::try_from(KV_PAGE_TOKENS).unwrap_or(32);
         let matched = self.kv_pool.match_prefix(prompt_tokens);
-        let prompt_len = u32::try_from(prompt_tokens.len()).unwrap_or(u32::MAX);
-        let mut candidate = if matched.matched_tokens == prompt_len {
-            matched.matched_tokens.saturating_sub(KV_PAGE_TOKENS)
-        } else {
-            matched.matched_tokens
-        };
-        while candidate >= KV_PAGE_TOKENS {
-            let Ok(cand_u) = usize::try_from(candidate) else {
-                break;
-            };
-            let prefix_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &prompt_tokens[..cand_u]);
-            if self
-                .gdn_bank
-                .find_checkpoint(prefix_hash, candidate)
-                .is_some()
-            {
-                assert!(candidate < prompt_len);
-                return candidate;
+        let max_blocks = prompt_tokens.len().saturating_sub(1) / page_tokens;
+        let blocks = matched.page_ids.len().min(max_blocks);
+        let mut prefix_hash = FNV1A_OFFSET_BASIS;
+        let mut token_len: u32 = 0;
+        let mut best: Option<(u32, SlotId)> = None;
+        for chunk in prompt_tokens.chunks_exact(page_tokens).take(blocks) {
+            prefix_hash = fnv1a_u32_slice(prefix_hash, chunk);
+            token_len = token_len.saturating_add(KV_PAGE_TOKENS);
+            if let Some(slot) = self.gdn_bank.find_checkpoint(prefix_hash, token_len) {
+                best = Some((token_len, slot));
             }
-            candidate = candidate.saturating_sub(KV_PAGE_TOKENS);
         }
-        assert!(candidate < KV_PAGE_TOKENS);
-        0
+        let (tokens, slot) = best?;
+        let page_count = usize::try_from(tokens / KV_PAGE_TOKENS).ok()?;
+        assert!(usize::try_from(tokens).unwrap_or(usize::MAX) < prompt_tokens.len());
+        Some(PrefixMatch {
+            pages: matched.page_ids[..page_count].to_vec(),
+            tokens,
+            slot,
+        })
     }
 
     fn try_admit_queued(&mut self, queue_idx: usize, lane_idx: usize, now_ms: u64) -> bool {
         assert!(self.lanes[lane_idx].is_none());
-        let Ok(slot_id) = self.alloc_state_slot_governed(now_ms) else {
+        let Some(queued) = self.queue.get(queue_idx).cloned() else {
             return false;
         };
-        let Some(queued) = self.queue.remove(queue_idx) else {
-            let _ = self.free_state_slot_governed(slot_id, now_ms);
+        let claimed = self.claim_cached_prefix(&queued.req.prompt_tokens, now_ms);
+        let Some((slot_id, claimed)) = self.alloc_admission_slot(claimed, now_ms) else {
             return false;
         };
-        let (matched_pages, matched_tokens, cp_slot) =
-            self.match_prefix_and_checkpoint(&queued.req.prompt_tokens, now_ms);
+        let (matched_pages, matched_tokens) = (claimed.pages, claimed.tokens);
+        let _ = self.queue.remove(queue_idx);
+        self.queue_demand = None;
         let Ok(lane_id_raw) = u32::try_from(lane_idx) else {
             let _ = self.free_state_slot_governed(slot_id, now_ms);
             return false;
@@ -784,7 +847,7 @@ impl Scheduler {
             .total_prefix_hit_tokens
             .saturating_add(u64::from(matched_tokens));
         assert!(self.total_prefix_hit_tokens <= self.total_prefix_prompt_tokens);
-        if let Some(src_slot) = cp_slot
+        if let Some(src_slot) = claimed.slot
             && let Ok(copy_op) = self.gdn_bank.copy_plan(src_slot, slot_id)
         {
             self.pending_copies.push_back(copy_op);
@@ -817,6 +880,7 @@ impl Scheduler {
             kv_pos: matched_tokens,
             in_flight_chunk_len: 0,
             decode_cp_key: None,
+            prefill_cp_key: None,
             suffix_cache,
         };
         let _ = self.phases.insert(queued.id, phase);
@@ -825,50 +889,129 @@ impl Scheduler {
         true
     }
 
-    fn match_prefix_and_checkpoint(
-        &mut self,
-        prompt_tokens: &[u32],
-        now_ms: u64,
-    ) -> (Vec<PageId>, u32, Option<SlotId>) {
+    /// Looks up and pins the best cached prefix, so making room for the lane cannot evict it.
+    fn claim_cached_prefix(&mut self, prompt_tokens: &[u32], now_ms: u64) -> ClaimedPrefix {
         assert!(!prompt_tokens.is_empty());
-        let matched = self.kv_pool.match_prefix(prompt_tokens);
-        let prompt_len = u32::try_from(prompt_tokens.len()).unwrap_or(u32::MAX);
-        let mut candidate_tokens = if matched.matched_tokens == prompt_len {
-            matched.matched_tokens.saturating_sub(KV_PAGE_TOKENS)
-        } else {
-            matched.matched_tokens
+        let Some(best) = self.find_best_prefix(prompt_tokens) else {
+            return self.claim_corrupt_prefix(prompt_tokens);
         };
-        let mut chosen_cp: Option<SlotId> = None;
-        while candidate_tokens >= KV_PAGE_TOKENS {
-            let Ok(cand_usize) = usize::try_from(candidate_tokens) else {
-                break;
-            };
-            let prefix_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &prompt_tokens[..cand_usize]);
-            if let Some(cp_slot) = self.gdn_bank.find_checkpoint(prefix_hash, candidate_tokens) {
-                let _ = self.gdn_bank.touch_checkpoint(cp_slot, now_ms);
-                chosen_cp = Some(cp_slot);
-                break;
-            }
-            candidate_tokens = candidate_tokens.saturating_sub(KV_PAGE_TOKENS);
-        }
-        let Some(cp_slot) = chosen_cp else {
-            if self.canary.corrupt_prefix_match
-                && !matched.page_ids.is_empty()
-                && prompt_len > KV_PAGE_TOKENS
-            {
-                let corrupt_page = matched.page_ids[0];
-                let _ = self.kv_pool.retain_page(corrupt_page);
-                return (vec![corrupt_page], KV_PAGE_TOKENS, None);
-            }
-            return (Vec::new(), 0, None);
-        };
-        let page_count = usize::try_from(candidate_tokens / KV_PAGE_TOKENS).unwrap_or(0);
-        let pages = matched.page_ids[..page_count].to_vec();
-        for page_id in &pages {
+        let _ = self.gdn_bank.touch_checkpoint(best.slot, now_ms);
+        for page_id in &best.pages {
             let _ = self.kv_pool.retain_page(*page_id);
         }
-        assert!(candidate_tokens < prompt_len);
-        (pages, candidate_tokens, Some(cp_slot))
+        ClaimedPrefix {
+            pages: best.pages,
+            tokens: best.tokens,
+            slot: Some(best.slot),
+        }
+    }
+
+    fn claim_corrupt_prefix(&mut self, prompt_tokens: &[u32]) -> ClaimedPrefix {
+        let page_tokens = usize::try_from(KV_PAGE_TOKENS).unwrap_or(32);
+        if !self.canary.corrupt_prefix_match || prompt_tokens.len() <= page_tokens {
+            return ClaimedPrefix::default();
+        }
+        let matched = self.kv_pool.match_prefix(prompt_tokens);
+        let Some(&corrupt_page) = matched.page_ids.first() else {
+            return ClaimedPrefix::default();
+        };
+        let _ = self.kv_pool.retain_page(corrupt_page);
+        ClaimedPrefix {
+            pages: vec![corrupt_page],
+            tokens: KV_PAGE_TOKENS,
+            slot: None,
+        }
+    }
+
+    /// Allocates a lane's GDN slot. The claimed checkpoint is given up only when evicting it is the
+    /// one way to admit the request at all.
+    fn alloc_admission_slot(
+        &mut self,
+        claimed: ClaimedPrefix,
+        now_ms: u64,
+    ) -> Option<(SlotId, ClaimedPrefix)> {
+        self.admitting_checkpoint = claimed.slot;
+        let first_try = self.alloc_state_slot_governed(now_ms, Eviction::AllowQueued);
+        self.admitting_checkpoint = None;
+        if let Ok(slot_id) = first_try {
+            return Some((slot_id, claimed));
+        }
+        for page_id in claimed.pages.iter().rev() {
+            let _ = self.release_kv_page_governed(*page_id, now_ms);
+        }
+        let slot_id = self
+            .alloc_state_slot_governed(now_ms, Eviction::AllowQueued)
+            .ok()?;
+        Some((slot_id, ClaimedPrefix::default()))
+    }
+
+    /// Moves a prefilling lane forward when a deeper prefix of its prompt has been cached since it
+    /// was admitted, for example by another lane working through the same system prompt.
+    fn advance_lane_from_cache(&mut self, lane_idx: usize, now_ms: u64) -> bool {
+        let Some(lane) = self.lanes[lane_idx].as_ref() else {
+            return false;
+        };
+        let RequestPhase::Prefilling { prompt_cursor } = lane.phase else {
+            return false;
+        };
+        let Some(best) = self.find_best_prefix(&lane.prompt_tokens) else {
+            return false;
+        };
+        if best.tokens <= prompt_cursor || self.canary.skip_prefix_rematch {
+            return false;
+        }
+        let (request_id, lane_slot) = (lane.request_id, lane.slot_id);
+        let Ok(copy_op) = self.gdn_bank.copy_plan(best.slot, lane_slot) else {
+            return false;
+        };
+        let _ = self.gdn_bank.touch_checkpoint(best.slot, now_ms);
+        for page_id in &best.pages {
+            let _ = self.kv_pool.retain_page(*page_id);
+        }
+        let phase = RequestPhase::Prefilling {
+            prompt_cursor: best.tokens,
+        };
+        let mut replaced = Vec::new();
+        if let Some(lane) = self.lanes[lane_idx].as_mut() {
+            lane.matched_prefix_pages = u32::try_from(best.pages.len()).unwrap_or(0);
+            replaced = std::mem::replace(&mut lane.kv_pages, best.pages);
+            lane.kv_pos = best.tokens;
+            lane.phase = phase;
+        }
+        for page_id in replaced.iter().rev() {
+            let _ = self.release_kv_page_governed(*page_id, now_ms);
+        }
+        let _ = self.phases.insert(request_id, phase);
+        self.pending_copies.push_back(copy_op);
+        self.total_prefix_hit_tokens = self
+            .total_prefix_hit_tokens
+            .saturating_add(u64::from(best.tokens - prompt_cursor));
+        assert!(self.total_prefix_hit_tokens <= self.total_prefix_prompt_tokens);
+        true
+    }
+
+    /// Swaps pages this lane computed for blocks another request already cached. Without it the
+    /// lane's own blocks hang off no cached parent, so nothing past them could ever be reused.
+    fn adopt_cached_pages(&mut self, lane_idx: usize, token_len: u32, now_ms: u64) {
+        let Some(lane) = self.lanes[lane_idx].as_ref() else {
+            return;
+        };
+        let len = usize::try_from(token_len).unwrap_or(usize::MAX);
+        if self.canary.skip_page_adoption || len > lane.history.len() {
+            return;
+        }
+        let matched = self.kv_pool.match_prefix(&lane.history[..len]).page_ids;
+        let own_pages = lane.kv_pages.clone();
+        assert!(matched.len() <= own_pages.len());
+        for (idx, (cached, own)) in matched.into_iter().zip(own_pages).enumerate() {
+            if own == cached || self.kv_pool.retain_page(cached).is_err() {
+                continue;
+            }
+            if let Some(lane) = self.lanes[lane_idx].as_mut() {
+                lane.kv_pages[idx] = cached;
+            }
+            let _ = self.release_kv_page_governed(own, now_ms);
+        }
     }
 
     fn build_prefill_plan(&mut self, now_ms: u64) -> Option<PrefillPlan> {
@@ -884,7 +1027,7 @@ impl Scheduler {
         };
         let needed_pages = self.config.pages_for_tokens(end_pos);
         if self
-            .ensure_lane_kv_pages(lane_idx, needed_pages, now_ms)
+            .ensure_lane_kv_pages(lane_idx, needed_pages, Eviction::AllowQueued, now_ms)
             .is_err()
         {
             return None;
@@ -960,7 +1103,7 @@ impl Scheduler {
         let spec_end = pos.saturating_add(1).saturating_add(draft.horizon);
         let needed_pages = self.config.pages_for_tokens(spec_end);
         if self
-            .ensure_lane_kv_pages(lane_idx, needed_pages, now_ms)
+            .ensure_lane_kv_pages(lane_idx, needed_pages, Eviction::SpareQueued, now_ms)
             .is_err()
         {
             draft.strategy = DraftStrategy::None;
@@ -968,7 +1111,7 @@ impl Scheduler {
             draft.horizon = 0;
             let base_pages = self.config.pages_for_tokens(pos.saturating_add(1));
             if self
-                .ensure_lane_kv_pages(lane_idx, base_pages, now_ms)
+                .ensure_lane_kv_pages(lane_idx, base_pages, Eviction::AllowQueued, now_ms)
                 .is_err()
             {
                 return None;
@@ -1040,14 +1183,17 @@ impl Scheduler {
             assert!(next_cursor <= prompt_len);
             lane.kv_pos = next_cursor;
             self.total_prefill_tokens = self.total_prefill_tokens.saturating_add(u64::from(chunk));
-            let next_u = usize::try_from(next_cursor).unwrap_or(0);
+            (lane.request_id, next_cursor, prompt_len, lane.slot_id)
+        };
+        self.adopt_cached_pages(lane_idx, new_cursor, now_ms);
+        if let Some(lane) = self.lanes[lane_idx].as_ref() {
+            let next_u = usize::try_from(new_cursor).unwrap_or(0);
             let _ = self.kv_pool.register_prefix(
                 &lane.prompt_tokens[..next_u],
                 &lane.kv_pages,
                 now_ms,
             )?;
-            (lane.request_id, next_cursor, prompt_len, lane.slot_id)
-        };
+        }
         if new_cursor < prompt_len {
             self.maybe_save_prefix_checkpoint(lane_idx, slot_id, new_cursor, now_ms);
             if let Some(lane) = self.lanes[lane_idx].as_mut() {
@@ -1164,10 +1310,17 @@ impl Scheduler {
             return;
         };
         let prefix_hash = fnv1a_u32_slice(FNV1A_OFFSET_BASIS, &lane.prompt_tokens[..cursor_u]);
-        if self.gdn_bank.find_checkpoint(prefix_hash, cursor).is_some() {
+        let previous = lane.prefill_cp_key;
+        if let Some(existing) = self.gdn_bank.find_checkpoint(prefix_hash, cursor) {
+            let _ = self.gdn_bank.touch_checkpoint(existing, now_ms);
             return;
         }
-        let Ok(cp_slot) = self.alloc_state_slot_governed(now_ms) else {
+        // Every chunk boundary is a checkpoint. In a full bank a long prompt recycles its own
+        // previous one, or it would flush every other conversation on its way through.
+        if self.state_slot_needs_eviction() {
+            self.retire_own_checkpoint(previous, now_ms);
+        }
+        let Ok(cp_slot) = self.alloc_state_slot_governed(now_ms, Eviction::SpareQueued) else {
             return;
         };
         if self
@@ -1182,6 +1335,10 @@ impl Scheduler {
             src_slot,
             dst_slot: cp_slot,
         });
+        if let Some(lane) = self.lanes[lane_idx].as_mut() {
+            let durable = lane.prefix_hints.contains(&cursor);
+            lane.prefill_cp_key = (!durable).then_some((prefix_hash, cursor));
+        }
         if cursor >= MIN_SSD_PREFIX_TOKENS
             && let Some(lane) = self.lanes[lane_idx].as_ref()
         {
@@ -1199,6 +1356,34 @@ impl Scheduler {
             self.gdn_bank.find_checkpoint(prefix_hash, cursor),
             Some(cp_slot)
         );
+    }
+
+    fn state_slot_needs_eviction(&self) -> bool {
+        self.gdn_bank.stats().free_slots == 0
+            || !self.governor.can_allocate(self.config.state_slot_bytes)
+    }
+
+    /// Frees a checkpoint this lane saved earlier and has now superseded, unless something still
+    /// needs it.
+    fn retire_own_checkpoint(&mut self, key: Option<(u64, u32)>, now_ms: u64) {
+        let Some((prefix_hash, token_len)) = key else {
+            return;
+        };
+        let Some(slot) = self.gdn_bank.find_checkpoint(prefix_hash, token_len) else {
+            return;
+        };
+        self.refresh_queue_demand();
+        let demanded = self
+            .queue_demand
+            .as_ref()
+            .is_some_and(|demand| demand.slots.contains(&slot));
+        let copying = self
+            .pending_copies
+            .iter()
+            .any(|op| op.src_slot == slot || op.dst_slot == slot);
+        if !demanded && !copying {
+            let _ = self.free_state_slot_governed(slot, now_ms);
+        }
     }
 
     fn rollback_ssd_hydrate(&mut self, slot_id: SlotId, kv_pages: &[PageId], now_ms: u64) {
@@ -1255,6 +1440,10 @@ impl Scheduler {
         if cursor < KV_PAGE_TOKENS || !cursor.is_multiple_of(KV_PAGE_TOKENS) {
             return;
         }
+        self.adopt_cached_pages(lane_idx, cursor, now_ms);
+        let Some(lane) = self.lanes[lane_idx].as_ref() else {
+            return;
+        };
         let Ok(cursor_u) = usize::try_from(cursor) else {
             return;
         };
@@ -1280,16 +1469,8 @@ impl Scheduler {
         if self.kv_pool.match_prefix(&tokens_prefix).matched_tokens < cursor {
             return;
         }
-        if let Some((old_hash, old_len)) = prev_key
-            && let Some(old_slot) = self.gdn_bank.find_checkpoint(old_hash, old_len)
-            && !self
-                .pending_copies
-                .iter()
-                .any(|op| op.src_slot == old_slot || op.dst_slot == old_slot)
-        {
-            let _ = self.free_state_slot_governed(old_slot, now_ms);
-        }
-        let Ok(cp_slot) = self.alloc_state_slot_governed(now_ms) else {
+        self.retire_own_checkpoint(prev_key, now_ms);
+        let Ok(cp_slot) = self.alloc_state_slot_governed(now_ms, Eviction::SpareQueued) else {
             return;
         };
         if self
@@ -1433,6 +1614,7 @@ impl Scheduler {
         &mut self,
         lane_idx: usize,
         needed_pages: u32,
+        eviction: Eviction,
         now_ms: u64,
     ) -> Result<(), CoreError> {
         let current_pages = match self.lanes[lane_idx].as_ref() {
@@ -1441,7 +1623,7 @@ impl Scheduler {
         };
         let mut allocated = Vec::new();
         for _ in current_pages..needed_pages {
-            match self.alloc_kv_page_governed(now_ms) {
+            match self.alloc_kv_page_governed(now_ms, eviction) {
                 Ok(page_id) => allocated.push(page_id),
                 Err(err) => {
                     for pid in allocated {
@@ -1482,34 +1664,114 @@ impl Scheduler {
         Ok(())
     }
 
+    fn refresh_queue_demand(&mut self) {
+        if self.queue_demand.is_some() {
+            return;
+        }
+        let mut demand = QueueDemand::default();
+        if !self.canary.evict_queued_prefix {
+            for queued in self.queue.iter().take(QUEUE_SHORT_SUFFIX_SCAN_LIMIT) {
+                if let Some(best) = self.find_best_prefix(&queued.req.prompt_tokens) {
+                    demand.pages.extend(best.pages);
+                    let _ = demand.slots.insert(best.slot);
+                }
+            }
+        }
+        self.queue_demand = Some(demand);
+    }
+
+    /// Evicts one checkpoint. A slot whose contents a pending copy still has to read is never a
+    /// victim, and a copy still due to land in the victim is dropped with it.
+    fn evict_checkpoint(&mut self, eviction: Eviction) -> Result<bool, CoreError> {
+        self.refresh_queue_demand();
+        let copies = &self.pending_copies;
+        let admitting = self.admitting_checkpoint;
+        let ignore_copies = self.canary.stale_slot_copy;
+        let in_use = |slot: SlotId| {
+            admitting == Some(slot)
+                || (!ignore_copies && copies.iter().any(|op| op.src_slot == slot))
+        };
+        let demand = self.queue_demand.as_ref();
+        let demanded = |slot: SlotId| demand.is_some_and(|d| d.slots.contains(&slot));
+        let mut victim = self
+            .gdn_bank
+            .evict_lru_checkpoint_where(|slot| !in_use(slot) && !demanded(slot));
+        if victim.is_none() && eviction == Eviction::AllowQueued {
+            victim = self
+                .gdn_bank
+                .evict_lru_checkpoint_where(|slot| !in_use(slot));
+            if victim.is_some() {
+                self.total_queued_prefix_evictions =
+                    self.total_queued_prefix_evictions.saturating_add(1);
+                self.queue_demand = None;
+            }
+        }
+        let Some(victim) = victim else {
+            return Ok(false);
+        };
+        if !ignore_copies {
+            self.pending_copies.retain(|op| op.dst_slot != victim);
+        }
+        self.governor.release_state(self.config.state_slot_bytes)?;
+        Ok(true)
+    }
+
+    fn evict_kv_page(&mut self, eviction: Eviction) -> Result<bool, CoreError> {
+        self.refresh_queue_demand();
+        let demand = self.queue_demand.as_ref();
+        let mut evicted = self
+            .kv_pool
+            .evict_lru_where(1, |page| demand.is_none_or(|d| !d.pages.contains(&page)));
+        if evicted == 0 && eviction == Eviction::AllowQueued {
+            evicted = self.kv_pool.evict_lru(1);
+            if evicted > 0 {
+                self.total_queued_prefix_evictions =
+                    self.total_queued_prefix_evictions.saturating_add(1);
+                self.queue_demand = None;
+            }
+        }
+        if evicted == 0 {
+            return Ok(false);
+        }
+        self.governor.release_kv(self.config.kv_page_bytes)?;
+        Ok(true)
+    }
+
     fn reclaim_budget_for(
         &mut self,
         needed_bytes: u64,
         prefer_state: bool,
+        eviction: Eviction,
     ) -> Result<(), CoreError> {
         assert!(needed_bytes > 0);
         while !self.governor.can_allocate(needed_bytes) {
-            if prefer_state && self.gdn_bank.evict_lru_checkpoint().is_some() {
-                self.governor.release_state(self.config.state_slot_bytes)?;
-                continue;
+            let mut reclaimed = false;
+            for policy in [Eviction::SpareQueued, eviction] {
+                reclaimed = (prefer_state && self.evict_checkpoint(policy)?)
+                    || self.evict_kv_page(policy)?
+                    || (!prefer_state && self.evict_checkpoint(policy)?);
+                if reclaimed {
+                    break;
+                }
             }
-            if self.kv_pool.evict_lru(1) > 0 {
-                self.governor.release_kv(self.config.kv_page_bytes)?;
-                continue;
+            if !reclaimed {
+                return Err(CoreError::OutOfMemory);
             }
-            if !prefer_state && self.gdn_bank.evict_lru_checkpoint().is_some() {
-                self.governor.release_state(self.config.state_slot_bytes)?;
-                continue;
-            }
-            return Err(CoreError::OutOfMemory);
         }
         assert!(self.governor.can_allocate(needed_bytes));
         Ok(())
     }
 
-    fn alloc_kv_page_governed(&mut self, now_ms: u64) -> Result<PageId, CoreError> {
+    fn alloc_kv_page_governed(
+        &mut self,
+        now_ms: u64,
+        eviction: Eviction,
+    ) -> Result<PageId, CoreError> {
         if !self.governor.can_allocate(self.config.kv_page_bytes) {
-            self.reclaim_budget_for(self.config.kv_page_bytes, false)?;
+            self.reclaim_budget_for(self.config.kv_page_bytes, false, eviction)?;
+        }
+        if self.kv_pool.free_pages() == 0 && !self.evict_kv_page(eviction)? {
+            return Err(CoreError::OutOfMemory);
         }
         let before_resident = self.kv_resident_pages();
         let page_id = self.kv_pool.allocate_page(now_ms)?;
@@ -1541,9 +1803,16 @@ impl Scheduler {
         Ok(())
     }
 
-    fn alloc_state_slot_governed(&mut self, now_ms: u64) -> Result<SlotId, CoreError> {
+    fn alloc_state_slot_governed(
+        &mut self,
+        now_ms: u64,
+        eviction: Eviction,
+    ) -> Result<SlotId, CoreError> {
         if !self.governor.can_allocate(self.config.state_slot_bytes) {
-            self.reclaim_budget_for(self.config.state_slot_bytes, true)?;
+            self.reclaim_budget_for(self.config.state_slot_bytes, true, eviction)?;
+        }
+        if self.gdn_bank.stats().free_slots == 0 && !self.evict_checkpoint(eviction)? {
+            return Err(CoreError::OutOfMemory);
         }
         let before_resident = self.state_resident_slots();
         let slot_id = self.gdn_bank.alloc_slot(now_ms)?;

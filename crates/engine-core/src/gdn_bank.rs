@@ -217,6 +217,14 @@ impl GdnBank {
     }
 
     pub fn evict_lru_checkpoint(&mut self) -> Option<SlotId> {
+        self.evict_lru_checkpoint_where(|_| true)
+    }
+
+    /// Evicts the least valuable checkpoint among those `evictable` accepts.
+    pub fn evict_lru_checkpoint_where(
+        &mut self,
+        evictable: impl Fn(SlotId) -> bool,
+    ) -> Option<SlotId> {
         assert!(self.max_slots > 0);
         let newest_tick = self
             .slots
@@ -234,6 +242,9 @@ impl GdnBank {
             let Ok(slot_raw) = u32::try_from(idx) else {
                 continue;
             };
+            if !evictable(SlotId(slot_raw)) {
+                continue;
+            }
             let age_bucket = newest_tick.saturating_sub(lru_tick) / EVICT_RECENCY_WINDOW_MS;
             let candidate = (age_bucket, key.token_len, lru_tick, slot_raw, key);
             let is_better = match best {

@@ -227,6 +227,17 @@ impl RadixKvPool {
         Some(&node.block_tokens)
     }
 
+    pub fn free_pages(&self) -> u32 {
+        assert!(self.max_pages > 0);
+        u32::try_from(self.free_stack.len()).unwrap_or(u32::MAX)
+    }
+
+    /// True when the page holds a cached prefix that no lane references.
+    pub fn is_unreferenced(&self, id: PageId) -> bool {
+        self.page_index(id)
+            .is_ok_and(|idx| self.pages[idx].allocated && self.pages[idx].refcount == 0)
+    }
+
     pub fn allocate_page(&mut self, now_ms: u64) -> Result<PageId, CoreError> {
         assert!(self.max_pages > 0);
         if self.free_stack.is_empty() {
@@ -339,10 +350,15 @@ impl RadixKvPool {
     }
 
     pub fn evict_lru(&mut self, needed: u32) -> u32 {
+        self.evict_lru_where(needed, |_| true)
+    }
+
+    /// Evicts up to `needed` unreferenced leaf pages among those `evictable` accepts.
+    pub fn evict_lru_where(&mut self, needed: u32, evictable: impl Fn(PageId) -> bool) -> u32 {
         assert!(!self.nodes.is_empty());
         let mut evicted: u32 = 0;
         while evicted < needed {
-            let Some(victim_node_id) = self.select_lru_leaf_node() else {
+            let Some(victim_node_id) = self.select_lru_leaf_node(&evictable) else {
                 break;
             };
             self.evict_leaf_node(victim_node_id);
@@ -498,7 +514,7 @@ impl RadixKvPool {
         Ok(node_id)
     }
 
-    fn select_lru_leaf_node(&self) -> Option<u32> {
+    fn select_lru_leaf_node(&self, evictable: &impl Fn(PageId) -> bool) -> Option<u32> {
         assert!(!self.nodes.is_empty());
         let mut best: Option<(u64, u32, u32)> = None;
         for (idx, node) in self.nodes.iter().enumerate().skip(1) {
@@ -512,7 +528,7 @@ impl RadixKvPool {
                 continue;
             };
             let page = self.pages[page_idx];
-            if !page.allocated || page.refcount > 0 {
+            if !page.allocated || page.refcount > 0 || !evictable(page_id) {
                 continue;
             }
             let Ok(node_id) = u32::try_from(idx) else {
