@@ -4118,7 +4118,7 @@ q4_status_t Qwen4Engine::dflash_draft(uint32_t slot_id, uint32_t last_token, uin
                 dmp.M = block_size;
                 dmp.hidden = Q4_HIDDEN;
                 dmp.ffn_dim = Q4_DFLASH_FFN;
-                [enc setComputePipelineState:impl_->pso.dflash_gate_up_swiglu_q8_0_m8];
+                [enc setComputePipelineState:impl_->pso.moe_shared_gate_up_q8_0[m_bucket_idx(block_size)]];
                 [enc setBuffer:impl_->df_buf() offset:dl.gate_proj->metal_offset atIndex:0];
                 [enc setBuffer:impl_->df_buf() offset:dl.up_proj->metal_offset atIndex:1];
                 [enc setBuffer:impl_->buf_df_conv offset:0 atIndex:2];
