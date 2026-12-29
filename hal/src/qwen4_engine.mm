@@ -4125,7 +4125,7 @@ q4_status_t Qwen4Engine::dflash_draft(uint32_t slot_id, uint32_t last_token, uin
                 [enc setBuffer:impl_->buf_df_inter offset:0 atIndex:3];
                 [enc setBytes:&dmp length:sizeof(dmp) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(div_ceil(Q4_DFLASH_FFN, 4u), 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 impl_->encode_dflash_linear(enc, dl.gate_proj, impl_->buf_df_conv, 0, impl_->buf_df_gate, 0, block_size);
                 impl_->encode_dflash_linear(enc, dl.up_proj, impl_->buf_df_conv, 0, impl_->buf_df_up, 0, block_size);
