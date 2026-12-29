@@ -1,16 +1,18 @@
 #![forbid(unsafe_code)]
 
+mod device;
 mod invariants;
+mod progress;
 mod rng;
 mod sim_backend;
 
-use crate::sim_backend::run_seed;
+use crate::sim_backend::{Coverage, run_seed};
 use engine_core::CanaryFlags;
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-const ALL_CANARY_NAMES: [&str; 8] = [
+const ALL_CANARY_NAMES: [&str; 19] = [
     "leak_kv_page",
     "double_free_slot",
     "skip_ane_fallback",
@@ -19,6 +21,17 @@ const ALL_CANARY_NAMES: [&str; 8] = [
     "bad_spec_rollback",
     "release_while_active",
     "drop_refcount",
+    "evict_queued_prefix",
+    "stale_slot_copy",
+    "skip_prefix_rematch",
+    "skip_page_adoption",
+    "skip_slot_reset",
+    "skip_preemption",
+    "unfair_queue",
+    "unfair_prefill",
+    "starve_decode",
+    "leak_ane_probe",
+    "skip_weight_retry",
 ];
 
 enum CliMode {
@@ -121,6 +134,17 @@ fn canary_flags_for(name: &str) -> Option<CanaryFlags> {
         "bad_spec_rollback" => flags.bad_spec_rollback = true,
         "release_while_active" => flags.release_while_active = true,
         "drop_refcount" => flags.drop_refcount = true,
+        "evict_queued_prefix" => flags.evict_queued_prefix = true,
+        "stale_slot_copy" => flags.stale_slot_copy = true,
+        "skip_prefix_rematch" => flags.skip_prefix_rematch = true,
+        "skip_page_adoption" => flags.skip_page_adoption = true,
+        "skip_slot_reset" => flags.skip_slot_reset = true,
+        "skip_preemption" => flags.skip_preemption = true,
+        "unfair_queue" => flags.unfair_queue = true,
+        "unfair_prefill" => flags.unfair_prefill = true,
+        "starve_decode" => flags.starve_decode = true,
+        "leak_ane_probe" => flags.leak_ane_probe = true,
+        "skip_weight_retry" => flags.skip_weight_retry = true,
         _ => return None,
     }
     Some(flags)
@@ -129,9 +153,13 @@ fn canary_flags_for(name: &str) -> Option<CanaryFlags> {
 fn run_seed_range(start: u64, end: u64) -> ExitCode {
     let mut passed: u64 = 0;
     let mut failed: u64 = 0;
+    let mut coverage = Coverage::default();
     for seed in start..end {
         match run_seed(seed, CanaryFlags::none()) {
-            Ok(()) => passed += 1,
+            Ok(seen) => {
+                passed += 1;
+                coverage.add(&seen);
+            }
             Err(v) => {
                 failed += 1;
                 write_stdout(&format!(
@@ -142,6 +170,7 @@ fn run_seed_range(start: u64, end: u64) -> ExitCode {
             }
         }
     }
+    write_stdout(&coverage.report());
     write_stdout(&format!(
         "RESULT passed={passed} failed={failed}
 "
@@ -186,7 +215,7 @@ fn run_all_canaries(start: u64, end: u64) -> ExitCode {
         "CANARIES caught={caught} missed={missed}
 "
     ));
-    if missed == 0 && caught == 8 {
+    if missed == 0 && caught == u32::try_from(ALL_CANARY_NAMES.len()).unwrap_or(0) {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

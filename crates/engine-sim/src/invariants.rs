@@ -1,3 +1,4 @@
+use crate::device::extend_chains;
 use crate::rng::SimRng;
 use engine_core::ane_policy::{AnePolicyConfig, CircuitState};
 use engine_core::radix_kv::DiskPrefixMeta;
@@ -41,10 +42,38 @@ pub(crate) struct RequestOracle {
     pub(crate) expected_tokens: Vec<u32>,
     pub(crate) expected_finish: FinishReason,
     pub(crate) emitted_tokens: Vec<u32>,
+    /// Prompt followed by everything emitted so far, with its page-boundary hashes.
+    pub(crate) sequence: Vec<u32>,
+    pub(crate) chains: Vec<u64>,
     pub(crate) state: OracleState,
 }
 
 impl RequestOracle {
+    pub(crate) fn new(
+        prompt_tokens: Vec<u32>,
+        expected_tokens: Vec<u32>,
+        expected_finish: FinishReason,
+    ) -> Self {
+        let sequence = prompt_tokens.clone();
+        let mut chains = Vec::new();
+        extend_chains(&mut chains, &sequence);
+        Self {
+            prompt_tokens,
+            expected_tokens,
+            expected_finish,
+            emitted_tokens: Vec::new(),
+            sequence,
+            chains,
+            state: OracleState::Pending,
+        }
+    }
+
+    fn push_emitted(&mut self, token: u32) {
+        self.emitted_tokens.push(token);
+        self.sequence.push(token);
+        extend_chains(&mut self.chains, &self.sequence);
+    }
+
     pub(crate) fn prompt_len(&self) -> u32 {
         u32::try_from(self.prompt_tokens.len()).unwrap_or(u32::MAX)
     }
@@ -307,6 +336,14 @@ fn check_ane_and_weight_invariants(
             now_ms,
         ));
     }
+    if snap.ane_stats.probe_in_flight && !snap.prefill_in_flight {
+        return Err(InvariantViolation::new(
+            "ane_probe_leaked",
+            String::from("ANE probe outstanding with no prefill in flight"),
+            tick,
+            now_ms,
+        ));
+    }
     if snap.weight_phase != WeightPhase::Loaded && snap.active_lanes > 0 {
         return Err(InvariantViolation::new(
             "release_while_active",
@@ -360,17 +397,18 @@ pub(crate) fn check_prefill_plan(
 ) -> Result<(), InvariantViolation> {
     let start = usize::try_from(plan.start_pos).unwrap_or(usize::MAX);
     let end = start.saturating_add(plan.tokens.len());
-    if end > oracle.prompt_tokens.len()
-        || plan.tokens.as_slice() != &oracle.prompt_tokens[start..end]
+    if end > oracle.sequence.len()
+        || plan.tokens.as_slice() != &oracle.sequence[start..end]
+        || plan.want_logits != (end == oracle.sequence.len())
     {
         return Err(InvariantViolation::new(
             "prefill_tokens_mismatch",
             format!(
-                "req={} start={} len={} prompt_len={}",
+                "req={} start={} len={} sequence_len={}",
                 plan.request_id.0,
                 plan.start_pos,
                 plan.tokens.len(),
-                oracle.prompt_tokens.len()
+                oracle.sequence.len()
             ),
             tick,
             now_ms,
@@ -406,6 +444,7 @@ pub(crate) fn check_prefill_plan(
 pub(crate) fn check_decode_plan(
     plan: &DecodeLanePlan,
     oracle: &RequestOracle,
+    cfg: &EngineConfig,
     tick: u64,
     now_ms: u64,
 ) -> Result<(), InvariantViolation> {
@@ -417,6 +456,19 @@ pub(crate) fn check_decode_plan(
                 "req={} plan.pos={} != expected={expected_pos}",
                 plan.request_id.0, plan.pos
             ),
+            tick,
+            now_ms,
+        ));
+    }
+    let written = plan
+        .pos
+        .saturating_add(1)
+        .saturating_add(plan.draft_horizon);
+    let needed = usize::try_from(cfg.pages_for_tokens(written)).unwrap_or(usize::MAX);
+    if plan.kv_pages.len() < needed {
+        return Err(InvariantViolation::new(
+            "decode_pages_short",
+            format!("kv_pages={} < needed={needed}", plan.kv_pages.len()),
             tick,
             now_ms,
         ));
@@ -523,7 +575,7 @@ fn verify_token_event(
             now_ms,
         ));
     }
-    oracle.emitted_tokens.push(token);
+    oracle.push_emitted(token);
     Ok(())
 }
 

@@ -1,23 +1,25 @@
+use crate::device::Device;
 use crate::invariants::{
     InvariantViolation, OracleState, RequestOracle, check_decode_plan,
     check_end_of_seed_invariants, check_prefill_plan, check_tick_invariants,
     verify_disk_prefix_checksums, verify_events,
 };
+use crate::progress::Progress;
 use crate::rng::{SimRng, VirtualClock};
 use engine_core::CanaryFlags;
 use engine_core::ane_policy::{AnePolicyConfig, CircuitState};
 use engine_core::scheduler::{
-    DecodeBatchPlan, DecodeBatchResult, DecodeLanePlan, DecodeLaneResult, HalOp, PrefillPlan,
-    PrefillResult, Scheduler, SchedulerAction, SubmitRequest,
+    DecodeBatchPlan, DecodeBatchResult, DecodeLanePlan, DecodeLaneResult, HalOp,
+    MIN_SSD_PREFIX_TOKENS, PrefillPlan, PrefillResult, Scheduler, SchedulerAction, SubmitRequest,
 };
 use engine_core::speculator::DraftStrategy;
 use engine_core::types::{
-    EngineConfig, FinishReason, KV_PAGE_TOKENS, MAX_DRAFT_TOKENS, RequestId, SamplingParams,
-    SlotId, WeightPhase,
+    CoreError, EngineConfig, FNV1A_OFFSET_BASIS, FinishReason, KV_PAGE_TOKENS, MAX_DRAFT_TOKENS,
+    PageId, RequestId, SamplingParams, SlotId, WeightPhase, fnv1a_u32_slice,
 };
 use std::collections::BTreeMap;
 
-const MAX_TICKS_PER_SEED: u64 = 12_000;
+const MAX_TICKS_PER_SEED: u64 = 40_000;
 const EOS_TOKEN: u32 = 151_645;
 const STOP_TOKEN_ALT: u32 = 151_646;
 
@@ -35,194 +37,90 @@ struct SeedScenario {
     config: EngineConfig,
     ane_config: AnePolicyConfig,
     dflash_enabled: bool,
+    ssd_enabled: bool,
     arrivals: Vec<PlannedArrival>,
+    /// Client disconnects while a HAL call runs, and between any two scheduler actions.
     abort_bps: u32,
+    tick_abort_bps: u32,
+    hal_failure_bps: u32,
+    weight_failure_bps: u32,
+    ane_unused_bps: u32,
     ane_transient_fault_bps: u32,
     sustained_fault_start: u32,
     sustained_fault_len: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct SimSummary {
-    ane_trips: u64,
-    weights_released: u32,
-    weights_restored: u32,
+/// What a sweep exercised, so a workload that stops reaching a path shows up as a zero.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Coverage {
+    completed: u64,
+    aborted: u64,
+    preempted: u64,
+    ssd_hydrated: u64,
+    hal_failures: u64,
+    weight_op_failures: u64,
+    prefix_promises_kept: u64,
+    queued_prefix_evictions: u64,
+    weights_released: u64,
 }
 
-struct SimHal {
-    slot_hashes: Vec<u64>,
-    prefill_ane_calls: u32,
-    sustained_start: u32,
-    sustained_len: u32,
-    transient_fault_bps: u32,
-}
-
-impl SimHal {
-    fn new(max_slots: u32, scenario: &SeedScenario) -> Self {
-        let cap = usize::try_from(max_slots).unwrap_or(16);
-        Self {
-            slot_hashes: vec![0u64; cap],
-            prefill_ane_calls: 0,
-            sustained_start: scenario.sustained_fault_start,
-            sustained_len: scenario.sustained_fault_len,
-            transient_fault_bps: scenario.ane_transient_fault_bps,
-        }
+impl Coverage {
+    fn fields(&self) -> [(&'static str, u64); 9] {
+        [
+            ("completed", self.completed),
+            ("aborted", self.aborted),
+            ("preempted", self.preempted),
+            ("ssd_hydrated", self.ssd_hydrated),
+            ("hal_failures", self.hal_failures),
+            ("weight_op_failures", self.weight_op_failures),
+            ("prefix_promises_kept", self.prefix_promises_kept),
+            ("queued_prefix_evictions", self.queued_prefix_evictions),
+            ("weights_released", self.weights_released),
+        ]
     }
 
-    fn apply_hal_ops(&mut self, ops: &[HalOp]) {
-        for op in ops {
-            match *op {
-                HalOp::ResetSlot { slot_id } => self.reset_slot(slot_id),
-                HalOp::CopySlot { src_slot, dst_slot } => self.copy_slot(src_slot, dst_slot),
-                HalOp::ReleaseWeights | HalOp::RestoreWeights => {}
-            }
-        }
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.completed += other.completed;
+        self.aborted += other.aborted;
+        self.preempted += other.preempted;
+        self.ssd_hydrated += other.ssd_hydrated;
+        self.hal_failures += other.hal_failures;
+        self.weight_op_failures += other.weight_op_failures;
+        self.prefix_promises_kept += other.prefix_promises_kept;
+        self.queued_prefix_evictions += other.queued_prefix_evictions;
+        self.weights_released += other.weights_released;
     }
 
-    fn reset_slot(&mut self, slot: SlotId) {
-        if let Ok(idx) = usize::try_from(slot.0)
-            && idx < self.slot_hashes.len()
-        {
-            self.slot_hashes[idx] = 0;
+    pub(crate) fn report(&self) -> String {
+        let mut line = String::from("COVERAGE");
+        for (name, value) in self.fields() {
+            line.push_str(&format!(" {name}={value}"));
         }
-    }
-
-    fn copy_slot(&mut self, src: SlotId, dst: SlotId) {
-        if let (Ok(s), Ok(d)) = (usize::try_from(src.0), usize::try_from(dst.0))
-            && s < self.slot_hashes.len()
-            && d < self.slot_hashes.len()
-        {
-            self.slot_hashes[d] = self.slot_hashes[s];
-        }
-    }
-
-    fn run_prefill(
-        &mut self,
-        plan: &PrefillPlan,
-        oracle: &RequestOracle,
-        rng: &mut SimRng,
-    ) -> PrefillResult {
-        if let Ok(idx) = usize::try_from(plan.slot_id.0)
-            && idx < self.slot_hashes.len()
-        {
-            self.slot_hashes[idx] = self.slot_hashes[idx]
-                .wrapping_mul(31)
-                .wrapping_add(u64::from(plan.start_pos))
-                .wrapping_add(u64::try_from(plan.tokens.len()).unwrap_or(0));
-        }
-        let next_token = if plan.want_logits {
-            oracle.expected_tokens.first().copied().unwrap_or(EOS_TOKEN)
-        } else {
-            0
-        };
-        let chunk_us = u64::try_from(plan.tokens.len())
-            .unwrap_or(1)
-            .saturating_mul(12);
-        if !plan.use_ane {
-            return PrefillResult {
-                next_token,
-                ane_used: false,
-                ane_faulted: false,
-                gpu_us: chunk_us,
-                ane_us: 0,
-            };
-        }
-        let call_idx = self.prefill_ane_calls;
-        self.prefill_ane_calls = self.prefill_ane_calls.saturating_add(1);
-        let in_sustained = call_idx >= self.sustained_start
-            && call_idx < self.sustained_start.saturating_add(self.sustained_len);
-        let faulted = in_sustained || rng.chance_bps(self.transient_fault_bps);
-        if faulted {
-            PrefillResult {
-                next_token,
-                ane_used: false,
-                ane_faulted: true,
-                gpu_us: chunk_us.saturating_add(25),
-                ane_us: 0,
-            }
-        } else {
-            PrefillResult {
-                next_token,
-                ane_used: true,
-                ane_faulted: false,
-                gpu_us: 0,
-                ane_us: (chunk_us / 2).max(10),
-            }
-        }
-    }
-
-    fn run_decode_batch(
-        batch: &DecodeBatchPlan,
-        oracles: &BTreeMap<RequestId, RequestOracle>,
-        rng: &mut SimRng,
-    ) -> DecodeBatchResult {
-        let mut lanes = Vec::with_capacity(batch.lanes.len());
-        for lane in &batch.lanes {
-            if let Some(oracle) = oracles.get(&lane.request_id) {
-                lanes.push(Self::run_decode_lane(lane, oracle, rng));
-            }
-        }
-        let gpu_us = u64::try_from(lanes.len()).unwrap_or(1).saturating_mul(40);
-        DecodeBatchResult { lanes, gpu_us }
-    }
-
-    fn run_decode_lane(
-        lane: &DecodeLanePlan,
-        oracle: &RequestOracle,
-        rng: &mut SimRng,
-    ) -> DecodeLaneResult {
-        let remaining = oracle.remaining_expected();
-        assert!(!remaining.is_empty());
-        let (draft_len, accepted) = match lane.draft_strategy {
-            DraftStrategy::None => (0u32, 0u32),
-            DraftStrategy::Pld => {
-                let dlen = u32::try_from(lane.draft_tokens.len())
-                    .unwrap_or(0)
-                    .min(MAX_DRAFT_TOKENS);
-                let mut acc: u32 = 0;
-                for (idx, draft_tok) in lane.draft_tokens.iter().enumerate() {
-                    if idx + 1 >= remaining.len() {
-                        break;
-                    }
-                    if *draft_tok == remaining[idx] {
-                        acc += 1;
-                    } else {
-                        break;
-                    }
-                }
-                (dlen, acc)
-            }
-            DraftStrategy::DFlash2 { horizon } => {
-                let dlen = horizon.min(MAX_DRAFT_TOKENS);
-                let max_acc = u32::try_from(remaining.len().saturating_sub(1))
-                    .unwrap_or(0)
-                    .min(dlen);
-                let acc = if max_acc == 0 || rng.chance_bps(3_500) {
-                    0
-                } else {
-                    rng.range_u32(0, max_acc + 1)
-                };
-                (dlen, acc)
-            }
-        };
-        let emit_len = usize::try_from(accepted + 1)
-            .unwrap_or(1)
-            .min(remaining.len());
-        let emitted_tokens = remaining[..emit_len].to_vec();
-        DecodeLaneResult {
-            request_id: lane.request_id,
-            draft_len,
-            accepted_count: accepted,
-            emitted_tokens,
-        }
+        line.push('\n');
+        line
     }
 }
 
-pub(crate) fn run_seed(seed: u64, canary: CanaryFlags) -> Result<(), InvariantViolation> {
+struct Sim<'a> {
+    scenario: &'a SeedScenario,
+    sched: Scheduler,
+    device: Device,
+    /// Prefix caches on disk, keyed like the server's index: (tokens, hash).
+    ssd: BTreeMap<(usize, u64), Vec<u32>>,
+    oracles: BTreeMap<RequestId, RequestOracle>,
+    next_arrival: usize,
+    ane_calls: u32,
+    progress: Progress,
+    coverage: Coverage,
+    rng: SimRng,
+    clock: VirtualClock,
+}
+
+pub(crate) fn run_seed(seed: u64, canary: CanaryFlags) -> Result<Coverage, InvariantViolation> {
     let mut rng = SimRng::new(seed);
     let scenario = build_scenario(seed, canary, &mut rng);
-    let mut clock = VirtualClock::new(1_000);
-    let mut sched = Scheduler::new(
+    let clock = VirtualClock::new(1_000);
+    let sched = Scheduler::new(
         scenario.config,
         scenario.ane_config,
         scenario.dflash_enabled,
@@ -230,388 +128,573 @@ pub(crate) fn run_seed(seed: u64, canary: CanaryFlags) -> Result<(), InvariantVi
         clock.now_ms(),
     )
     .map_err(|err| InvariantViolation::new("scheduler_init_error", err.to_string(), 0, 1_000))?;
-    let mut hal = SimHal::new(scenario.config.max_state_slots, &scenario);
-    let mut oracles: BTreeMap<RequestId, RequestOracle> = BTreeMap::new();
-    let mut next_arrival: usize = 0;
-    let mut summary = SimSummary {
-        ane_trips: 0,
-        weights_released: 0,
-        weights_restored: 0,
-    };
-
     check_seed_disk_prefixes(&scenario, &mut rng, &clock)?;
-    run_simulation_loop(
-        &mut sched,
-        &mut hal,
-        &scenario,
-        &mut oracles,
-        &mut next_arrival,
-        &mut summary,
-        &mut rng,
-        &mut clock,
-    )?;
-
-    let final_snap = sched.snapshot_invariants();
-    check_tick_invariants(
-        &final_snap,
-        &scenario.config,
-        &scenario.ane_config,
-        clock.tick(),
-        clock.now_ms(),
-    )?;
-    check_end_of_seed_invariants(&final_snap, &oracles, clock.tick(), clock.now_ms())?;
-    verify_seed_coverage(&final_snap, summary, &clock)?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_simulation_loop(
-    sched: &mut Scheduler,
-    hal: &mut SimHal,
-    scenario: &SeedScenario,
-    oracles: &mut BTreeMap<RequestId, RequestOracle>,
-    next_arrival: &mut usize,
-    summary: &mut SimSummary,
-    rng: &mut SimRng,
-    clock: &mut VirtualClock,
-) -> Result<(), InvariantViolation> {
-    while clock.tick() < MAX_TICKS_PER_SEED {
-        submit_due_arrivals(sched, scenario, oracles, next_arrival, clock)?;
-        let pre_snap = sched.snapshot_invariants();
-        check_tick_invariants(
-            &pre_snap,
-            &scenario.config,
-            &scenario.ane_config,
-            clock.tick(),
-            clock.now_ms(),
-        )?;
-        let prev_ane_state = pre_snap.ane_stats.state;
-        let action = sched.next_action(clock.now_ms());
-        let post_action_snap = sched.snapshot_invariants();
-        check_tick_invariants(
-            &post_action_snap,
-            &scenario.config,
-            &scenario.ane_config,
-            clock.tick(),
-            clock.now_ms(),
-        )?;
-        let done = execute_action(
-            sched,
-            hal,
-            scenario,
-            oracles,
-            *next_arrival,
-            prev_ane_state,
-            action,
-            summary,
-            rng,
-            clock,
-        )?;
-        if done {
-            return Ok(());
-        }
-        let after_snap = sched.snapshot_invariants();
-        summary.ane_trips = summary.ane_trips.max(after_snap.ane_stats.trips_open);
-        check_tick_invariants(
-            &after_snap,
-            &scenario.config,
-            &scenario.ane_config,
-            clock.tick(),
-            clock.now_ms(),
-        )?;
-    }
-    Err(make_starvation_violation(sched, clock))
-}
-
-fn make_starvation_violation(sched: &Scheduler, clock: &VirtualClock) -> InvariantViolation {
-    let snap = sched.snapshot_invariants();
-    let avail = snap
-        .budget
-        .metal_budget_bytes
-        .saturating_sub(snap.budget.total_allocated_bytes);
-    InvariantViolation::new(
-        "starvation_tick_limit",
-        format!(
-            "active={} queued={} phase={:?} kv={}/{}/{} gdn={}/{}/{} avail={avail}",
-            snap.active_lanes,
-            snap.queued_requests,
-            snap.weight_phase,
-            snap.kv_stats.free_pages,
-            snap.kv_stats.pinned_pages,
-            snap.kv_stats.cached_pages,
-            snap.gdn_stats.free_slots,
-            snap.gdn_stats.active_slots,
-            snap.gdn_stats.checkpoint_slots,
+    let mut sim = Sim {
+        scenario: &scenario,
+        sched,
+        device: Device::new(
+            scenario.config.max_state_slots,
+            scenario.config.max_kv_pages,
         ),
-        clock.tick(),
-        clock.now_ms(),
-    )
+        ssd: BTreeMap::new(),
+        oracles: BTreeMap::new(),
+        next_arrival: 0,
+        ane_calls: 0,
+        progress: Progress::new(scenario.config.max_lanes, clock.now_ms()),
+        coverage: Coverage::default(),
+        rng,
+        clock,
+    };
+    sim.run()?;
+    sim.finish()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_action(
-    sched: &mut Scheduler,
-    hal: &mut SimHal,
-    scenario: &SeedScenario,
-    oracles: &mut BTreeMap<RequestId, RequestOracle>,
-    next_arrival: usize,
-    prev_ane_state: CircuitState,
-    action: SchedulerAction,
-    summary: &mut SimSummary,
-    rng: &mut SimRng,
-    clock: &mut VirtualClock,
-) -> Result<bool, InvariantViolation> {
-    match action {
-        SchedulerAction::Idle => Ok(handle_idle(sched, scenario, next_arrival, clock)),
-        SchedulerAction::ReleaseWeights => {
-            clock.advance_ms(rng.range_u64(5, 25));
-            sched
-                .apply_weights_released(clock.now_ms())
-                .map_err(|err| {
-                    InvariantViolation::new(
-                        "release_weights_err",
-                        err.to_string(),
-                        clock.tick(),
-                        clock.now_ms(),
-                    )
-                })?;
-            summary.weights_released = summary.weights_released.saturating_add(1);
-            Ok(false)
-        }
-        SchedulerAction::RestoreWeights => {
-            clock.advance_ms(rng.range_u64(10, 40));
-            sched
-                .apply_weights_restored(clock.now_ms())
-                .map_err(|err| {
-                    InvariantViolation::new(
-                        "restore_weights_err",
-                        err.to_string(),
-                        clock.tick(),
-                        clock.now_ms(),
-                    )
-                })?;
-            summary.weights_restored = summary.weights_restored.saturating_add(1);
-            Ok(false)
-        }
-        SchedulerAction::CopyStateSlot { src_slot, dst_slot } => {
-            hal.copy_slot(src_slot, dst_slot);
-            clock.advance_ms(1);
-            Ok(false)
-        }
-        SchedulerAction::RunPrefill(plan) => {
-            execute_prefill(
-                sched,
-                hal,
-                scenario,
-                oracles,
-                prev_ane_state,
-                &plan,
-                rng,
-                clock,
-            )?;
-            Ok(false)
-        }
-        SchedulerAction::RunDecodeBatch(batch) => {
-            execute_decode(sched, hal, scenario, oracles, &batch, rng, clock)?;
-            Ok(false)
-        }
+impl Sim<'_> {
+    fn fail(&self, kind: &'static str, detail: impl Into<String>) -> InvariantViolation {
+        InvariantViolation::new(kind, detail.into(), self.clock.tick(), self.clock.now_ms())
     }
-}
 
-fn handle_idle(
-    sched: &Scheduler,
-    scenario: &SeedScenario,
-    next_arrival: usize,
-    clock: &mut VirtualClock,
-) -> bool {
-    let snap = sched.snapshot_invariants();
-    if next_arrival >= scenario.arrivals.len()
-        && snap.active_lanes == 0
-        && snap.queued_requests == 0
-    {
-        if snap.weight_phase == WeightPhase::Loaded {
-            clock.advance_ms(scenario.config.idle_release_ms.saturating_add(50));
+    fn core_err(&self, kind: &'static str) -> impl Fn(CoreError) -> InvariantViolation + use<> {
+        let (tick, now_ms) = (self.clock.tick(), self.clock.now_ms());
+        move |err| InvariantViolation::new(kind, err.to_string(), tick, now_ms)
+    }
+
+    fn check_tick(&self) -> Result<(), InvariantViolation> {
+        check_tick_invariants(
+            &self.sched.snapshot_invariants(),
+            &self.scenario.config,
+            &self.scenario.ane_config,
+            self.clock.tick(),
+            self.clock.now_ms(),
+        )
+    }
+
+    fn run(&mut self) -> Result<(), InvariantViolation> {
+        while self.clock.tick() < MAX_TICKS_PER_SEED {
+            self.submit_due_arrivals()?;
+            self.maybe_abort(self.scenario.tick_abort_bps)?;
+            self.check_tick()?;
+            let prev_ane_state = self.sched.snapshot_invariants().ane_stats.state;
+            let action = self.sched.next_action(self.clock.now_ms());
+            self.check_tick()?;
+            self.progress.on_action(
+                &self.sched,
+                &self.oracles,
+                &action,
+                self.clock.tick(),
+                self.clock.now_ms(),
+            )?;
+            if self.execute(action, prev_ane_state)? {
+                return Ok(());
+            }
+            self.check_tick()?;
+        }
+        Err(self.starvation())
+    }
+
+    fn finish(self) -> Result<Coverage, InvariantViolation> {
+        self.check_tick()?;
+        let snap = self.sched.snapshot_invariants();
+        check_end_of_seed_invariants(&snap, &self.oracles, self.clock.tick(), self.clock.now_ms())?;
+        if snap.total_submitted == 0 {
+            return Err(self.fail("empty_workload", "zero requests submitted"));
+        }
+        if self.coverage.weights_released == 0 {
+            return Err(self.fail(
+                "idle_release_not_observed",
+                "weights never transitioned through ReleaseWeights",
+            ));
+        }
+        Ok(Coverage {
+            completed: snap.total_completed,
+            aborted: snap.total_aborted,
+            preempted: snap.total_preempted,
+            prefix_promises_kept: self.progress.promises_kept,
+            queued_prefix_evictions: snap.total_queued_prefix_evictions,
+            ..self.coverage
+        })
+    }
+
+    fn starvation(&self) -> InvariantViolation {
+        let snap = self.sched.snapshot_invariants();
+        self.fail(
+            "starvation_tick_limit",
+            format!(
+                "active={} queued={} phase={:?} kv={}/{}/{} gdn={}/{}/{} preempted={}",
+                snap.active_lanes,
+                snap.queued_requests,
+                snap.weight_phase,
+                snap.kv_stats.free_pages,
+                snap.kv_stats.pinned_pages,
+                snap.kv_stats.cached_pages,
+                snap.gdn_stats.free_slots,
+                snap.gdn_stats.active_slots,
+                snap.gdn_stats.checkpoint_slots,
+                snap.total_preempted,
+            ),
+        )
+    }
+
+    /// Runs one action the way the server's worker thread does. Returns true when the seed is over.
+    fn execute(
+        &mut self,
+        action: SchedulerAction,
+        prev_ane_state: CircuitState,
+    ) -> Result<bool, InvariantViolation> {
+        match action {
+            SchedulerAction::Idle => return Ok(self.idle()),
+            SchedulerAction::ReleaseWeights => {
+                let delay = self.rng.range_u64(5, 25);
+                self.clock.advance_ms(delay);
+                if self.weight_op_fails() {
+                    return Ok(false);
+                }
+                let result = self.sched.apply_weights_released(self.clock.now_ms());
+                result.map_err(self.core_err("release_weights_err"))?;
+                self.coverage.weights_released += 1;
+            }
+            SchedulerAction::RestoreWeights => {
+                let delay = self.rng.range_u64(10, 40);
+                self.clock.advance_ms(delay);
+                if self.weight_op_fails() {
+                    return Ok(false);
+                }
+                let result = self.sched.apply_weights_restored(self.clock.now_ms());
+                result.map_err(self.core_err("restore_weights_err"))?;
+            }
+            SchedulerAction::CopyStateSlot { src_slot, dst_slot } => {
+                self.device.copy_slot(src_slot, dst_slot);
+                self.clock.advance_ms(1);
+            }
+            SchedulerAction::RunPrefill(plan) => self.prefill(&plan, prev_ane_state)?,
+            SchedulerAction::RunDecodeBatch(batch) => self.decode(&batch)?,
+        }
+        Ok(false)
+    }
+
+    /// The server only acknowledges a weight operation the HAL reports as done.
+    fn weight_op_fails(&mut self) -> bool {
+        let fails = self.rng.chance_bps(self.scenario.weight_failure_bps);
+        self.coverage.weight_op_failures += u64::from(fails);
+        fails
+    }
+
+    fn idle(&mut self) -> bool {
+        let snap = self.sched.snapshot_invariants();
+        let config = &self.scenario.config;
+        let has_work = snap.active_lanes > 0 || snap.queued_requests > 0;
+        let transitioning = matches!(
+            snap.weight_phase,
+            WeightPhase::Releasing | WeightPhase::Restoring
+        );
+        if transitioning {
+            self.clock.advance_ms(200);
             return false;
         }
-        return true;
-    }
-    if let Some(arrival) = scenario.arrivals.get(next_arrival)
-        && arrival.arrive_ms > clock.now_ms()
-    {
-        let idle_gap = arrival.arrive_ms - clock.now_ms();
-        if snap.active_lanes == 0
-            && snap.queued_requests == 0
-            && snap.weight_phase == WeightPhase::Loaded
-            && idle_gap > scenario.config.idle_release_ms.saturating_add(100)
-            && next_arrival.is_multiple_of(2)
+        let Some(arrival) = self.scenario.arrivals.get(self.next_arrival) else {
+            if !has_work && snap.weight_phase == WeightPhase::Released {
+                return true;
+            }
+            self.clock
+                .advance_ms(config.idle_release_ms.saturating_add(50));
+            return false;
+        };
+        let now = self.clock.now_ms();
+        let idle_gap = arrival.arrive_ms.saturating_sub(now);
+        if snap.weight_phase == WeightPhase::Loaded
+            && idle_gap > config.idle_release_ms.saturating_add(100)
+            && self.next_arrival.is_multiple_of(2)
         {
-            let release_tick = clock
-                .now_ms()
-                .saturating_add(scenario.config.idle_release_ms)
+            let release_at = now
+                .saturating_add(config.idle_release_ms)
                 .saturating_add(10);
-            clock.jump_to(release_tick.min(arrival.arrive_ms));
+            self.clock.jump_to(release_at.min(arrival.arrive_ms));
         } else {
-            clock.jump_to(arrival.arrive_ms);
+            self.clock.jump_to(arrival.arrive_ms);
         }
-        return false;
+        false
     }
-    clock.advance_ms(5);
-    false
-}
 
-#[allow(clippy::too_many_arguments)]
-fn execute_prefill(
-    sched: &mut Scheduler,
-    hal: &mut SimHal,
-    scenario: &SeedScenario,
-    oracles: &mut BTreeMap<RequestId, RequestOracle>,
-    prev_ane_state: CircuitState,
-    plan: &PrefillPlan,
-    rng: &mut SimRng,
-    clock: &mut VirtualClock,
-) -> Result<(), InvariantViolation> {
-    let Some(oracle) = oracles.get(&plan.request_id) else {
-        return Err(InvariantViolation::new(
-            "missing_prefill_oracle",
-            format!("req={}", plan.request_id.0),
-            clock.tick(),
-            clock.now_ms(),
-        ));
-    };
-    check_prefill_plan(
-        plan,
-        oracle,
-        &scenario.config,
-        prev_ane_state,
-        &scenario.ane_config,
-        clock.tick(),
-        clock.now_ms(),
-    )?;
-    let result = hal.run_prefill(plan, oracle, rng);
-    clock.advance_ms(rng.range_u64(3, 25));
-    maybe_abort_random_request(sched, hal, scenario, oracles, rng, clock)?;
-    let events = sched
-        .apply_prefill_result(plan.request_id, result, clock.now_ms())
-        .map_err(|err| {
-            InvariantViolation::new(
-                "apply_prefill_err",
-                err.to_string(),
-                clock.tick(),
-                clock.now_ms(),
-            )
-        })?;
-    verify_events(&events, oracles, clock.tick(), clock.now_ms())
-}
+    fn oracle(&self, id: RequestId) -> Result<&RequestOracle, InvariantViolation> {
+        self.oracles
+            .get(&id)
+            .ok_or_else(|| self.fail("missing_oracle", format!("req={}", id.0)))
+    }
 
-fn execute_decode(
-    sched: &mut Scheduler,
-    hal: &mut SimHal,
-    scenario: &SeedScenario,
-    oracles: &mut BTreeMap<RequestId, RequestOracle>,
-    batch: &DecodeBatchPlan,
-    rng: &mut SimRng,
-    clock: &mut VirtualClock,
-) -> Result<(), InvariantViolation> {
-    for lane in &batch.lanes {
-        let Some(oracle) = oracles.get(&lane.request_id) else {
-            return Err(InvariantViolation::new(
-                "missing_decode_oracle",
-                format!("req={}", lane.request_id.0),
-                clock.tick(),
-                clock.now_ms(),
-            ));
+    fn prefill(
+        &mut self,
+        plan: &PrefillPlan,
+        prev_ane_state: CircuitState,
+    ) -> Result<(), InvariantViolation> {
+        let oracle = self.oracle(plan.request_id)?;
+        check_prefill_plan(
+            plan,
+            oracle,
+            &self.scenario.config,
+            prev_ane_state,
+            &self.scenario.ane_config,
+            self.clock.tick(),
+            self.clock.now_ms(),
+        )?;
+        let next_token = if plan.want_logits {
+            oracle.remaining_expected().first().copied()
+        } else {
+            Some(0)
         };
-        check_decode_plan(lane, oracle, clock.tick(), clock.now_ms())?;
-    }
-    let result = SimHal::run_decode_batch(batch, oracles, rng);
-    clock.advance_ms(rng.range_u64(2, 18));
-    maybe_abort_random_request(sched, hal, scenario, oracles, rng, clock)?;
-    let events = sched
-        .apply_decode_result(result, clock.now_ms())
-        .map_err(|err| {
-            InvariantViolation::new(
-                "apply_decode_err",
-                err.to_string(),
-                clock.tick(),
-                clock.now_ms(),
-            )
-        })?;
-    verify_events(&events, oracles, clock.tick(), clock.now_ms())
-}
-
-fn submit_due_arrivals(
-    sched: &mut Scheduler,
-    scenario: &SeedScenario,
-    oracles: &mut BTreeMap<RequestId, RequestOracle>,
-    next_arrival: &mut usize,
-    clock: &VirtualClock,
-) -> Result<(), InvariantViolation> {
-    while let Some(planned) = scenario.arrivals.get(*next_arrival) {
-        if planned.arrive_ms > clock.now_ms() {
-            break;
+        let Some(next_token) = next_token else {
+            return Err(self.fail("prefill_past_end", format!("req={}", plan.request_id.0)));
+        };
+        if plan.reset_state {
+            self.device.reset_slot(plan.slot_id);
         }
-        let req_id = sched
-            .submit_request(planned.req.clone(), clock.now_ms())
-            .map_err(|err| {
-                InvariantViolation::new(
-                    "submit_request_err",
-                    err.to_string(),
-                    clock.tick(),
-                    clock.now_ms(),
+        let start = usize::try_from(plan.start_pos).unwrap_or(usize::MAX);
+        let ran = {
+            let oracle = self.oracle(plan.request_id)?;
+            self.device
+                .check(
+                    plan.slot_id,
+                    &plan.kv_pages,
+                    &oracle.sequence,
+                    &oracle.chains,
+                    start,
                 )
-            })?;
-        let oracle = RequestOracle {
-            prompt_tokens: planned.req.prompt_tokens.clone(),
-            expected_tokens: planned.expected_tokens.clone(),
-            expected_finish: planned.expected_finish,
-            emitted_tokens: Vec::new(),
-            state: OracleState::Pending,
+                .map_err(|detail| {
+                    self.fail(
+                        "prefill_from_wrong_state",
+                        format!("req={} {detail}", plan.request_id.0),
+                    )
+                })?;
+            self.device.run(plan.slot_id, &plan.kv_pages, &plan.tokens)
         };
-        let _ = oracles.insert(req_id, oracle);
-        *next_arrival += 1;
+        ran.map_err(|detail| self.fail("prefill_write_error", detail))?;
+        let delay = self.rng.range_u64(3, 25);
+        self.clock.advance_ms(delay);
+        if self.rng.chance_bps(self.scenario.hal_failure_bps) {
+            self.device.poison(
+                plan.slot_id,
+                &plan.kv_pages,
+                start / usize::try_from(KV_PAGE_TOKENS).unwrap_or(32),
+            );
+            self.fail_requests(&[plan.request_id])?;
+            let dummy = PrefillResult {
+                next_token: EOS_TOKEN,
+                ane_used: false,
+                ane_faulted: false,
+                gpu_us: 0,
+                ane_us: 0,
+            };
+            let _ = self
+                .sched
+                .apply_prefill_result(plan.request_id, dummy, self.clock.now_ms());
+            return Ok(());
+        }
+        let result = self.ane_verdict(plan, next_token);
+        self.maybe_abort(self.scenario.abort_bps)?;
+        let applied = self
+            .sched
+            .apply_prefill_result(plan.request_id, result, self.clock.now_ms());
+        let events = applied.map_err(self.core_err("apply_prefill_err"))?;
+        self.persist_ssd_checkpoint()?;
+        self.check_registered(plan)?;
+        verify_events(
+            &events,
+            &mut self.oracles,
+            self.clock.tick(),
+            self.clock.now_ms(),
+        )
     }
-    Ok(())
-}
 
-fn maybe_abort_random_request(
-    sched: &mut Scheduler,
-    hal: &mut SimHal,
-    scenario: &SeedScenario,
-    oracles: &mut BTreeMap<RequestId, RequestOracle>,
-    rng: &mut SimRng,
-    clock: &VirtualClock,
-) -> Result<(), InvariantViolation> {
-    if !rng.chance_bps(scenario.abort_bps) {
-        return Ok(());
+    fn ane_verdict(&mut self, plan: &PrefillPlan, next_token: u32) -> PrefillResult {
+        let chunk_us = u64::try_from(plan.tokens.len()).unwrap_or(1) * 12;
+        let mut result = PrefillResult {
+            next_token,
+            ane_used: false,
+            ane_faulted: false,
+            gpu_us: chunk_us,
+            ane_us: 0,
+        };
+        if !plan.use_ane || self.rng.chance_bps(self.scenario.ane_unused_bps) {
+            return result;
+        }
+        let call = self.ane_calls;
+        self.ane_calls += 1;
+        let first = self.scenario.sustained_fault_start;
+        let sustained = (first..first + self.scenario.sustained_fault_len).contains(&call);
+        if sustained || self.rng.chance_bps(self.scenario.ane_transient_fault_bps) {
+            result.ane_faulted = true;
+        } else {
+            result.ane_used = true;
+            result.gpu_us = 0;
+            result.ane_us = (chunk_us / 2).max(10);
+        }
+        result
     }
-    let mut candidates = Vec::new();
-    for (req_id, oracle) in oracles.iter() {
-        if oracle.state == OracleState::Pending {
-            let idx = usize::try_from(req_id.0.saturating_sub(1)).unwrap_or(usize::MAX);
-            if let Some(planned) = scenario.arrivals.get(idx)
-                && planned.abort_allowed
-            {
-                candidates.push(*req_id);
+
+    /// Every full block a request has prefilled must be reusable by the next turn.
+    fn check_registered(&self, plan: &PrefillPlan) -> Result<(), InvariantViolation> {
+        let still_active = self
+            .sched
+            .request_phase(plan.request_id)
+            .is_some_and(engine_core::types::RequestPhase::is_active);
+        if !still_active {
+            return Ok(());
+        }
+        let oracle = self.oracle(plan.request_id)?;
+        let end = usize::try_from(plan.start_pos).unwrap_or(0) + plan.tokens.len();
+        let resident = self.sched.resident_prefix_len(&oracle.sequence[..end]);
+        let full = u32::try_from(end).unwrap_or(0) / KV_PAGE_TOKENS * KV_PAGE_TOKENS;
+        if resident < full {
+            return Err(self.fail(
+                "prefix_not_cached",
+                format!(
+                    "req={} prefilled {full} tokens but only {resident} are cached",
+                    plan.request_id.0
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn decode(&mut self, batch: &DecodeBatchPlan) -> Result<(), InvariantViolation> {
+        let mut lanes = Vec::with_capacity(batch.lanes.len());
+        for lane in &batch.lanes {
+            let Some(oracle) = self.oracles.get(&lane.request_id) else {
+                return Err(self.fail("missing_oracle", format!("req={}", lane.request_id.0)));
+            };
+            check_decode_plan(
+                lane,
+                oracle,
+                &self.scenario.config,
+                self.clock.tick(),
+                self.clock.now_ms(),
+            )?;
+            let pos = usize::try_from(lane.pos).unwrap_or(usize::MAX);
+            self.device
+                .check(
+                    lane.slot_id,
+                    &lane.kv_pages,
+                    &oracle.sequence,
+                    &oracle.chains,
+                    pos,
+                )
+                .map_err(|detail| {
+                    self.fail(
+                        "decode_from_wrong_state",
+                        format!("req={} {detail}", lane.request_id.0),
+                    )
+                })?;
+            let result = decode_lane(lane, oracle, &mut self.rng);
+            // The anchor and every accepted draft enter the state; the last emitted token does not.
+            let mut fed = vec![lane.anchor_token];
+            fed.extend_from_slice(&result.emitted_tokens[..result.emitted_tokens.len() - 1]);
+            self.device
+                .run(lane.slot_id, &lane.kv_pages, &fed)
+                .map_err(|detail| self.fail("decode_write_error", detail))?;
+            lanes.push(result);
+        }
+        let delay = self.rng.range_u64(2, 18);
+        self.clock.advance_ms(delay);
+        if self.rng.chance_bps(self.scenario.hal_failure_bps) {
+            let ids: Vec<RequestId> = batch.lanes.iter().map(|lane| lane.request_id).collect();
+            for lane in &batch.lanes {
+                self.device.poison(lane.slot_id, &lane.kv_pages, usize::MAX);
+            }
+            self.fail_requests(&ids)?;
+            let empty = DecodeBatchResult {
+                lanes: Vec::new(),
+                gpu_us: 0,
+            };
+            let _ = self.sched.apply_decode_result(empty, self.clock.now_ms());
+            return Ok(());
+        }
+        self.maybe_abort(self.scenario.abort_bps)?;
+        let gpu_us = 40 * u64::try_from(lanes.len()).unwrap_or(1);
+        let applied = self
+            .sched
+            .apply_decode_result(DecodeBatchResult { lanes, gpu_us }, self.clock.now_ms());
+        let events = applied.map_err(self.core_err("apply_decode_err"))?;
+        verify_events(
+            &events,
+            &mut self.oracles,
+            self.clock.tick(),
+            self.clock.now_ms(),
+        )
+    }
+
+    fn submit_due_arrivals(&mut self) -> Result<(), InvariantViolation> {
+        while let Some(planned) = self.scenario.arrivals.get(self.next_arrival) {
+            if planned.arrive_ms > self.clock.now_ms() {
+                break;
+            }
+            self.hydrate_from_ssd(&planned.req.prompt_tokens)?;
+            let cached = self
+                .sched
+                .find_ram_prefix_match_len(&planned.req.prompt_tokens);
+            let submitted = self
+                .sched
+                .submit_request(planned.req.clone(), self.clock.now_ms());
+            let id = submitted.map_err(self.core_err("submit_request_err"))?;
+            let snap = self.sched.snapshot_invariants();
+            self.progress.on_submit(id, cached, &snap);
+            let oracle = RequestOracle::new(
+                planned.req.prompt_tokens.clone(),
+                planned.expected_tokens.clone(),
+                planned.expected_finish,
+            );
+            let _ = self.oracles.insert(id, oracle);
+            self.next_arrival += 1;
+        }
+        Ok(())
+    }
+
+    /// Mirrors the server: on a RAM miss, load the longest prefix on disk before submitting.
+    fn hydrate_from_ssd(&mut self, prompt: &[u32]) -> Result<(), InvariantViolation> {
+        let page = usize::try_from(KV_PAGE_TOKENS).unwrap_or(32);
+        if !self.scenario.ssd_enabled
+            || self.sched.find_ram_prefix_match_len(prompt) >= MIN_SSD_PREFIX_TOKENS
+        {
+            return Ok(());
+        }
+        let mut hash = FNV1A_OFFSET_BASIS;
+        let mut longest = None;
+        for (block, chunk) in prompt[..prompt.len() - 1].chunks_exact(page).enumerate() {
+            hash = fnv1a_u32_slice(hash, chunk);
+            let len = (block + 1) * page;
+            if self.ssd.contains_key(&(len, hash)) {
+                longest = Some(len);
             }
         }
+        let Some(len) = longest else {
+            return Ok(());
+        };
+        let prefix = &prompt[..len];
+        let now = self.clock.now_ms();
+        let Some((slot, pages)) = self.sched.prepare_ssd_prefix_hydrate(prefix, now) else {
+            return Ok(());
+        };
+        if self.rng.chance_bps(1_000) {
+            // The HAL validates the file before writing, so a bad one leaves memory untouched.
+            self.sched.abort_ssd_prefix_hydrate(slot, &pages);
+        } else {
+            self.device.load(slot, &pages, prefix);
+            self.sched
+                .commit_ssd_prefix_hydrate(prefix, slot, &pages, now);
+            self.coverage.ssd_hydrated += 1;
+        }
+        self.check_tick()
     }
-    if candidates.is_empty() {
-        return Ok(());
+
+    fn persist_ssd_checkpoint(&mut self) -> Result<(), InvariantViolation> {
+        let Some(save) = self.sched.take_pending_ssd_save() else {
+            return Ok(());
+        };
+        if !self.scenario.ssd_enabled {
+            return Ok(());
+        }
+        let len = usize::try_from(save.token_len).unwrap_or(usize::MAX);
+        let owner = self.oracles.values().find(|oracle| {
+            oracle.state == OracleState::Pending
+                && oracle.sequence.len() >= len
+                && oracle.chains.get(len / 32) == Some(&save.prefix_hash)
+        });
+        let Some(oracle) = owner else {
+            return Err(self.fail("ssd_save_without_owner", format!("tokens={len}")));
+        };
+        self.check_ssd_save(save.slot_id, &save.kv_pages, oracle, len)?;
+        let tokens = oracle.sequence[..len].to_vec();
+        let _ = self.ssd.insert((len, save.prefix_hash), tokens);
+        Ok(())
     }
-    let target = candidates[rng.choose_index(candidates.len())];
-    let ops = sched.abort_request(target, clock.now_ms()).map_err(|err| {
-        InvariantViolation::new(
-            "abort_request_err",
-            err.to_string(),
-            clock.tick(),
-            clock.now_ms(),
-        )
-    })?;
-    hal.apply_hal_ops(&ops);
-    if let Some(oracle) = oracles.get_mut(&target) {
-        oracle.state = OracleState::Aborted;
+
+    fn check_ssd_save(
+        &self,
+        slot: SlotId,
+        pages: &[PageId],
+        oracle: &RequestOracle,
+        len: usize,
+    ) -> Result<(), InvariantViolation> {
+        self.device
+            .check(slot, pages, &oracle.sequence, &oracle.chains, len)
+            .map_err(|detail| self.fail("ssd_save_wrong_state", detail))
     }
-    Ok(())
+
+    fn maybe_abort(&mut self, bps: u32) -> Result<(), InvariantViolation> {
+        if !self.rng.chance_bps(bps) {
+            return Ok(());
+        }
+        let mut candidates = Vec::new();
+        for (id, oracle) in &self.oracles {
+            let idx = usize::try_from(id.0.saturating_sub(1)).unwrap_or(usize::MAX);
+            let planned = self.scenario.arrivals.get(idx);
+            if oracle.state == OracleState::Pending && planned.is_some_and(|p| p.abort_allowed) {
+                candidates.push(*id);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let target = candidates[self.rng.choose_index(candidates.len())];
+        self.abort(target)
+    }
+
+    fn abort(&mut self, id: RequestId) -> Result<(), InvariantViolation> {
+        self.progress.on_abort(&self.sched.snapshot_invariants());
+        let aborted = self.sched.abort_request(id, self.clock.now_ms());
+        let ops = aborted.map_err(self.core_err("abort_request_err"))?;
+        for op in ops {
+            match op {
+                HalOp::ResetSlot { slot_id } => self.device.reset_slot(slot_id),
+                HalOp::CopySlot { src_slot, dst_slot } => {
+                    self.device.copy_slot(src_slot, dst_slot);
+                }
+                HalOp::ReleaseWeights | HalOp::RestoreWeights => {}
+            }
+        }
+        if let Some(oracle) = self.oracles.get_mut(&id) {
+            oracle.state = OracleState::Aborted;
+        }
+        Ok(())
+    }
+
+    /// The server fails every request in a HAL call that errored, then reports an empty result.
+    fn fail_requests(&mut self, ids: &[RequestId]) -> Result<(), InvariantViolation> {
+        self.coverage.hal_failures += 1;
+        ids.iter().try_for_each(|id| self.abort(*id))
+    }
+}
+
+fn decode_lane(
+    lane: &DecodeLanePlan,
+    oracle: &RequestOracle,
+    rng: &mut SimRng,
+) -> DecodeLaneResult {
+    let remaining = oracle.remaining_expected();
+    assert!(!remaining.is_empty());
+    let last = remaining.len() - 1;
+    let (draft_len, accepted) = match lane.draft_strategy {
+        DraftStrategy::None => (0, 0),
+        DraftStrategy::Pld => {
+            let pairs = lane.draft_tokens.iter().zip(&remaining[..last]);
+            let accepted = pairs.take_while(|(draft, real)| draft == real).count();
+            (lane.draft_tokens.len(), accepted)
+        }
+        DraftStrategy::DFlash2 { horizon } => {
+            let drafted = usize::try_from(horizon.min(MAX_DRAFT_TOKENS)).unwrap_or(0);
+            let most = last.min(drafted);
+            let accepted = if most == 0 || rng.chance_bps(3_500) {
+                0
+            } else {
+                rng.choose_index(most + 1)
+            };
+            (drafted, accepted)
+        }
+    };
+    DecodeLaneResult {
+        request_id: lane.request_id,
+        draft_len: u32::try_from(draft_len).unwrap_or(0),
+        accepted_count: u32::try_from(accepted).unwrap_or(0),
+        emitted_tokens: remaining[..=accepted].to_vec(),
+    }
 }
 
 fn check_seed_disk_prefixes(
@@ -630,30 +713,6 @@ fn check_seed_disk_prefixes(
     Ok(())
 }
 
-fn verify_seed_coverage(
-    snap: &engine_core::scheduler::InvariantSnapshot,
-    summary: SimSummary,
-    clock: &VirtualClock,
-) -> Result<(), InvariantViolation> {
-    if snap.total_submitted == 0 {
-        return Err(InvariantViolation::new(
-            "empty_workload",
-            String::from("zero requests submitted"),
-            clock.tick(),
-            clock.now_ms(),
-        ));
-    }
-    if summary.weights_released == 0 {
-        return Err(InvariantViolation::new(
-            "idle_release_not_observed",
-            String::from("weights never transitioned through ReleaseWeights"),
-            clock.tick(),
-            clock.now_ms(),
-        ));
-    }
-    Ok(())
-}
-
 fn build_scenario(seed: u64, canary: CanaryFlags, rng: &mut SimRng) -> SeedScenario {
     let profile = seed % 4;
     let max_lanes = choose_max_lanes(profile, rng);
@@ -665,15 +724,26 @@ fn build_scenario(seed: u64, canary: CanaryFlags, rng: &mut SimRng) -> SeedScena
     let cooldown_ms = rng.range_u64(250, 750);
     let dflash_enabled = profile != 3 || rng.chance_bps(7_500);
     let shared_prefixes = build_shared_prefixes(profile, rng);
-    let arrivals = build_arrivals(profile, &shared_prefixes, idle_release_ms, rng);
+    let mut arrivals = build_arrivals(profile, &shared_prefixes, idle_release_ms, rng);
+    add_contention(&mut arrivals, &shared_prefixes, rng);
     let max_req_pages = compute_max_request_pages(&arrivals);
-    let budget_kv_pages = max_lanes.saturating_mul(max_req_pages).saturating_add(16);
+    // Like the server, where one request may use the whole pool: often barely room for the largest.
+    let kv_scarce = !canary.exceed_memory_budget && rng.chance_bps(4_000);
+    let budget_kv_pages = if kv_scarce {
+        max_req_pages.saturating_add(rng.range_u32(0, max_req_pages))
+    } else {
+        max_lanes.saturating_mul(max_req_pages).saturating_add(16)
+    };
+    if kv_scarce {
+        add_kv_hogs(&mut arrivals, budget_kv_pages, rng);
+    }
     let max_kv_pages = if !canary.exceed_memory_budget && profile == 2 && rng.chance_bps(4_000) {
         budget_kv_pages
     } else {
         budget_kv_pages.saturating_add(96)
     };
-    let max_state_slots = max_lanes.saturating_add(6);
+    let slot_choices = [max_lanes, max_lanes + 2, max_lanes + 6, max_lanes * 2];
+    let max_state_slots = slot_choices[rng.choose_index(slot_choices.len())];
     let kv_page_bytes = 10_000u64;
     let state_slot_bytes = 20_000u64;
     let weights_bytes = 400_000u64;
@@ -704,14 +774,21 @@ fn build_scenario(seed: u64, canary: CanaryFlags, rng: &mut SimRng) -> SeedScena
         fault_threshold,
         cooldown_ms,
     };
-    let abort_bps = if profile == 2 { 1_200 } else { 450 };
+    let abort_bps = if profile == 2 { 400 } else { 150 };
     let ane_transient_fault_bps = if profile == 2 { 1_500 } else { 350 };
+    let hal_failure_bps = if rng.chance_bps(3_000) { 60 } else { 0 };
+    let weight_failure_bps = if rng.chance_bps(3_000) { 5_000 } else { 0 };
     SeedScenario {
         config,
         ane_config,
         dflash_enabled,
+        ssd_enabled: rng.chance_bps(5_000),
         arrivals,
         abort_bps,
+        tick_abort_bps: rng.range_u32(0, 60),
+        hal_failure_bps,
+        weight_failure_bps,
+        ane_unused_bps: if rng.chance_bps(3_000) { 2_000 } else { 0 },
         ane_transient_fault_bps,
         sustained_fault_start: rng.range_u32(1, 5),
         sustained_fault_len: fault_threshold.saturating_add(2),
@@ -788,6 +865,82 @@ fn build_arrivals(
     arrivals
 }
 
+/// Workloads that make requests compete: a burst on one prefix, a long prompt among a stream of
+/// short ones, and follow-up turns that extend an earlier conversation.
+fn add_contention(arrivals: &mut Vec<PlannedArrival>, prefixes: &[Vec<u32>], rng: &mut SimRng) {
+    let start = arrivals[0].arrive_ms;
+    let span = arrivals[arrivals.len() - 2].arrive_ms - start;
+    let mut extra = Vec::new();
+    if rng.chance_bps(5_000) {
+        let prefix = make_token_sequence(60, KV_PAGE_TOKENS * rng.range_u32(9, 60), rng);
+        let at = start + rng.range_u64(0, span / 2);
+        for _ in 0..rng.range_u32(2, 10) {
+            let suffix = rng.range_u32(1, 120);
+            let mut arrival = make_arrival(extend_prefix(&prefix, suffix, rng), at, true, rng);
+            arrival.req.prefix_hints = vec![len_u32(&prefix)];
+            extra.push(arrival);
+        }
+    }
+    if rng.chance_bps(4_000) {
+        let prefix = &prefixes[rng.choose_index(prefixes.len())];
+        let mut at = start + rng.range_u64(0, span / 2);
+        let long_len = KV_PAGE_TOKENS * rng.range_u32(40, 200) + rng.range_u32(1, 32);
+        let long = make_token_sequence(61, long_len, rng);
+        extra.push(make_arrival(long, at + 10, false, rng));
+        for _ in 0..rng.range_u32(20, 60) {
+            let suffix = rng.range_u32(1, 60);
+            let mut arrival = make_arrival(extend_prefix(prefix, suffix, rng), at, true, rng);
+            arrival.req.prefix_hints = vec![len_u32(prefix)];
+            if rng.chance_bps(5_000) {
+                cap_output(&mut arrival, 1);
+            }
+            extra.push(arrival);
+            at += rng.range_u64(0, 20);
+        }
+    }
+    for _ in 0..rng.range_u32(0, 5) {
+        let earlier = &arrivals[rng.choose_index(arrivals.len())];
+        let mut history = earlier.req.prompt_tokens.clone();
+        history.extend(earlier.expected_tokens.iter().filter(|t| **t != EOS_TOKEN));
+        let at = earlier.arrive_ms + rng.range_u64(50, 2_000);
+        let suffix = rng.range_u32(4, 200);
+        let mut arrival = make_arrival(extend_prefix(&history, suffix, rng), at, true, rng);
+        arrival.req.prefix_hints = vec![len_u32(&history) / KV_PAGE_TOKENS * KV_PAGE_TOKENS];
+        extra.push(arrival);
+    }
+    arrivals.extend(extra);
+    arrivals.sort_by_key(|arrival| arrival.arrive_ms);
+}
+
+/// Requests that each fit the KV pool and together outgrow it, mostly while decoding.
+fn add_kv_hogs(arrivals: &mut Vec<PlannedArrival>, pool_pages: u32, rng: &mut SimRng) {
+    let largest = compute_max_request_pages(arrivals);
+    let count = rng.range_u32(2, 7);
+    let wanted = pool_pages.saturating_mul(rng.range_u32(11, 18)) / 10 / count;
+    let tokens = wanted.min(largest).saturating_sub(1).max(4) * KV_PAGE_TOKENS;
+    let at = arrivals[rng.choose_index(arrivals.len() / 2)].arrive_ms;
+    for idx in 0..count {
+        let prompt_len = tokens / 10 * rng.range_u32(3, 8);
+        let prompt = make_token_sequence(70 + idx, prompt_len, rng);
+        let output = tokens - prompt_len - MAX_DRAFT_TOKENS;
+        arrivals.push(arrival_with(prompt, at, output, false, rng));
+    }
+    arrivals.sort_by_key(|arrival| arrival.arrive_ms);
+}
+
+fn len_u32(tokens: &[u32]) -> u32 {
+    u32::try_from(tokens.len()).unwrap_or(u32::MAX)
+}
+
+fn cap_output(arrival: &mut PlannedArrival, max_tokens: u32) {
+    let keep = usize::try_from(max_tokens).unwrap_or(1);
+    if arrival.expected_tokens.len() > keep {
+        arrival.expected_tokens.truncate(keep);
+        arrival.expected_finish = FinishReason::Length;
+    }
+    arrival.req.max_tokens = max_tokens;
+}
+
 fn push_shared_wave(
     out: &mut Vec<PlannedArrival>,
     prefix: &[u32],
@@ -845,6 +998,16 @@ fn make_arrival(
     rng: &mut SimRng,
 ) -> PlannedArrival {
     let max_tokens = rng.range_u32(6, 28);
+    arrival_with(prompt, arrive_ms, max_tokens, abort_allowed, rng)
+}
+
+fn arrival_with(
+    prompt: Vec<u32>,
+    arrive_ms: u64,
+    max_tokens: u32,
+    abort_allowed: bool,
+    rng: &mut SimRng,
+) -> PlannedArrival {
     let use_custom_stop = rng.chance_bps(3_000);
     let stop_tokens = if use_custom_stop {
         vec![STOP_TOKEN_ALT]
