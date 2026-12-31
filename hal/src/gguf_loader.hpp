@@ -203,12 +203,14 @@ public:
     void page_in_tail(bool include_output_weight, const std::atomic<bool> *cancel = nullptr) const;
     bool gather_token_embd_rows(const TensorView *tv_embd, const uint32_t *tokens, uint32_t n_tokens,
                                 uint8_t *dst, uint64_t dst_cap) const;
-    // Pages in (only missing) and copies K unique experts into a compact scratch buffer; returns bytes advised from SSD.
+    // Copies K unique experts into a buffer: expert i goes to place dst_slots[i] of each plane, or to place i without
+    // dst_slots. Returns the bytes copied, or 0 if a read failed.
     uint64_t gather_moe_experts(const TensorView *tv_gate, const TensorView *tv_up, const TensorView *tv_down,
                                 const uint32_t *unique_eids, uint32_t K, uint8_t *dst_base,
                                 uint64_t gate_d_off, uint64_t gate_s_off,
                                 uint64_t up_d_off, uint64_t up_s_off,
-                                uint64_t down_d_off, uint64_t down_s_off) const;
+                                uint64_t down_d_off, uint64_t down_s_off,
+                                const uint32_t *dst_slots = nullptr) const;
 
     const TensorView *find(const std::string &name) const;
     const TensorView &require(const std::string &name) const;

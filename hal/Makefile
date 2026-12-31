@@ -22,7 +22,7 @@ ENGINE_OBJS := $(BUILD_DIR)/qwen4_engine.o $(BUILD_DIR)/hal_capi.o
 ALL_OBJS := $(BUILD_DIR)/gguf_loader.o $(BUILD_DIR)/ane_prefill.o $(ENGINE_OBJS)
 LIB_OUT := $(BUILD_DIR)/libqwen4_hal.a
 
-.PHONY: all shaders engine_objs lib clean test-topk test-residency test-decode
+.PHONY: all shaders engine_objs lib clean test-topk test-residency test-decode test-expert-cache
 
 all: shaders engine_objs
 
@@ -72,6 +72,12 @@ test-decode: $(BUILD_DIR)/test_decode_kernels $(METALLIB_OUT)
 
 $(BUILD_DIR)/test_idle_residency: tests/test_idle_residency.mm $(BUILD_DIR)/gguf_loader.o
 	$(CXX) $(CXXFLAGS) $^ -framework Metal -framework Foundation -framework Accelerate -o $@
+
+$(BUILD_DIR)/test_expert_cache: tests/test_expert_cache.cpp $(SRC_DIR)/expert_cache.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-expert-cache: $(BUILD_DIR)/test_expert_cache
+	$(BUILD_DIR)/test_expert_cache
 
 clean:
 	rm -rf $(BUILD_DIR)/*.air $(BUILD_DIR)/*.o $(METALLIB_OUT) $(LIB_OUT) $(BUILD_DIR)/test_topk

@@ -34,6 +34,7 @@ step simulator-build stub cargo build --release -p engine-sim
 step simulator-canaries target-stub/release/engine-sim --all-canaries
 step simulator-sweep env ENGINE_SIM="$PWD/target-stub/release/engine-sim" crates/engine-sim/sweep.sh 0 "${SEEDS:-2000}" 4
 if [[ $(uname) == Darwin ]]; then
+  step expert-cache make -C hal test-expert-cache
   step gpu-top64 make -C hal test-topk
   step gpu-residency make -C hal test-residency
   step gpu-decode make -C hal test-decode
@@ -44,6 +45,7 @@ if ((model)); then
   step hal make -C hal -j4 lib
   step server cargo build --release -p engine-server
   step model-isolation-and-speed python3 hal/tests/model_gate.py "${args[@]}"
+  step model-expert-memory python3 hal/tests/expert_memory_gate.py "${args[@]}"
   step model-idle python3 hal/tests/idle_gate.py "${args[@]}" --release 60
 fi
 echo "all checks passed"
