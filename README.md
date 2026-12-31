@@ -21,6 +21,14 @@ Then run:
 
     nc --model offline
 
+## Less memory
+
+By default the whole model is in memory. For Qwen4-35B-A3B in IQ4_XS that is about 20 GB, of which about 18 GB are its experts. On a Mac with less to spare, give the experts a limit:
+
+    nc-offline-server --expert-memory-gb 6
+
+Each layer then keeps the experts it used last in memory and reads the others from the SSD when a token needs them. Replies are the same, but slower: the GPU waits for the SSD at every layer that misses an expert. A higher limit means fewer reads. Long prompts read most experts of every layer.
+
 ## HTTP API
 
 GET /health, /ready, /status and /v1/models. POST /v1/chat/completions and /v1/responses, both with or without "stream". The server listens on 127.0.0.1 unless --host says otherwise. It has no authentication, so keep it there.

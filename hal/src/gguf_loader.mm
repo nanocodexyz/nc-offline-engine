@@ -3686,7 +3686,7 @@ uint64_t GgufStore::gather_moe_experts(const TensorView *tv_gate, const TensorVi
                                        const uint32_t *unique_eids, uint32_t K, uint8_t *dst_base,
                                        uint64_t gate_d_off, uint64_t gate_s_off,
                                        uint64_t up_d_off, uint64_t up_s_off,
-                                       uint64_t down_d_off, uint64_t down_s_off) const {
+                                       uint64_t down_d_off, uint64_t down_s_off, const uint32_t *dst_slots) const {
     if (!weight_map_.base || weight_map_.fd < 0 || K == 0) return 0;
     const uint64_t exp_elems = tv_gate->dims[0] * tv_gate->dims[1]; // 2048 * 512 = 1M
     const uint64_t d_sz = exp_elems / 2ULL;                         // 524,288 B
@@ -3711,17 +3711,19 @@ uint64_t GgufStore::gather_moe_experts(const TensorView *tv_gate, const TensorVi
     };
     std::vector<SliceCopy> copies;
     copies.reserve(static_cast<size_t>(K) * 6u);
+    auto dst_index = [&](uint32_t ci) { return dst_slots ? dst_slots[ci] : ci; };
     auto push_plane = [&](uint64_t fbase_off, uint64_t dst_off, uint64_t stride) {
         uint32_t ci = 0;
         while (ci < K) {
             uint32_t run = 1u;
             while (ci + run < K && unique_eids[ci + run] == unique_eids[ci] + run &&
+                   dst_index(ci + run) == dst_index(ci) + run &&
                    static_cast<uint64_t>(run + 1u) * stride <= (4ULL << 20)) {
                 ++run;
             }
             copies.push_back(SliceCopy{
                 fbase_off + static_cast<uint64_t>(unique_eids[ci]) * stride,
-                dst_base + dst_off + static_cast<uint64_t>(ci) * stride,
+                dst_base + dst_off + static_cast<uint64_t>(dst_index(ci)) * stride,
                 static_cast<uint64_t>(run) * stride,
             });
             ci += run;
@@ -3748,6 +3750,8 @@ uint64_t GgufStore::gather_moe_experts(const TensorView *tv_gate, const TensorVi
     const size_t nw = std::min<size_t>(16u, nc);
     std::atomic<size_t> next{0};
     std::atomic<size_t> *np = &next;
+    std::atomic<bool> failed{false};
+    std::atomic<bool> *fp = &failed;
     dispatch_apply(nw, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t) {
         while (true) {
             const size_t i = np->fetch_add(1, std::memory_order_relaxed);
@@ -3758,12 +3762,15 @@ uint64_t GgufStore::gather_moe_experts(const TensorView *tv_gate, const TensorVi
                                       static_cast<size_t>(cptr[i].len - done),
                                       static_cast<off_t>(cptr[i].file_off + done));
                 if (got < 0 && errno == EINTR) continue;
-                if (got <= 0) break;
+                if (got <= 0) {
+                    fp->store(true, std::memory_order_relaxed);
+                    return;
+                }
                 done += static_cast<uint64_t>(got);
             }
         }
     });
-    return total_bytes;
+    return failed.load(std::memory_order_relaxed) ? 0 : total_bytes;
 }
 
 std::vector<void *> GgufStore::all_buffers() const {

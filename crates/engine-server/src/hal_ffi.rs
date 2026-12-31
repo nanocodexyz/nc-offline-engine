@@ -55,6 +55,7 @@ struct Q4HalConfig {
     pub enable_dflash: u32,
     pub enable_fp16_ane: u32,
     pub metal_budget_bytes: u64,
+    pub expert_memory_bytes: u64,
 }
 
 #[repr(C)]
@@ -315,6 +316,7 @@ pub(crate) struct HalInitConfig {
     pub enable_dflash: bool,
     pub enable_fp16_ane: bool,
     pub metal_budget_bytes: u64,
+    pub expert_memory_bytes: u64,
 }
 
 pub(crate) struct PrefillArgs<'a> {
@@ -372,6 +374,7 @@ impl HalHandle {
             enable_dflash: u32::from(cfg.enable_dflash),
             enable_fp16_ane: u32::from(cfg.enable_fp16_ane),
             metal_budget_bytes: cfg.metal_budget_bytes,
+            expert_memory_bytes: cfg.expert_memory_bytes,
         };
         let mut raw: *mut Q4HalOpaque = ptr::null_mut();
         let mut info = Q4ModelInfo::default();

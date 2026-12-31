@@ -34,6 +34,7 @@ typedef struct {
     uint32_t enable_dflash;
     uint32_t enable_fp16_ane;
     uint64_t metal_budget_bytes;
+    uint64_t expert_memory_bytes; // most memory for MoE experts, the rest stay on the SSD; 0 loads all of them
 } q4_hal_config_t;
 
 typedef struct {

@@ -498,6 +498,7 @@ impl HardwareWorker {
             enable_dflash: cfg.dflash_enabled,
             enable_fp16_ane: false,
             metal_budget_bytes: cfg.metal_budget_bytes(),
+            expert_memory_bytes: cfg.expert_memory_bytes(),
         };
         let (hal, tokenizer) = std::thread::scope(|s| {
             let tok_job = s.spawn(|| load_tokenizer(paths));

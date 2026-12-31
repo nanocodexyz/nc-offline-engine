@@ -25,6 +25,8 @@ pub(crate) struct ServerConfig {
     pub ane_enabled: bool,
     pub dflash_enabled: bool,
     pub metal_budget_gb: u64,
+    /// Most memory for the model's experts; 0 loads all of them.
+    pub expert_memory_gb: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +58,7 @@ impl Default for ServerConfig {
             ane_enabled: false,
             dflash_enabled: true,
             metal_budget_gb: DEFAULT_METAL_BUDGET_GB,
+            expert_memory_gb: 0,
         }
     }
 }
@@ -71,6 +74,10 @@ impl ServerConfig {
 
     pub(crate) fn metal_budget_bytes(&self) -> u64 {
         self.metal_budget_gb.saturating_mul(1024 * 1024 * 1024)
+    }
+
+    pub(crate) fn expert_memory_bytes(&self) -> u64 {
+        self.expert_memory_gb.saturating_mul(1024 * 1024 * 1024)
     }
 
     pub(crate) fn bind_addr(&self) -> String {
@@ -89,6 +96,9 @@ impl ServerConfig {
         }
         if self.metal_budget_gb == 0 {
             return Err("--metal-budget-gb must be >= 1".to_owned());
+        }
+        if self.expert_memory_gb > 0 && self.ane_enabled {
+            return Err("--expert-memory-gb cannot be used with --ane on".to_owned());
         }
         if self
             .prefix_cache_dir
@@ -160,6 +170,7 @@ fn apply_flag(cfg: &mut ServerConfig, flag: &str, value: &str) -> Result<(), Str
         "--ane" => cfg.ane_enabled = parse_on_off(flag, value)?,
         "--dflash" => cfg.dflash_enabled = parse_on_off(flag, value)?,
         "--metal-budget-gb" => cfg.metal_budget_gb = parse_u64(flag, value)?,
+        "--expert-memory-gb" => cfg.expert_memory_gb = parse_u64(flag, value)?,
         other => return Err(format!("unknown argument: {other}")),
     }
     Ok(())
@@ -308,6 +319,38 @@ fn usage_text() -> String {
         "  --ane <on|off>                (default off)",
         "  --dflash <on|off>             (default on)",
         "  --metal-budget-gb <u64>       (default 22)",
+        "  --expert-memory-gb <u64>      (default 0: all in memory; else the rest stay on the SSD)",
     ];
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ParseOutcome, ServerConfig, parse_args, usage_text};
+
+    fn parse(args: &[&str]) -> Result<ServerConfig, String> {
+        let all = std::iter::once("server").chain(args.iter().copied());
+        match parse_args(all.map(str::to_owned))? {
+            ParseOutcome::Config(cfg) => Ok(cfg),
+            ParseOutcome::Help(_) => Err("help".to_owned()),
+        }
+    }
+
+    #[test]
+    fn expert_memory_is_unlimited_unless_asked() {
+        assert_eq!(parse(&[]).map(|c| c.expert_memory_bytes()), Ok(0));
+        assert_eq!(
+            parse(&["--expert-memory-gb", "6"]).map(|c| c.expert_memory_bytes()),
+            Ok(6 << 30)
+        );
+        assert!(parse(&["--expert-memory-gb", "six"]).is_err());
+        assert!(usage_text().contains("--expert-memory-gb"));
+    }
+
+    #[test]
+    fn expert_memory_and_the_neural_engine_exclude_each_other() {
+        assert!(parse(&["--ane", "on"]).is_ok());
+        assert!(parse(&["--ane", "on", "--expert-memory-gb=6"]).is_err());
+        assert!(parse(&["--ane", "on", "--expert-memory-gb=0"]).is_ok());
+    }
 }

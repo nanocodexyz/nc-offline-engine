@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "qwen4_engine.hpp"
+#include "expert_cache.hpp"
 #include "../kernels/qwen4_abi.h"
 
 #include <algorithm>
@@ -552,6 +553,14 @@ struct Qwen4Engine::Impl {
     id<MTLBuffer> cold_embd_buf = nil;
     id<MTLBuffer> cold_moe_scratch = nil;
     uint32_t cold_moe_scratch_cap_experts = 0;
+
+    // --expert-memory-gb: every pass is a cold pass, and each layer keeps its recently used experts in a buffer.
+    static constexpr uint32_t kLayers = 40u;
+    static constexpr uint64_t kExpertBytes = 3ULL * 524288ULL + 2ULL * 65536ULL + 131072ULL;
+    uint32_t expert_slots = 0; // per layer; 0 = all experts are loaded
+    ExpertCache expert_cache;
+    std::vector<id<MTLBuffer>> expert_pool; // one per layer, allocated on first use
+    std::vector<uint32_t> expert_missing;   // scratch for one layer
     std::atomic<bool> cold_streaming_mode{false};
     std::atomic<bool> weight_set_partial{false};
     std::atomic<bool> core_prefetch_cancel{false};
@@ -1087,6 +1096,7 @@ struct Qwen4Engine::Impl {
 
     void start_bg_wire() {
         reap_bg_wire();
+        if (expert_slots > 0u) return; // the experts do not all fit: stay in cold mode
         if (bg_wire_running.load(std::memory_order_acquire) ||
             !cold_streaming_mode.load(std::memory_order_acquire) ||
             !weight_set) {
@@ -1121,13 +1131,13 @@ struct Qwen4Engine::Impl {
     }
 
     id<MTLBuffer> ensure_cold_moe_scratch(uint32_t need_experts) {
-        const uint32_t target = std::min(kColdCompactMaxExperts, ((need_experts + 15u) & ~15u));
+        const uint32_t target = std::min(max_scratch_experts(), ((need_experts + 15u) & ~15u));
         if (!cold_moe_scratch || cold_moe_scratch_cap_experts < target) {
             if (cold_moe_scratch && state_set) {
                 [state_set removeAllocation:cold_moe_scratch];
             }
             const uint64_t kE = std::max(16u, target);
-            const uint64_t bytes = kE * (3ULL * 524288ULL + 2ULL * 65536ULL + 131072ULL);
+            const uint64_t bytes = kE * kExpertBytes;
             cold_moe_scratch = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
             cold_moe_scratch_cap_experts = cold_moe_scratch ? static_cast<uint32_t>(kE) : 0u;
             if (cold_moe_scratch && state_set) {
@@ -1137,6 +1147,75 @@ struct Qwen4Engine::Impl {
             }
         }
         return cold_moe_scratch;
+    }
+
+    // A long prompt uses nearly every expert of a layer. Without room for all of them they go through the scratch
+    // buffer one layer at a time.
+    uint32_t max_scratch_experts() const { return expert_slots > 0u ? ExpertCache::kExperts : kColdCompactMaxExperts; }
+
+    // Turns a memory limit into slots per layer. A limit with room for every expert is no limit.
+    bool configure_expert_memory(uint64_t bytes, std::string &err) {
+        expert_slots = 0;
+        const uint64_t slots = bytes / (kLayers * kExpertBytes);
+        if (bytes == 0 || slots >= ExpertCache::kExperts) return true;
+        if (slots < Q4_TOP_K) {
+            err = "expert memory is too small: one token needs " + std::to_string(Q4_TOP_K) + " experts of every layer";
+            return false;
+        }
+        if (!store.has_granular_buffers()) {
+            err = "an expert memory limit needs the repacked weight cache, which could not be mapped";
+            return false;
+        }
+        for (const LayerViews &lv : layers) {
+            const bool repacked = lv.ffn_gate_exps->type == GgmlType::IQ4_SOA32 &&
+                                  lv.ffn_up_exps->type == GgmlType::IQ4_SOA32 &&
+                                  (lv.ffn_down_exps->type == GgmlType::Q4_SOA32 ||
+                                   lv.ffn_down_exps->type == GgmlType::IQ4_SOA32);
+            if (!repacked) {
+                err = "an expert memory limit needs experts in IQ4_XS (down projections also in Q4_K)";
+                return false;
+            }
+        }
+        expert_slots = static_cast<uint32_t>(slots);
+        expert_cache.reset(kLayers, expert_slots);
+        return true;
+    }
+
+    // Weights in memory while serving: all of them, or with a limit the experts' slots, the scratch buffer and the rest.
+    uint64_t served_weights_bytes() const {
+        if (expert_slots == 0u) return store.metal_bytes();
+        uint64_t experts = 0;
+        for (const auto &sp : store.weight_spans()) {
+            if (sp.is_moe) experts += sp.len;
+        }
+        return store.metal_bytes() - std::min(store.metal_bytes(), experts) +
+               (kLayers * expert_slots + ExpertCache::kExperts) * kExpertBytes;
+    }
+
+    id<MTLBuffer> ensure_expert_pool(uint32_t L) {
+        if (expert_pool.empty()) expert_pool.resize(kLayers);
+        if (!expert_pool[L]) {
+            expert_pool[L] = [device newBufferWithLength:expert_slots * kExpertBytes
+                                                 options:MTLResourceStorageModeShared];
+            if (expert_pool[L] && state_set) {
+                [state_set addAllocation:expert_pool[L]];
+                [state_set commit];
+                [state_set requestResidency];
+            }
+        }
+        return expert_pool[L];
+    }
+
+    void release_expert_pool() {
+        if (expert_pool.empty()) return;
+        if (state_set) {
+            for (id<MTLBuffer> b : expert_pool) {
+                if (b) [state_set removeAllocation:b];
+            }
+            [state_set commit];
+        }
+        expert_pool.clear();
+        expert_cache.reset(kLayers, expert_slots);
     }
 
     void unwire() {
@@ -1152,6 +1231,7 @@ struct Qwen4Engine::Impl {
             [state_set endResidency];
         }
         ensure_weight_set_complete();
+        release_expert_pool();
         residency_held = false;
     }
 
@@ -3144,6 +3224,8 @@ struct Qwen4Engine::Impl {
     // Cold-start forward pass (shared by prefill and decode while full weight_set is not yet wired):
     // - M < 128: expert-selective pass that reads only non-MoE weights + the K active experts per layer.
     // - M >= 128: full layer-order pipelined streaming that incrementally wires weight_set.
+    // With an expert memory limit every pass is the expert-selective one: a layer's experts come from its slots when
+    // they fit there, and through the scratch buffer when they do not (long prompts, which so leave the slots alone).
     bool run_cold_forward(uint32_t M, uint32_t n_lanes, uint32_t max_lane_toks,
                           bool use_sparse, bool commit_direct,
                           bool use_raw_ple, uint32_t cp_slot_id, uint32_t cp_offset,
@@ -3164,7 +3246,7 @@ struct Qwen4Engine::Impl {
         }
 
         // Long tiles (M >= 128) activate nearly all 256 experts per layer: pipeline 4-layer batches with incremental weight_set wiring!
-        if (M >= 128u) {
+        if (M >= 128u && expert_slots == 0u) {
             if (!core_full_done.load(std::memory_order_acquire)) {
                 if (!core_prefetch_active.load(std::memory_order_acquire) ||
                     !core_prefetch_full.load(std::memory_order_acquire)) {
@@ -3224,6 +3306,7 @@ struct Qwen4Engine::Impl {
             start_core_prefetch(false);
         }
         uint64_t total_k = 0;
+        uint64_t total_read = 0;
         uint64_t total_adv_bytes = 0;
         double io_ms = 0.0;
         double gpu_ms = 0.0;
@@ -3249,6 +3332,7 @@ struct Qwen4Engine::Impl {
 
         uint32_t uniq[256];
         uint32_t remap[256];
+        uint32_t slots[256];
         const uint32_t n_routes = M * Q4_TOP_K;
 
         for (uint32_t L = 0; L < 40u; ++L) {
@@ -3276,24 +3360,56 @@ struct Qwen4Engine::Impl {
             id<MTLBuffer> use_scratch = nil;
             uint64_t g_doff = 0, g_soff = 0, u_doff = 0, u_soff = 0, d_doff = 0, d_soff = 0;
             const auto tio0 = Clock::now();
-            id<MTLBuffer> moe_scratch = (use_soa && K > 0u && K <= kColdCompactMaxExperts)
-                                            ? ensure_cold_moe_scratch(K)
-                                            : nil;
-            if (use_soa && moe_scratch != nil && K > 0u && K <= kColdCompactMaxExperts) {
+            const bool in_slots = expert_slots > 0u && expert_cache.place(L, uniq, K, slots, expert_missing);
+            const uint32_t places = in_slots ? expert_slots : K; // experts per plane of the buffer
+            id<MTLBuffer> moe_scratch = nil;
+            if (use_soa && K > 0u && (in_slots || K <= max_scratch_experts())) {
+                moe_scratch = in_slots ? ensure_expert_pool(L) : ensure_cold_moe_scratch(K);
+            }
+            if (expert_slots > 0u && moe_scratch == nil) {
+                err = "no memory for the experts of layer " + std::to_string(L);
+                expert_cache.forget_layer(L);
+                return false;
+            }
+            if (moe_scratch != nil) {
                 const uint64_t exp_elems = lv.ffn_gate_exps->dims[0] * lv.ffn_gate_exps->dims[1];
                 const uint64_t d_sz = exp_elems / 2ULL;
                 const uint64_t iq4_s_sz = (exp_elems / 32ULL) * 2ULL;
                 g_doff = 0;
-                g_soff = g_doff + static_cast<uint64_t>(K) * d_sz;
-                u_doff = g_soff + static_cast<uint64_t>(K) * iq4_s_sz;
-                u_soff = u_doff + static_cast<uint64_t>(K) * d_sz;
-                d_doff = u_soff + static_cast<uint64_t>(K) * iq4_s_sz;
-                d_soff = d_doff + static_cast<uint64_t>(K) * d_sz;
+                g_soff = g_doff + static_cast<uint64_t>(places) * d_sz;
+                u_doff = g_soff + static_cast<uint64_t>(places) * iq4_s_sz;
+                u_soff = u_doff + static_cast<uint64_t>(places) * d_sz;
+                d_doff = u_soff + static_cast<uint64_t>(places) * iq4_s_sz;
+                d_soff = d_doff + static_cast<uint64_t>(places) * d_sz;
 
-                total_adv_bytes += store.gather_moe_experts(
-                    lv.ffn_gate_exps, lv.ffn_up_exps, lv.ffn_down_exps,
-                    uniq, K, static_cast<uint8_t *>([moe_scratch contents]),
-                    g_doff, g_soff, u_doff, u_soff, d_doff, d_soff);
+                uint32_t read_ids[256];
+                uint32_t read_to[256];
+                uint32_t n_read = 0u;
+                if (in_slots) {
+                    for (const uint32_t i : expert_missing) {
+                        read_ids[n_read] = uniq[i];
+                        read_to[n_read++] = slots[i];
+                    }
+                    for (uint32_t i = 0; i < K; ++i) remap[uniq[i]] = slots[i];
+                } else {
+                    for (; n_read < K; ++n_read) {
+                        read_ids[n_read] = uniq[n_read];
+                        read_to[n_read] = n_read;
+                    }
+                }
+                total_read += n_read;
+                if (n_read > 0u) {
+                    const uint64_t got = store.gather_moe_experts(
+                        lv.ffn_gate_exps, lv.ffn_up_exps, lv.ffn_down_exps,
+                        read_ids, n_read, static_cast<uint8_t *>([moe_scratch contents]),
+                        g_doff, g_soff, u_doff, u_soff, d_doff, d_soff, read_to);
+                    if (got == 0u) {
+                        err = "failed to read the experts of layer " + std::to_string(L);
+                        if (in_slots) expert_cache.forget_layer(L);
+                        return false;
+                    }
+                    total_adv_bytes += got;
+                }
                 for (uint32_t i = 0; i < n_routes; ++i) {
                     const uint32_t e = eids[i];
                     if (e < 256u) eids[i] = remap[e];
@@ -3333,8 +3449,9 @@ struct Qwen4Engine::Impl {
 
         if (profile_enabled) {
             const double tot_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_all0).count();
-            fprintf(stderr, "[Q4_COLD_FWD mode=selective M=%u] total=%.1fms io=%.1fms gpu=%.1fms avg_K=%.1f/256 adv_mb=%.1f\n",
+            fprintf(stderr, "[Q4_COLD_FWD mode=selective M=%u] total=%.1fms io=%.1fms gpu=%.1fms avg_K=%.1f/256 read=%llu/%llu adv_mb=%.1f\n",
                     M, tot_ms, io_ms, gpu_ms, static_cast<double>(total_k) / 40.0,
+                    static_cast<unsigned long long>(total_read), static_cast<unsigned long long>(total_k),
                     static_cast<double>(total_adv_bytes) / 1e6);
         }
         return true;
@@ -3435,6 +3552,9 @@ q4_status_t Qwen4Engine::init(const q4_hal_config_t &cfg, q4_model_info_t *info,
 
         if (!impl_->resolve_tensor_views(err)) {
             return Q4_ERR_STATE;
+        }
+        if (!impl_->configure_expert_memory(cfg.expert_memory_bytes, err)) {
+            return Q4_ERR_ARG;
         }
         impl_->profile_enabled = (std::getenv("Q4_PROFILE") != nullptr);
         impl_->cs2_disabled = (std::getenv("Q4_CS2_DISABLE") != nullptr);
@@ -3703,11 +3823,11 @@ q4_status_t Qwen4Engine::init(const q4_hal_config_t &cfg, q4_model_info_t *info,
             info->pad_token_id = d.pad_token_id;
             info->ane_ready = impl_->ane_loaded ? 1u : 0u;
             info->dflash_ready = impl_->dflash_ready ? 1u : 0u;
-            info->weights_bytes = impl_->store.metal_bytes();
+            info->weights_bytes = impl_->served_weights_bytes();
             info->kv_pool_bytes = impl_->kv_pool_bytes;
             info->state_pool_bytes = impl_->state_pool_bytes;
             info->ane_weights_bytes = impl_->ane_loaded ? impl_->ane.weight_bytes() : 0ULL;
-            info->total_metal_bytes = impl_->store.metal_bytes() + impl_->kv_pool_bytes +
+            info->total_metal_bytes = info->weights_bytes + impl_->kv_pool_bytes +
                                       impl_->state_pool_bytes + impl_->scratch_bytes;
         }
         // Weights fault in on demand unless the caller acquires residency first; optional eager warmup via Q4_EAGER_WARMUP=1.
@@ -3826,8 +3946,9 @@ q4_status_t Qwen4Engine::acquire_residency(q4_residency_t *out, std::string &err
             const uint64_t mapped = impl_->store.mapped_bytes();
             const uint64_t missing = mapped - std::min(mapped, impl_->store.resident_bytes());
             out->paged_in_bytes = missing;
-            if (mapped > 0 && missing > (256ULL << 20) && impl_->store.has_granular_buffers() &&
-                std::getenv("Q4_DISABLE_COLD_STREAM") == nullptr) {
+            if (impl_->expert_slots > 0u ||
+                (mapped > 0 && missing > (256ULL << 20) && impl_->store.has_granular_buffers() &&
+                 std::getenv("Q4_DISABLE_COLD_STREAM") == nullptr)) {
                 // Start prefetching non-MoE layer weights immediately while prefill runs selectively;
                 // full weight_set wiring finishes asynchronously after the first token is emitted.
                 impl_->cold_streaming_mode.store(true, std::memory_order_release);
@@ -3858,6 +3979,8 @@ q4_status_t Qwen4Engine::keep_residency(uint32_t *held) {
         if (!impl_->bg_wire_running.load(std::memory_order_acquire) &&
             !impl_->cold_streaming_mode.load(std::memory_order_acquire)) {
             [impl_->weight_set requestResidency];
+        } else if (impl_->expert_slots > 0u && !impl_->core_prefetch_active.load(std::memory_order_acquire)) {
+            [impl_->core_set requestResidency];
         }
     }
     *held = impl_->residency_held ? 1u : 0u;
