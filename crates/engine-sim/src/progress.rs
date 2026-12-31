@@ -203,7 +203,16 @@ impl Progress {
         let Some(oracle) = oracles.get(&plan.request_id) else {
             return Ok(());
         };
-        let cached = sched.find_ram_prefix_match_len(&oracle.sequence);
+        // The plan's own checkpoint is listed already but holds nothing until this prefill has run.
+        let own = plan.inline_checkpoint.map_or(oracle.sequence.len(), |cp| {
+            len_usize(plan.start_pos + cp.token_offset)
+        });
+        let deepest = sched.find_ram_prefix_match_len(&oracle.sequence);
+        let cached = if len_usize(deepest) == own {
+            sched.find_ram_prefix_match_len(&oracle.sequence[..own])
+        } else {
+            deepest
+        };
         if cached > plan.start_pos {
             return Err(violation(
                 "redundant_prefill",
@@ -284,4 +293,8 @@ fn check_idle(snap: &InvariantSnapshot, tick: u64, now_ms: u64) -> Result<(), In
         tick,
         now_ms,
     ))
+}
+
+fn len_usize(tokens: u32) -> usize {
+    usize::try_from(tokens).unwrap_or(usize::MAX)
 }

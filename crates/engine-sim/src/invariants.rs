@@ -518,6 +518,7 @@ pub(crate) fn verify_events(
                     oracle.state = OracleState::Aborted;
                 }
             }
+            RequestEvent::ReasoningClosed { .. } => {}
         }
     }
     Ok(())

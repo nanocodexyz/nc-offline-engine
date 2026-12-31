@@ -59,6 +59,7 @@ pub(crate) fn submit(prompt: Vec<u32>, max_tokens: u32, hints: Vec<u32>) -> Subm
         sampling: SamplingParams::default(),
         stop_tokens: Vec::new(),
         prefix_hints: hints,
+        reasoning: None,
     }
 }
 
@@ -124,7 +125,7 @@ impl Driver {
                         .completed
                         .insert(request_id, (finish_reason, generated_tokens));
                 }
-                RequestEvent::Aborted { .. } => {}
+                RequestEvent::Aborted { .. } | RequestEvent::ReasoningClosed { .. } => {}
             }
         }
     }

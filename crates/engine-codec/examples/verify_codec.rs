@@ -271,6 +271,7 @@ fn verify_openai_and_responses() -> Result<(), CodecError> {
         reasoning: None,
         reasoning_effort: Some("low".to_owned()),
         enable_thinking: None,
+        thinking_budget: None,
         seed: None,
         previous_response_id: None,
     };

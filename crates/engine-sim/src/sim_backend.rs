@@ -8,6 +8,7 @@ use crate::progress::Progress;
 use crate::rng::{SimRng, VirtualClock};
 use engine_core::CanaryFlags;
 use engine_core::ane_policy::{AnePolicyConfig, CircuitState};
+use engine_core::reasoning::ReasoningLimit;
 use engine_core::scheduler::{
     DecodeBatchPlan, DecodeBatchResult, DecodeLanePlan, DecodeLaneResult, HalOp,
     MIN_SSD_PREFIX_TOKENS, PrefillPlan, PrefillResult, Scheduler, SchedulerAction, SubmitRequest,
@@ -20,6 +21,8 @@ use engine_core::types::{
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+/// Outside every range the generated prompts and outputs draw from.
+const REASONING_CLOSE: u32 = 200_001;
 const MAX_TICKS_PER_SEED: u64 = 40_000;
 const EOS_TOKEN: u32 = 151_645;
 const STOP_TOKEN_ALT: u32 = 151_646;
@@ -1060,8 +1063,11 @@ fn arrival_with(
         top_p: if rng.chance_bps(5_000) { 1.0 } else { 0.9 },
         seed: rng.next_u64(),
     };
-    let (expected_tokens, expected_finish) =
+    let (mut expected_tokens, expected_finish) =
         build_expected_tokens(&prompt, max_tokens, &stop_tokens, rng);
+    let reasoning = (expected_finish == FinishReason::Length && rng.chance_bps(2_500))
+        .then(|| cut_reasoning(&mut expected_tokens, max_tokens, rng))
+        .flatten();
     PlannedArrival {
         arrive_ms,
         req: SubmitRequest {
@@ -1070,11 +1076,36 @@ fn arrival_with(
             sampling,
             stop_tokens,
             prefix_hints: Vec::new(),
+            reasoning,
         },
         expected_tokens,
         expected_finish,
         abort_allowed,
     }
+}
+
+/// Gives the request a reasoning budget that ends inside its output. The engine must write the
+/// wrap-up at exactly that token, however the tokens before it were drafted or batched.
+fn cut_reasoning(
+    expected: &mut Vec<u32>,
+    max_tokens: u32,
+    rng: &mut SimRng,
+) -> Option<ReasoningLimit> {
+    let wrap_up = vec![REASONING_CLOSE + 1, REASONING_CLOSE, REASONING_CLOSE + 2];
+    let written = len_u32(&wrap_up);
+    let latest = max_tokens.checked_sub(written + 1).filter(|at| *at >= 1)?;
+    let at = rng.range_u32(1, latest);
+    let _ = expected.splice(
+        usize::try_from(at).ok()?..usize::try_from(at).ok()?,
+        wrap_up.iter().copied(),
+    );
+    expected.truncate(usize::try_from(max_tokens).ok()?);
+    Some(ReasoningLimit {
+        open_token: REASONING_CLOSE - 1,
+        close_token: REASONING_CLOSE,
+        max_tokens: at,
+        wrap_up,
+    })
 }
 
 fn build_expected_tokens(

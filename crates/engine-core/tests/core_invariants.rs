@@ -286,6 +286,7 @@ fn scheduler_prefix_reuse_and_abort() -> Result<(), CoreError> {
             sampling: SamplingParams::default(),
             stop_tokens: Vec::new(),
             prefix_hints: Vec::new(),
+            reasoning: None,
         },
         10,
     )?;
@@ -307,6 +308,7 @@ fn scheduler_prefix_reuse_and_abort() -> Result<(), CoreError> {
             sampling: SamplingParams::default(),
             stop_tokens: Vec::new(),
             prefix_hints: Vec::new(),
+            reasoning: None,
         },
         now + 10,
     )?;
@@ -362,6 +364,7 @@ fn scheduler_idle_weight_release_and_restore() -> Result<(), CoreError> {
             sampling: SamplingParams::default(),
             stop_tokens: Vec::new(),
             prefix_hints: Vec::new(),
+            reasoning: None,
         },
         1_520,
     )?;
@@ -390,6 +393,7 @@ fn scheduler_canaries_trigger_invariant_violations() -> Result<(), CoreError> {
             sampling: SamplingParams::default(),
             stop_tokens: Vec::new(),
             prefix_hints: Vec::new(),
+            reasoning: None,
         },
         0,
     )?;
@@ -455,6 +459,7 @@ fn scheduler_tight_budget_eviction_keeps_governor_synced() -> Result<(), CoreErr
                 sampling: SamplingParams::default(),
                 stop_tokens: Vec::new(),
                 prefix_hints: Vec::new(),
+                reasoning: None,
             },
             now,
         )?;
@@ -565,6 +570,7 @@ fn fine_grained_prefix_checkpoint_and_metrics_with_1024_chunks() -> Result<(), C
             sampling: SamplingParams::default(),
             stop_tokens: Vec::new(),
             prefix_hints: Vec::new(),
+            reasoning: None,
         },
         10,
     )?;
@@ -578,6 +584,7 @@ fn fine_grained_prefix_checkpoint_and_metrics_with_1024_chunks() -> Result<(), C
             sampling: SamplingParams::default(),
             stop_tokens: Vec::new(),
             prefix_hints: Vec::new(),
+            reasoning: None,
         },
         now + 10,
     )?;
@@ -634,6 +641,7 @@ fn make_submit(prompt_tokens: Vec<u32>, max_tokens: u32) -> SubmitRequest {
         sampling: SamplingParams::default(),
         stop_tokens: Vec::new(),
         prefix_hints: Vec::new(),
+        reasoning: None,
     }
 }
 
@@ -892,6 +900,7 @@ fn scheduler_multistream_spec_budget_stays_within_eight_rows() -> Result<(), Cor
                 sampling: SamplingParams::default(),
                 stop_tokens: Vec::new(),
                 prefix_hints: Vec::new(),
+                reasoning: None,
             },
             u64::from(i),
         )?;
@@ -1161,6 +1170,7 @@ fn prefix_hints_checkpoint_before_dynamic_suffix() -> Result<(), CoreError> {
             sampling: SamplingParams::default(),
             stop_tokens: Vec::new(),
             prefix_hints: vec![1344, 1440],
+            reasoning: None,
         },
         10,
     )?;
@@ -1174,6 +1184,7 @@ fn prefix_hints_checkpoint_before_dynamic_suffix() -> Result<(), CoreError> {
             sampling: SamplingParams::default(),
             stop_tokens: Vec::new(),
             prefix_hints: vec![1344, 1440],
+            reasoning: None,
         },
         now + 10,
     )?;
@@ -1189,6 +1200,7 @@ fn prefix_hints_checkpoint_before_dynamic_suffix() -> Result<(), CoreError> {
             sampling: SamplingParams::default(),
             stop_tokens: Vec::new(),
             prefix_hints: vec![1344, 1440],
+            reasoning: None,
         },
         now2 + 10,
     )?;

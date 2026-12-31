@@ -19,6 +19,7 @@ use engine_codec::tokenizer::{StreamingDecoder, Tokenizer, build_gpt2_tables};
 use engine_codec::tool_args::ToolSchemas;
 use engine_core::CanaryFlags;
 use engine_core::ane_policy::AnePolicyConfig;
+use engine_core::reasoning::{ReasoningLimit, ReasoningStop};
 use engine_core::scheduler::{
     DecodeBatchPlan, DecodeBatchResult, DecodeLanePlan, DecodeLaneResult, HalOp,
     MIN_SSD_PREFIX_TOKENS, PrefillPlan, PrefillResult, RequestEvent, Scheduler, SchedulerAction,
@@ -206,6 +207,7 @@ pub(crate) fn prepare_submit_request(
         sampling,
         stop_tokens,
         prefix_hints,
+        reasoning: reasoning_limit(&tokenizer, effort, req.thinking_budget),
     };
     let meta = RequestTraceMeta {
         n_msgs: u32::try_from(req.messages.len()).unwrap_or(u32::MAX),
@@ -341,6 +343,40 @@ pub(crate) enum StreamEvent {
     },
 }
 
+/// Qwen's own wording for a reply that has to start before the reasoning is finished.
+const REASONING_WRAP_UP: &str = "\n\nConsidering the limited time by the user, I have to give the \
+solution based on the thinking directly now.\n</think>\n\n";
+
+/// Tokens of reasoning the engine allows when the request sets no `thinking_budget`. In agent runs
+/// at low effort, steps that ended by themselves used at most 6,500; the rest never ended. Half of
+/// a 64k context stays free for the reply even at xhigh.
+const fn default_thinking_budget(effort: ReasoningEffort) -> u32 {
+    match effort {
+        ReasoningEffort::Off => 0,
+        ReasoningEffort::Low => 8_192,
+        ReasoningEffort::High => 16_384,
+        ReasoningEffort::XHigh => 32_768,
+    }
+}
+
+fn reasoning_limit(
+    tokenizer: &Tokenizer,
+    effort: ReasoningEffort,
+    budget: Option<u32>,
+) -> Option<ReasoningLimit> {
+    if !effort.is_thinking_enabled() {
+        return None;
+    }
+    let open_token = tokenizer.special_token_id("<think>")?;
+    let close_token = tokenizer.special_token_id("</think>")?;
+    Some(ReasoningLimit {
+        open_token,
+        close_token,
+        max_tokens: budget.unwrap_or(default_thinking_budget(effort)),
+        wrap_up: tokenizer.encode(REASONING_WRAP_UP, true),
+    })
+}
+
 struct StopFilter {
     eos: u32,
     pad: u32,
@@ -408,6 +444,7 @@ struct RequestTrace {
     pld_acc: u32,
     max_batch: u32,
     think_chars: u32,
+    think_stop: &'static str,
     content_chars: u32,
     tool_calls: u32,
     emitted_ids: Vec<u32>,
@@ -778,6 +815,7 @@ impl HardwareWorker {
             pld_acc: 0,
             max_batch: 0,
             think_chars: 0,
+            think_stop: "model",
             content_chars: 0,
             tool_calls: 0,
             emitted_ids: Vec::new(),
@@ -1268,6 +1306,14 @@ impl HardwareWorker {
                 } => self.finish_stream(request_id, finish_reason, generated_tokens),
                 RequestEvent::Aborted { request_id } => {
                     let _ = self.active.remove(&request_id);
+                }
+                RequestEvent::ReasoningClosed { request_id, cause } => {
+                    if let Some(stream) = self.active.get_mut(&request_id) {
+                        stream.trace.think_stop = match cause {
+                            ReasoningStop::Loop => "loop",
+                            ReasoningStop::Budget => "budget",
+                        };
+                    }
                 }
             }
         }
@@ -1785,6 +1831,7 @@ fn build_trace_json(
         ] {
             let _ = map.insert(key.to_owned(), value.into());
         }
+        let _ = map.insert("think_stop".to_owned(), t.think_stop.into());
     }
     entry
 }
@@ -1947,6 +1994,7 @@ mod idle_cycle_tests {
                     },
                     stop_tokens: vec![257],
                     prefix_hints: Vec::new(),
+                    reasoning: None,
                 },
                 thinking: false,
                 tool_schemas: super::ToolSchemas::default(),

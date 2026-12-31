@@ -166,6 +166,38 @@ fn reasoning_effort_names_that_clients_send_are_accepted() {
     }
 }
 
+#[test]
+fn reasoning_past_its_budget_is_closed_and_a_reply_follows() {
+    let server = Server::start();
+    let body = json!({
+        "model": "offline",
+        "messages": [{"role": "user", "content": format!("{} stub_loop", emit("abcdefghij"))}],
+        "thinking_budget": 25,
+        "max_tokens": 400,
+    });
+    let plain = server.chat(&body).json();
+    let message = &plain["choices"][0]["message"];
+    let streamed = server.chat(&with(body, json!({"stream": true})));
+    assert!(streamed.done(), "{}", streamed.text());
+    for (reasoning, content) in [
+        (
+            message["reasoning_content"].as_str().unwrap().to_owned(),
+            message["content"].as_str().unwrap().to_owned(),
+        ),
+        (
+            streamed.joined("reasoning_content"),
+            streamed.joined("content"),
+        ),
+    ] {
+        let (before, wrap_up) = reasoning.split_once("Considering").unwrap();
+        assert_eq!(before.trim_end().len(), 25, "{reasoning}");
+        assert!(wrap_up.trim_end().ends_with("directly now."), "{reasoning}");
+        assert!(!content.trim().is_empty() && !content.contains("think>"));
+    }
+    let zero = with(chat_body("hi"), json!({"thinking_budget": 0}));
+    let _ = server.chat(&zero).assert_error(400);
+}
+
 // ---------------------------------------------------------------- slots
 
 #[test]

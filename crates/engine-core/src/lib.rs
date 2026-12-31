@@ -5,6 +5,7 @@ pub mod ane_policy;
 pub mod budget;
 pub mod gdn_bank;
 pub mod radix_kv;
+pub mod reasoning;
 pub mod scheduler;
 pub mod speculator;
 pub mod types;

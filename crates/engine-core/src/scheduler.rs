@@ -3,6 +3,7 @@ use crate::ane_policy::{AnePolicy, AnePolicyConfig, AnePolicyStats};
 use crate::budget::{BudgetSnapshot, MemoryGovernor};
 use crate::gdn_bank::{GdnBank, GdnBankStats, SlotCopyOp};
 use crate::radix_kv::{KvPoolStats, RadixKvPool};
+use crate::reasoning::{ReasoningGuard, ReasoningLimit, ReasoningStop};
 use crate::speculator::{DEFAULT_SUFFIX_CAPACITY, DraftStrategy, SpecController, SuffixCache};
 use crate::types::{
     CoreError, EngineConfig, FNV1A_OFFSET_BASIS, FinishReason, KV_PAGE_TOKENS, LaneId,
@@ -38,6 +39,9 @@ pub struct SubmitRequest {
     pub stop_tokens: Vec<u32>,
     #[serde(default)]
     pub prefix_hints: Vec<u32>,
+    /// Set when the prompt opens a reasoning block; None leaves the output alone.
+    #[serde(default)]
+    pub reasoning: Option<ReasoningLimit>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +149,11 @@ pub enum RequestEvent {
     Aborted {
         request_id: RequestId,
     },
+    /// The engine ended the reasoning itself. The tokens it wrote precede this as Token events.
+    ReasoningClosed {
+        request_id: RequestId,
+        cause: ReasoningStop,
+    },
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -221,6 +230,7 @@ struct QueuedRequest {
     /// Tokens already streamed to the client, for a preempted request. They are part of
     /// `req.prompt_tokens` so the lane can be rebuilt.
     resumed_after: Option<u32>,
+    reasoning: Option<ReasoningGuard>,
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +260,7 @@ struct ActiveLane {
     radix_node: u32,
     radix_blocks: usize,
     suffix_cache: SuffixCache,
+    reasoning: Option<ReasoningGuard>,
 }
 
 #[derive(Debug, Clone)]
@@ -372,11 +383,13 @@ impl Scheduler {
             .min((capacity - prompt_len).saturating_add(1));
         let id = RequestId(self.next_request_id);
         self.next_request_id = self.next_request_id.saturating_add(1);
+        let reasoning = req.reasoning.take().map(ReasoningGuard::new);
         self.queue.push_back(QueuedRequest {
             id,
             req,
             bypassed: 0,
             resumed_after: None,
+            reasoning,
         });
         self.queue_demand = None;
         self.admission_recheck = true;
@@ -688,7 +701,9 @@ impl Scheduler {
         if let Some(reason) = finish_reason {
             self.finish_lane(lane_idx, reason, now_ms, &mut events)?;
         } else if new_cursor == prompt_len {
-            if let Some(lane) = self.lanes[lane_idx].as_ref() {
+            if !self.close_reasoning(lane_idx, now_ms, &mut events)?
+                && let Some(lane) = self.lanes[lane_idx].as_ref()
+            {
                 let _ = self.phases.insert(req_id, lane.phase);
             }
         } else {
@@ -1127,6 +1142,7 @@ impl Scheduler {
             radix_node: 0,
             radix_blocks: 0,
             suffix_cache,
+            reasoning: queued.reasoning,
         };
         let _ = self.phases.insert(queued.id, phase);
         self.lanes[lane_idx] = Some(lane);
@@ -1513,9 +1529,11 @@ impl Scheduler {
                 sampling: lane.sampling,
                 stop_tokens: lane.stop_tokens,
                 prefix_hints: lane.prefix_hints,
+                reasoning: None,
             },
             bypassed: 0,
             resumed_after: Some(generated),
+            reasoning: lane.reasoning,
         };
         let at = self.queue.partition_point(|other| other.id < queued.id);
         let _ = self.phases.insert(queued.id, RequestPhase::Queued);
@@ -1523,6 +1541,54 @@ impl Scheduler {
         self.queue_demand = None;
         self.total_preempted = self.total_preempted.saturating_add(1);
         Ok(())
+    }
+
+    /// Writes the wrap-up into the stream and resumes the request from there, the way a preempted
+    /// one resumes: the model reads its own reasoning, now closed, and goes on to the reply.
+    fn close_reasoning(
+        &mut self,
+        lane_idx: usize,
+        now_ms: u64,
+        events: &mut Vec<RequestEvent>,
+    ) -> Result<bool, CoreError> {
+        let Some(lane) = self.lanes[lane_idx].as_mut() else {
+            return Err(CoreError::UnknownRequest);
+        };
+        let RequestPhase::Decoding { generated } = lane.phase else {
+            return Err(CoreError::InvalidState);
+        };
+        let Some(guard) = lane.reasoning.as_mut() else {
+            return Ok(false);
+        };
+        let Some(cause) = guard.stop() else {
+            return Ok(false);
+        };
+        let wrap_up = guard.wrap_up().to_vec();
+        let written = u32::try_from(wrap_up.len()).unwrap_or(u32::MAX);
+        // Without room for a reply after it, the wrap-up would only replace reasoning.
+        if generated.saturating_add(written) >= lane.max_tokens {
+            return Ok(false);
+        }
+        for (token, generated_index) in wrap_up.into_iter().zip(generated..) {
+            guard.observe(token);
+            lane.history.push(token);
+            events.push(RequestEvent::Token {
+                request_id: lane.request_id,
+                token,
+                generated_index,
+            });
+        }
+        assert!(guard.stop().is_none());
+        lane.phase = RequestPhase::Decoding {
+            generated: generated + written,
+        };
+        events.push(RequestEvent::ReasoningClosed {
+            request_id: lane.request_id,
+            cause,
+        });
+        self.total_decode_tokens = self.total_decode_tokens.saturating_add(u64::from(written));
+        self.preempt_lane(lane_idx, now_ms)?;
+        Ok(true)
     }
 
     fn build_single_decode_lane(
@@ -1717,6 +1783,9 @@ impl Scheduler {
         };
         lane.history.push(next_token);
         lane.suffix_cache.push_token(next_token);
+        if let Some(guard) = lane.reasoning.as_mut() {
+            guard.observe(next_token);
+        }
         let already_sent = lane.resumed_after.unwrap_or(0);
         let generated = already_sent.saturating_add(1);
         lane.phase = RequestPhase::Decoding { generated };
@@ -1933,7 +2002,7 @@ impl Scheduler {
             self.commit_decode_tokens(lane_idx, lane_res, outcome.rollback_pos, now_ms, events)?;
         if let Some(reason) = finish_reason {
             self.finish_lane(lane_idx, reason, now_ms, events)?;
-        } else {
+        } else if !self.close_reasoning(lane_idx, now_ms, events)? {
             self.maybe_save_decode_checkpoint(lane_idx, now_ms);
         }
         assert!(outcome.accepted <= lane_res.draft_len);
@@ -2063,6 +2132,15 @@ impl Scheduler {
                 if generated >= lane.max_tokens {
                     finish = Some(FinishReason::Length);
                     break;
+                }
+                // Drafted tokens past this one are dropped, so the cut never depends on batching.
+                if let Some(guard) = lane.reasoning.as_mut() {
+                    guard.observe(*token);
+                    let written = u32::try_from(guard.wrap_up().len()).unwrap_or(u32::MAX);
+                    if guard.stop().is_some() && generated.saturating_add(written) < lane.max_tokens
+                    {
+                        break;
+                    }
                 }
             }
             lane.kv_pos = rollback_pos;

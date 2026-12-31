@@ -30,6 +30,9 @@ pub struct ChatCompletionRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
+    /// Extension with Qwen's name: the most reasoning tokens before the reply has to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +56,11 @@ impl ChatCompletionRequest {
         }
         if self.effective_max_tokens() == Some(0) {
             return reject("the maximum number of output tokens must be at least 1");
+        }
+        if self.thinking_budget == Some(0) {
+            return reject(
+                "thinking_budget must be at least 1; reasoning_effort none turns it off",
+            );
         }
         if self.temperature.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
             return reject("temperature must be between 0 and 2");
@@ -316,6 +324,9 @@ pub struct ResponsesRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
+    /// Extension with Qwen's name: the most reasoning tokens before the reply has to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -715,6 +726,7 @@ impl ResponsesRequest {
             stop: None,
             reasoning_effort,
             enable_thinking: self.enable_thinking,
+            thinking_budget: self.thinking_budget,
             seed: self.seed,
             n: None,
             stream_options: None,

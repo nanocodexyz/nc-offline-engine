@@ -397,6 +397,7 @@ fn sample_responses_request() -> Result<ResponsesRequest, CodecError> {
         }),
         reasoning_effort: None,
         enable_thinking: None,
+        thinking_budget: None,
         seed: None,
         previous_response_id: None,
     };

@@ -30,6 +30,7 @@ It follows the OpenAI API, with these differences:
 - temperature defaults to 0 (greedy), not 1. Greedy decoding is the fastest path. Send a temperature to sample.
 - top_k is an extension. It defaults to 40, and the engine caps it at 64.
 - reasoning_effort is off, low, high or xhigh. "none" means off, "minimal" means low, "medium" means high. The default is high.
+- thinking_budget is an extension: the most reasoning tokens before the reply has to start. It defaults to 8192 at low, 16384 at high and 32768 at xhigh. The engine also ends reasoning that repeats the same passage four times in a row. Either way it writes a closing sentence and the model goes on to its reply.
 - tool_choice "none" is honoured. "required" and a named tool are treated as "auto".
 - response_format, logprobs and the penalties are ignored. n other than 1 is refused.
 - /v1/responses does not store responses, so previous_response_id is refused.
