@@ -275,6 +275,7 @@ fn merging_tokenizer(merge_count: usize) -> Result<(Tokenizer, Ranks), CodecErro
         chat_template: None,
         model_name: None,
         pre_tokenizer: None,
+        architecture: None,
     })?;
     Ok((tokenizer, ranks))
 }

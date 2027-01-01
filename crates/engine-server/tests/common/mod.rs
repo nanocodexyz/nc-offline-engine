@@ -55,9 +55,14 @@ impl Server {
     }
 
     pub(crate) fn start_with(args: &[&str]) -> Self {
+        Self::start_with_env(args, &[])
+    }
+
+    pub(crate) fn start_with_env(args: &[&str], env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(server_binary())
             .args(["--port", "0"])
             .args(args)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -214,7 +219,55 @@ pub(crate) fn word_tokenizer_dir(name: &str) -> PathBuf {
             types.push(TOKEN_TYPE_NORMAL);
         }
     }
+    write_tokenizer(name, "qwen4", &tokens, &types, &merges)
+}
 
+/// Inkling's control tokens, each at the id of a byte that is never part of a test's text, so that
+/// `emit` can write them.
+pub(crate) const INKLING_CONTROLS: [(u8, &str); 8] = [
+    (0xf0, "<|message_model|>"),
+    (0xf1, "<|message_system|>"),
+    (0xf2, "<|message_user|>"),
+    (0xf3, "<|message_tool|>"),
+    (0xf4, "<|content_text|>"),
+    (0xf5, "<|content_thinking|>"),
+    (0xf6, "<|content_invoke_tool_json|>"),
+    (0xf7, "<|end_message|>"),
+];
+
+/// Like the built-in stub tokenizer, but for the Inkling format.
+pub(crate) fn inkling_tokenizer_dir(name: &str) -> PathBuf {
+    let (byte_chars, _) = build_gpt2_tables();
+    let mut tokens: Vec<String> = byte_chars.iter().map(ToString::to_string).collect();
+    let mut types = vec![TOKEN_TYPE_NORMAL; tokens.len()];
+    for control in [
+        "<|content_xml|>",
+        "<|content_model_end_sampling|>",
+        "<|endoftext|>",
+    ] {
+        tokens.push(control.to_owned());
+        types.push(TOKEN_TYPE_CONTROL);
+    }
+    for (id, control) in INKLING_CONTROLS {
+        // The tokenizer needs a token for every byte, so the displaced one moves to the end.
+        let end = tokens.len();
+        tokens.push(control.to_owned());
+        types.push(TOKEN_TYPE_CONTROL);
+        tokens.swap(usize::from(id), end);
+        types.swap(usize::from(id), end);
+    }
+    tokens.push("Reasoning".to_owned());
+    types.push(TOKEN_TYPE_NORMAL);
+    write_tokenizer(name, "inkling2_loop", &tokens, &types, &[])
+}
+
+fn write_tokenizer(
+    name: &str,
+    architecture: &str,
+    tokens: &[String],
+    types: &[i32],
+    merges: &[String],
+) -> PathBuf {
     let text = |s: &str| [&(s.len() as u64).to_le_bytes()[..], s.as_bytes()].concat();
     let array = |key: &str, kind: u32, len: usize| {
         let mut out = text(key);
@@ -226,10 +279,13 @@ pub(crate) fn word_tokenizer_dir(name: &str) -> PathBuf {
     let mut gguf = b"GGUF".to_vec();
     gguf.extend_from_slice(&3_u32.to_le_bytes());
     gguf.extend_from_slice(&0_u64.to_le_bytes());
-    gguf.extend_from_slice(&5_u64.to_le_bytes());
+    gguf.extend_from_slice(&6_u64.to_le_bytes());
+    gguf.extend(text("general.architecture"));
+    gguf.extend_from_slice(&8_u32.to_le_bytes());
+    gguf.extend(text(architecture));
     for (key, items) in [
-        ("tokenizer.ggml.tokens", &tokens),
-        ("tokenizer.ggml.merges", &merges),
+        ("tokenizer.ggml.tokens", tokens),
+        ("tokenizer.ggml.merges", merges),
     ] {
         gguf.extend(array(key, 8, items.len()));
         for item in items {

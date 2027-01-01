@@ -15,9 +15,16 @@ const LOOP_MIN_TOKENS: usize = 256;
 pub struct ReasoningLimit {
     pub open_token: u32,
     pub close_token: u32,
+    /// True for formats where the prompt itself opens a reasoning block.
+    #[serde(default = "starts_open_by_default")]
+    pub starts_open: bool,
     pub max_tokens: u32,
     /// What the engine writes to end the reasoning. It contains `close_token`.
     pub wrap_up: Vec<u32>,
+}
+
+const fn starts_open_by_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,7 +33,7 @@ pub enum ReasoningStop {
     Budget,
 }
 
-/// Follows one request's reasoning. The prompt ends with the open token, so it starts open.
+/// Follows one request's reasoning across one or more model-formatted blocks.
 #[derive(Debug, Clone)]
 pub(crate) struct ReasoningGuard {
     limit: ReasoningLimit,
@@ -42,8 +49,8 @@ impl ReasoningGuard {
     pub(crate) fn new(limit: ReasoningLimit) -> Self {
         assert!(limit.wrap_up.contains(&limit.close_token));
         Self {
+            open: limit.starts_open,
             limit,
-            open: true,
             used: 0,
             tokens: Vec::new(),
             anchors: HashMap::new(),

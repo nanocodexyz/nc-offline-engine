@@ -56,6 +56,8 @@ struct Q4HalConfig {
     pub enable_fp16_ane: u32,
     pub metal_budget_bytes: u64,
     pub expert_memory_bytes: u64,
+    pub loop_count: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -245,14 +247,6 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: u32,
     ) -> Q4Status;
-    fn q4_hal_stats(hal: *const Q4HalOpaque, out: *mut Q4HalStats) -> Q4Status;
-    fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
-    fn poll(fds: *mut PollFd, nfds: PollNfds, timeout: c_int) -> c_int;
-}
-
-#[cfg(not(stub_hal))]
-#[expect(unsafe_code, reason = "C FFI boundary to libqwen4_hal")]
-unsafe extern "C" {
     fn q4_hal_save_prefix_cache(
         hal: *mut Q4HalOpaque,
         slot_id: u32,
@@ -271,6 +265,9 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: u32,
     ) -> Q4Status;
+    fn q4_hal_stats(hal: *const Q4HalOpaque, out: *mut Q4HalStats) -> Q4Status;
+    fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+    fn poll(fds: *mut PollFd, nfds: PollNfds, timeout: c_int) -> c_int;
 }
 
 extern "C" fn handle_shutdown_signal(_sig: c_int) {
@@ -317,6 +314,8 @@ pub(crate) struct HalInitConfig {
     pub enable_fp16_ane: bool,
     pub metal_budget_bytes: u64,
     pub expert_memory_bytes: u64,
+    /// Passes over the core layers of a looped model; 0 takes the model's own count.
+    pub loop_count: u32,
 }
 
 pub(crate) struct PrefillArgs<'a> {
@@ -375,6 +374,8 @@ impl HalHandle {
             enable_fp16_ane: u32::from(cfg.enable_fp16_ane),
             metal_budget_bytes: cfg.metal_budget_bytes,
             expert_memory_bytes: cfg.expert_memory_bytes,
+            loop_count: cfg.loop_count,
+            reserved: 0,
         };
         let mut raw: *mut Q4HalOpaque = ptr::null_mut();
         let mut info = Q4ModelInfo::default();
@@ -596,22 +597,6 @@ impl HalHandle {
         Ok(buf[..count].to_vec())
     }
 
-    #[cfg(stub_hal)]
-    pub(crate) fn save_prefix_cache(
-        &self,
-        slot_id: u32,
-        kv_pages: &[u32],
-        path: &Path,
-    ) -> Result<(), String> {
-        assert!(!self.ptr.is_null());
-        let _ = (slot_id, kv_pages);
-        if path.as_os_str().is_empty() {
-            return Err("empty prefix cache path".to_owned());
-        }
-        Ok(())
-    }
-
-    #[cfg(not(stub_hal))]
     pub(crate) fn save_prefix_cache(
         &self,
         slot_id: u32,
@@ -645,22 +630,6 @@ impl HalHandle {
         Ok(())
     }
 
-    #[cfg(stub_hal)]
-    pub(crate) fn load_prefix_cache(
-        &self,
-        slot_id: u32,
-        kv_pages: &[u32],
-        path: &Path,
-    ) -> Result<(), String> {
-        assert!(!self.ptr.is_null());
-        let _ = (slot_id, kv_pages);
-        if path.as_os_str().is_empty() {
-            return Err("empty prefix cache path".to_owned());
-        }
-        Ok(())
-    }
-
-    #[cfg(not(stub_hal))]
     pub(crate) fn load_prefix_cache(
         &self,
         slot_id: u32,

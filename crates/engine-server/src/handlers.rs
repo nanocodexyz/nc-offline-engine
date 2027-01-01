@@ -3,7 +3,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use engine_codec::openai::{
     AssistantOutput, AssistantToolCall, ChatCompletionDelta, ChatCompletionRequest, FinishReason,
@@ -28,6 +28,13 @@ use crate::worker::{
 const DISCONNECT_POLL_MS: u64 = 25;
 const SSE_BATCH_MAX: usize = 32;
 const STATUS_TIMEOUT_SECS: u64 = 10;
+/// Well below the 120 to 300 seconds of silence after which clients give a stream up.
+const DEFAULT_KEEP_ALIVE_MS: u64 = 15_000;
+/// An SSE comment. It is no event, so clients skip it, but its bytes restart their read timeout.
+const KEEP_ALIVE: &[u8] = b": keep-alive\n\n";
+/// Without a worker step for this long the engine counts as hung, and comments stop, so that the
+/// client's own timeout applies. The longest normal step is a cold load of the weights, 10 to 30 s.
+const DEFAULT_STEP_LIMIT_MS: u64 = 120_000;
 const SHUTTING_DOWN: &str = "the server is shutting down";
 
 #[derive(Serialize)]
@@ -157,6 +164,7 @@ fn handle_status(
             prefix_hit_tokens_total: 0,
             prefix_prompt_tokens_total: 0,
             ssd_prefix_hits: 0,
+            ssd_prefix_saves: 0,
             uptime_seconds: shared.uptime_seconds(),
             residency: ResidencyStatus::default(),
         };
@@ -304,6 +312,13 @@ fn submit_to_worker(
             cmd_tx: cmd_tx.clone(),
             request_id,
             probe: DisconnectProbe::new(stream),
+            keep_alive: Duration::from_millis(env_ms(
+                "NC_OFFLINE_KEEP_ALIVE_MS",
+                DEFAULT_KEEP_ALIVE_MS,
+            )),
+            step_limit_ms: env_ms("NC_OFFLINE_STEP_LIMIT_MS", DEFAULT_STEP_LIMIT_MS),
+            accepted_ms: shared.uptime_ms(),
+            shared: Arc::clone(shared),
             over: false,
         }),
         Ok(StreamEvent::Error { status, message }) => {
@@ -322,7 +337,18 @@ fn submit_to_worker(
     }
 }
 
+/// A time in milliseconds that an environment variable can override.
+fn env_ms(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 enum Event {
+    /// Nothing happened for the keep-alive interval, but the worker makes progress: the request is
+    /// queued, in prefill, or writing a tool call, which is only sent once it is complete.
+    Quiet,
     Delta(StreamDelta),
     Finished(FinishReason, Usage),
     Error(u16, String),
@@ -336,11 +362,24 @@ struct EventSource {
     cmd_tx: SyncSender<WorkerCommand>,
     request_id: RequestId,
     probe: DisconnectProbe,
+    keep_alive: Duration,
+    step_limit_ms: u64,
+    accepted_ms: u64,
+    shared: Arc<SharedState>,
     over: bool,
 }
 
 impl EventSource {
+    /// Steps for other requests count too. An idle worker makes none, so time starts at the
+    /// acceptance of this request at the earliest.
+    fn worker_progresses(&self) -> bool {
+        let last = self.shared.last_step_ms.load(Ordering::Acquire);
+        let now = self.shared.uptime_ms();
+        now.saturating_sub(last.max(self.accepted_ms)) < self.step_limit_ms
+    }
+
     fn next(&mut self, stream: &TcpStream) -> Event {
+        let start = Instant::now();
         loop {
             // Checked before every event: a fast request may never leave the queue empty.
             if self.probe.is_closed(stream) {
@@ -367,6 +406,11 @@ impl EventSource {
                 Err(RecvTimeoutError::Disconnected) => {
                     self.over = true;
                     return Event::Error(500, "the engine dropped the request".to_owned());
+                }
+                Err(RecvTimeoutError::Timeout)
+                    if start.elapsed() >= self.keep_alive && self.worker_progresses() =>
+                {
+                    return Event::Quiet;
                 }
                 Ok(StreamEvent::Accepted { .. }) | Err(RecvTimeoutError::Timeout) => {}
             }
@@ -472,6 +516,7 @@ fn stream_chat_sse(
         let mut terminal = false;
         for event in batch.drain(..) {
             match event {
+                Event::Quiet => buf.extend_from_slice(KEEP_ALIVE),
                 Event::Delta(delta) => {
                     writer
                         .write_stream_delta(&mut buf, &mut tool_idx, &delta)
@@ -513,6 +558,7 @@ fn collect_chat_json(stream: &mut TcpStream, events: &mut EventSource, reply: Ch
     let mut acc = OutputAccumulator::default();
     loop {
         match events.next(stream) {
+            Event::Quiet => {}
             Event::Delta(delta) => acc.push_delta(delta),
             Event::Finished(reason, usage) => {
                 let output = acc.into_output(reason, usage);
@@ -546,6 +592,7 @@ fn stream_responses_sse(
         buf.clear();
         for event in batch.drain(..) {
             match event {
+                Event::Quiet => buf.extend_from_slice(KEEP_ALIVE),
                 Event::Delta(delta) => {
                     let frames = encoder.push(&delta).map_err(io::Error::other)?;
                     buf.extend_from_slice(frames.as_bytes());
@@ -574,6 +621,7 @@ fn collect_responses_json(
 ) {
     let result = loop {
         match events.next(stream) {
+            Event::Quiet => {}
             Event::Delta(delta) => {
                 if let Err(err) = encoder.push(&delta) {
                     break Err((500, err.to_string()));

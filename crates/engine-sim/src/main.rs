@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
+mod agents;
 mod device;
+mod disk;
 mod invariants;
 mod progress;
 mod rng;
 mod sim_backend;
 
+use crate::agents::{MODELS, Workload};
 use crate::sim_backend::{Coverage, run_seed};
 use engine_core::CanaryFlags;
 use std::env;
@@ -38,6 +41,7 @@ enum CliMode {
     Seeds { start: u64, end: u64 },
     Canary { name: String, start: u64, end: u64 },
     AllCanaries { start: u64, end: u64 },
+    Agents(Workload),
 }
 
 fn main() -> ExitCode {
@@ -56,6 +60,7 @@ fn main() -> ExitCode {
         CliMode::Seeds { start, end } => run_seed_range(start, end),
         CliMode::Canary { name, start, end } => run_single_canary(&name, start, end),
         CliMode::AllCanaries { start, end } => run_all_canaries(start, end),
+        CliMode::Agents(load) => run_agents(load),
     }
 }
 
@@ -68,6 +73,7 @@ fn parse_args(args: &[String]) -> Result<CliMode, String> {
     let mut seeds: Option<(u64, u64)> = None;
     let mut canary_name: Option<String> = None;
     let mut all_canaries = false;
+    let mut agents: Option<Workload> = None;
     let mut idx: usize = 0;
     while idx < args.len() {
         match args[idx].as_str() {
@@ -88,11 +94,21 @@ fn parse_args(args: &[String]) -> Result<CliMode, String> {
             "--all-canaries" => {
                 all_canaries = true;
             }
+            "--agents" => {
+                idx += 1;
+                let Some(raw) = args.get(idx) else {
+                    return Err(String::from("--agents requires COUNT,CONTEXT,STEPS,PAGES"));
+                };
+                agents = Some(parse_workload(raw)?);
+            }
             other => {
                 return Err(format!("unknown argument: {other}"));
             }
         }
         idx += 1;
+    }
+    if let Some(load) = agents {
+        return Ok(CliMode::Agents(load));
     }
     let (start, end) = seeds.unwrap_or((0, 64));
     if all_canaries {
@@ -121,6 +137,39 @@ fn parse_seed_range(raw: &str) -> Result<(u64, u64), String> {
         return Err(format!("end seed {end} < start seed {start}"));
     }
     Ok((start, end))
+}
+
+fn parse_workload(raw: &str) -> Result<Workload, String> {
+    let parts: Vec<u32> = raw
+        .split(',')
+        .map(|part| part.parse().map_err(|_| format!("invalid number: {part}")))
+        .collect::<Result<_, _>>()?;
+    let [agents, context, steps, pool_pages] = parts[..] else {
+        return Err(format!("expected COUNT,CONTEXT,STEPS,PAGES, got {raw}"));
+    };
+    Ok(Workload {
+        agents,
+        context,
+        steps,
+        pool_pages,
+        disk: true,
+    })
+}
+
+/// Prints what each step of the workload costs, without and with the prefix cache on disk.
+fn run_agents(load: Workload) -> ExitCode {
+    for cost in MODELS {
+        for disk in [false, true] {
+            match agents::run(Workload { disk, ..load }, cost) {
+                Ok(totals) => write_stdout(&format!("{}\n", totals.report(load, cost, disk))),
+                Err(err) => {
+                    write_stdout(&format!("FAIL {} disk={disk}: {err}\n", cost.name));
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn canary_flags_for(name: &str) -> Option<CanaryFlags> {

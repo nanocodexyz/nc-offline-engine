@@ -26,6 +26,12 @@ struct PageState {
     tokens: Vec<u32>,
 }
 
+/// What one file of the prefix cache holds.
+pub(crate) struct SavedState {
+    slot: SlotState,
+    pages: Vec<PageState>,
+}
+
 enum AsyncOp {
     ResetSlot(SlotId),
     CopySlot {
@@ -217,10 +223,26 @@ impl Device {
         }
     }
 
-    pub(crate) fn load(&mut self, slot: SlotId, kv_pages: &[PageId], tokens: &[u32]) {
+    pub(crate) fn save(&mut self, slot: SlotId, kv_pages: &[PageId]) -> SavedState {
         let _ = self.drain();
-        self.slots[index(slot.0)] = EMPTY_SLOT;
-        let _ = self.apply_run(slot, kv_pages, tokens);
+        SavedState {
+            slot: self.slots[index(slot.0)],
+            pages: kv_pages
+                .iter()
+                .map(|page| self.pages[index(page.0)].clone())
+                .collect(),
+        }
+    }
+
+    /// Writes a saved file back. A page without a target stays as it is: memory still has it.
+    pub(crate) fn restore(&mut self, slot: SlotId, targets: &[Option<PageId>], saved: &SavedState) {
+        let _ = self.drain();
+        self.slots[index(slot.0)] = saved.slot;
+        for (target, page) in targets.iter().zip(&saved.pages) {
+            if let Some(page_id) = target {
+                self.pages[index(page_id.0)] = page.clone();
+            }
+        }
     }
 }
 

@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, OnceLock};
@@ -11,14 +9,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use engine_codec::chat_template::{
     PromptTokenCache, ReasoningEffort, TemplateOptions, encode_chat_prompt_cached,
 };
+use engine_codec::format::ModelStream;
 use engine_codec::gguf_vocab::{GgufVocab, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
 use engine_codec::openai::{ChatCompletionRequest, FinishReason as CodecFinishReason};
 use engine_codec::stop::StopMatcher;
-use engine_codec::stream_parser::{StreamDelta, StreamParser};
+use engine_codec::stream_parser::StreamDelta;
 use engine_codec::tokenizer::{StreamingDecoder, Tokenizer, build_gpt2_tables};
 use engine_codec::tool_args::ToolSchemas;
 use engine_core::CanaryFlags;
 use engine_core::ane_policy::AnePolicyConfig;
+use engine_core::disk_index::MIN_SPILL_TOKENS;
 use engine_core::reasoning::{ReasoningLimit, ReasoningStop};
 use engine_core::scheduler::{
     DecodeBatchPlan, DecodeBatchResult, DecodeLanePlan, DecodeLaneResult, HalOp,
@@ -37,6 +37,7 @@ use crate::hal_ffi::{
     DecodeLaneArgs, HalHandle, HalInitConfig, PrefillArgs, Q4_MAX_SPEC_TOKENS, Q4ModelInfo,
     shutdown_requested,
 };
+use crate::prefix_cache::PrefixCache;
 
 const IDLE_POLL_MS: u64 = 25;
 /// How long the GPU keeps 23 GB wired after the last compute. Afterwards macOS may reclaim the weights, and the next
@@ -46,8 +47,6 @@ const DEFAULT_RESIDENCY_HOLD_SECS: u64 = 60;
 const RESIDENCY_BEAT_MS: u64 = 500;
 const PREFILL_CHUNK_TOKENS: u32 = 1024;
 const DEFAULT_ANE_MIN_TOKENS: u32 = 64;
-const MIN_SSD_PREFIX_PAGES: u32 = MIN_SSD_PREFIX_TOKENS / KV_PAGE_TOKENS;
-const SSD_PREFIX_MAX_FILES: usize = 20;
 
 pub(crate) struct SharedState {
     pub ready: AtomicBool,
@@ -63,6 +62,8 @@ pub(crate) struct SharedState {
     pub prompt_cache: PromptTokenCache,
     pub stop_tokens: OnceLock<Vec<u32>>,
     pub started_at: Instant,
+    /// When the worker last began a step for any request, in milliseconds since `started_at`.
+    pub last_step_ms: AtomicU64,
     pub created_epoch_secs: u64,
 }
 
@@ -84,12 +85,17 @@ impl SharedState {
             prompt_cache: PromptTokenCache::new(),
             stop_tokens: OnceLock::new(),
             started_at: Instant::now(),
+            last_step_ms: AtomicU64::new(0),
             created_epoch_secs,
         }
     }
 
     pub(crate) fn uptime_seconds(&self) -> u64 {
         self.started_at.elapsed().as_secs()
+    }
+
+    pub(crate) fn uptime_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     pub(crate) fn next_id(&self, prefix: &str) -> String {
@@ -244,6 +250,7 @@ pub(crate) struct StatusSnapshot {
     pub prefix_hit_tokens_total: u64,
     pub prefix_prompt_tokens_total: u64,
     pub ssd_prefix_hits: u64,
+    pub ssd_prefix_saves: u64,
     pub uptime_seconds: u64,
     #[serde(flatten)]
     pub residency: ResidencyStatus,
@@ -343,10 +350,6 @@ pub(crate) enum StreamEvent {
     },
 }
 
-/// Qwen's own wording for a reply that has to start before the reasoning is finished.
-const REASONING_WRAP_UP: &str = "\n\nConsidering the limited time by the user, I have to give the \
-solution based on the thinking directly now.\n</think>\n\n";
-
 /// Tokens of reasoning the engine allows when the request sets no `thinking_budget`. In agent runs
 /// at low effort, steps that ended by themselves used at most 6,500; the rest never ended. Half of
 /// a 64k context stays free for the reply even at xhigh.
@@ -367,54 +370,43 @@ fn reasoning_limit(
     if !effort.is_thinking_enabled() {
         return None;
     }
-    let open_token = tokenizer.special_token_id("<think>")?;
-    let close_token = tokenizer.special_token_id("</think>")?;
+    let protocol = tokenizer.format().thinking(tokenizer)?;
     Some(ReasoningLimit {
-        open_token,
-        close_token,
+        open_token: protocol.open,
+        close_token: protocol.close,
+        starts_open: protocol.starts_open,
         max_tokens: budget.unwrap_or(default_thinking_budget(effort)),
-        wrap_up: tokenizer.encode(REASONING_WRAP_UP, true),
+        wrap_up: protocol.wrap_up,
     })
 }
 
 struct StopFilter {
     eos: u32,
     pad: u32,
-    im_start: Option<u32>,
-    im_end: Option<u32>,
-    endoftext: Option<u32>,
+    terminal: Vec<u32>,
+    hidden: Vec<u32>,
 }
 
 impl StopFilter {
     fn new(tokenizer: &Tokenizer, info: &Q4ModelInfo) -> Self {
+        let (controls, mut hidden) = tokenizer.format().controls(tokenizer);
+        hidden.extend_from_slice(&controls);
+        let mut terminal = vec![info.eos_token_id];
+        for id in std::iter::once(tokenizer.eos_token_id()).chain(controls) {
+            if !terminal.contains(&id) {
+                terminal.push(id);
+            }
+        }
         Self {
             eos: info.eos_token_id,
             pad: info.pad_token_id,
-            im_start: tokenizer.special_token_id("<|im_start|>"),
-            im_end: tokenizer.special_token_id("<|im_end|>"),
-            endoftext: tokenizer.special_token_id("<|endoftext|>"),
+            terminal,
+            hidden,
         }
     }
 
     fn is_filtered(&self, token_id: u32) -> bool {
-        token_id == self.eos
-            || token_id == self.pad
-            || self.im_start == Some(token_id)
-            || self.im_end == Some(token_id)
-            || self.endoftext == Some(token_id)
-    }
-
-    fn stop_tokens(&self, tokenizer_eos: u32) -> Vec<u32> {
-        let mut stops = vec![self.eos];
-        for cand in [Some(tokenizer_eos), self.im_end, self.endoftext]
-            .into_iter()
-            .flatten()
-        {
-            if !stops.contains(&cand) {
-                stops.push(cand);
-            }
-        }
-        stops
+        token_id == self.eos || token_id == self.pad || self.hidden.contains(&token_id)
     }
 }
 
@@ -454,7 +446,7 @@ struct RequestTrace {
 struct ActiveStream {
     tx: Sender<StreamEvent>,
     decoder: StreamingDecoder,
-    parser: StreamParser,
+    parser: ModelStream,
     prompt_tokens: u32,
     completion_tokens: u32,
     emitted_tool_calls: bool,
@@ -471,10 +463,9 @@ struct HardwareWorker {
     active: BTreeMap<RequestId, ActiveStream>,
     dflash_ready: bool,
     context_window: u32,
-    prefix_cache_dir: Option<PathBuf>,
-    model_tag: String,
-    ssd_index: BTreeMap<(u32, u64), PathBuf>,
+    prefix_cache: Option<PrefixCache>,
     ssd_prefix_hits: u64,
+    ssd_prefix_saves: u64,
     started_at: Instant,
     trace_tx: Sender<TraceLogJob>,
     hold: ResidencyHold,
@@ -491,11 +482,7 @@ pub(crate) fn run_worker_thread(
 ) -> Result<(), String> {
     let mut worker = HardwareWorker::init(cfg, paths, Arc::clone(shared))?;
     let _ = shared.tokenizer.set(Arc::clone(&worker.tokenizer));
-    let _ = shared.stop_tokens.set(
-        worker
-            .stop_filter
-            .stop_tokens(worker.tokenizer.eos_token_id()),
-    );
+    let _ = shared.stop_tokens.set(worker.stop_filter.terminal.clone());
     shared
         .ane_ready
         .store(worker.hal.info().ane_ready != 0, Ordering::Release);
@@ -528,7 +515,8 @@ impl HardwareWorker {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
             metallib_path: paths.metallib.to_string_lossy().into_owned(),
-            max_kv_pages: cfg.max_kv_pages,
+            // One more than the scheduler knows of, for the prefix cache.
+            max_kv_pages: cfg.max_kv_pages.saturating_add(1),
             max_state_slots,
             enable_ane: cfg.ane_enabled,
             ane_min_tokens: DEFAULT_ANE_MIN_TOKENS,
@@ -536,6 +524,7 @@ impl HardwareWorker {
             enable_fp16_ane: false,
             metal_budget_bytes: cfg.metal_budget_bytes(),
             expert_memory_bytes: cfg.expert_memory_bytes(),
+            loop_count: cfg.loop_count,
         };
         let (hal, tokenizer) = std::thread::scope(|s| {
             let tok_job = s.spawn(|| load_tokenizer(paths));
@@ -554,9 +543,10 @@ impl HardwareWorker {
         } else {
             kv_context
         };
-        let model_tag = build_model_tag(paths, dflash_ready);
-        let (prefix_cache_dir, ssd_index) =
-            init_ssd_prefix_cache(cfg.prefix_cache_dir.as_deref(), &model_tag);
+        let prefix_cache = cfg.prefix_cache_dir.as_deref().and_then(|dir| {
+            let model_tag = build_model_tag(paths, dflash_ready, cfg.loop_count);
+            PrefixCache::open(dir, model_tag, cfg.prefix_cache_bytes(), cfg.max_kv_pages)
+        });
 
         let engine_cfg = build_engine_config(cfg, &info, max_state_slots);
         let ane_cfg = AnePolicyConfig {
@@ -578,10 +568,9 @@ impl HardwareWorker {
             active: BTreeMap::new(),
             dflash_ready,
             context_window,
-            prefix_cache_dir,
-            model_tag,
-            ssd_index,
+            prefix_cache,
             ssd_prefix_hits: 0,
+            ssd_prefix_saves: 0,
             started_at,
             trace_tx,
             hold: ResidencyHold::new(residency_hold_ms()),
@@ -667,22 +656,8 @@ impl HardwareWorker {
             if self.drain_commands(cmd_rx) {
                 break;
             }
-            let now = self.now_ms();
-            let action = self.scheduler.next_action(now);
-            match action {
-                SchedulerAction::Idle => {
-                    self.step_residency_hold();
-                    if self.wait_for_command(cmd_rx) {
-                        break;
-                    }
-                }
-                SchedulerAction::ReleaseWeights => self.handle_release_weights(),
-                SchedulerAction::RestoreWeights => self.handle_restore_weights(),
-                SchedulerAction::CopyStateSlot { src_slot, dst_slot } => {
-                    let _ = self.hal.copy_slot(src_slot.0, dst_slot.0);
-                }
-                SchedulerAction::RunPrefill(plan) => self.handle_prefill(&plan),
-                SchedulerAction::RunDecodeBatch(batch) => self.handle_decode_batch(&batch),
+            if self.step(cmd_rx) {
+                break;
             }
         }
         // Shutting down. Say so now: releasing the model takes a while.
@@ -692,6 +667,32 @@ impl HardwareWorker {
                 message: "the server is shutting down".to_owned(),
             });
         }
+    }
+
+    /// Carries out one scheduler action, or waits for a command when there is none. Returns true
+    /// when the worker has to stop.
+    fn step(&mut self, cmd_rx: &Receiver<WorkerCommand>) -> bool {
+        self.use_prefix_cache();
+        let now = self.now_ms();
+        let action = self.scheduler.next_action(now);
+        if !matches!(action, SchedulerAction::Idle) {
+            let now = self.shared.uptime_ms();
+            self.shared.last_step_ms.store(now, Ordering::Release);
+        }
+        match action {
+            SchedulerAction::Idle => {
+                self.step_residency_hold();
+                return self.wait_for_command(cmd_rx);
+            }
+            SchedulerAction::ReleaseWeights => self.handle_release_weights(),
+            SchedulerAction::RestoreWeights => self.handle_restore_weights(),
+            SchedulerAction::CopyStateSlot { src_slot, dst_slot } => {
+                let _ = self.hal.copy_slot(src_slot.0, dst_slot.0);
+            }
+            SchedulerAction::RunPrefill(plan) => self.handle_prefill(&plan),
+            SchedulerAction::RunDecodeBatch(batch) => self.handle_decode_batch(&batch),
+        }
+        false
     }
 
     fn drain_commands(&mut self, cmd_rx: &Receiver<WorkerCommand>) -> bool {
@@ -772,7 +773,6 @@ impl HardwareWorker {
         } else {
             (0, 0)
         };
-        let (ssd_hit_tok, ssd_load_ms) = self.try_hydrate_ssd_prefix(&submit.prompt_tokens, now);
         let req_id = match self.scheduler.submit_request(submit, now) {
             Ok(id) => id,
             Err(err) => {
@@ -796,8 +796,8 @@ impl HardwareWorker {
             first_token_at: None,
             first_visible_at: None,
             ram_hit_tok: 0,
-            ssd_hit_tok,
-            ssd_load_ms,
+            ssd_hit_tok: 0,
+            ssd_load_ms: 0,
             ssd_save_ms: 0,
             idle_ms,
             cold_ms,
@@ -825,7 +825,7 @@ impl HardwareWorker {
         let stream = ActiveStream {
             tx,
             decoder: StreamingDecoder::new(false),
-            parser: StreamParser::with_tools(
+            parser: self.tokenizer.format().stream(
                 thinking,
                 format!("call_{}_{}", self.shared.created_epoch_secs, req_id.0),
                 tool_schemas,
@@ -846,129 +846,61 @@ impl HardwareWorker {
         self.hold.held || self.hal.stats().is_ok_and(|s| s.weights_loaded != 0)
     }
 
-    fn try_hydrate_ssd_prefix(&mut self, prompt_tokens: &[u32], now_ms: u64) -> (u32, u64) {
-        let min_tokens = usize::try_from(MIN_SSD_PREFIX_TOKENS).unwrap_or(256);
-        if self.prefix_cache_dir.is_none()
-            || self.ssd_index.is_empty()
-            || prompt_tokens.len() < min_tokens
-        {
-            return (0, 0);
-        }
-        if self.scheduler.find_ram_prefix_match_len(prompt_tokens) >= MIN_SSD_PREFIX_TOKENS {
-            return (0, 0);
-        }
-        let Some((n_pages, hash, path)) = find_longest_ssd_match(&self.ssd_index, prompt_tokens)
-        else {
-            return (0, 0);
+    /// Saves what the next action would evict, then loads what the disk has of the request it starts.
+    fn use_prefix_cache(&mut self) {
+        let Some(cache) = self.prefix_cache.as_mut() else {
+            return;
         };
-        let prefix_len_u32 = n_pages.saturating_mul(KV_PAGE_TOKENS);
-        let prefix_len = usize::try_from(prefix_len_u32).unwrap_or(0);
-        let Some((slot_id, kv_pages)) = self
-            .scheduler
-            .prepare_ssd_prefix_hydrate(&prompt_tokens[..prefix_len], now_ms)
-        else {
-            return (0, 0);
-        };
-        let page_ids: Vec<u32> = kv_pages.iter().map(|p| p.0).collect();
-        let t0 = Instant::now();
-        if self
-            .hal
-            .load_prefix_cache(slot_id.0, &page_ids, &path)
-            .is_ok()
-        {
-            let load_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-            self.scheduler.commit_ssd_prefix_hydrate(
-                &prompt_tokens[..prefix_len],
-                slot_id,
-                &kv_pages,
-                now_ms,
+        let save_t0 = Instant::now();
+        while let Some(spill) = self.scheduler.next_spill() {
+            let saved = cache.store(
+                &self.hal,
+                &spill.tokens,
+                spill.slot_id,
+                &spill.kv_pages,
+                MIN_SPILL_TOKENS,
             );
-            self.ssd_prefix_hits = self.ssd_prefix_hits.saturating_add(1);
-            touch_file_mtime(&path);
-            (prefix_len_u32, load_ms)
-        } else {
-            self.scheduler.abort_ssd_prefix_hydrate(slot_id, &kv_pages);
-            let _ = self.ssd_index.remove(&(n_pages, hash));
-            let _ = fs::remove_file(&path);
-            (0, 0)
+            self.ssd_prefix_saves += u64::from(saved);
+        }
+        let save_ms = elapsed_ms(save_t0);
+        let next = self.scheduler.next_admission();
+        let Some((request_id, prompt)) = next.map(|(id, prompt)| (id, prompt.to_vec())) else {
+            return;
+        };
+        let now = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let load_t0 = Instant::now();
+        let hit_tok = cache.load(&self.hal, &mut self.scheduler, &prompt, now);
+        self.ssd_prefix_hits += u64::from(hit_tok > 0);
+        if let Some(stream) = self.active.get_mut(&request_id) {
+            let trace = &mut stream.trace;
+            trace.ssd_save_ms = trace.ssd_save_ms.saturating_add(save_ms);
+            if hit_tok > 0 {
+                trace.ssd_hit_tok = hit_tok;
+                trace.ssd_load_ms = trace.ssd_load_ms.saturating_add(elapsed_ms(load_t0));
+            }
         }
     }
 
+    /// Saves a prefix that later requests are likely to share, such as the system prompt.
     fn maybe_persist_ssd_checkpoint(&mut self) {
         let Some(save) = self.scheduler.take_pending_ssd_save() else {
             return;
         };
-        let is_reusable_hint = self
-            .active
-            .values()
-            .any(|s| s.trace.hints.contains(&save.token_len));
-        if !is_reusable_hint {
-            return;
-        }
-        let Some(dir) = self.prefix_cache_dir.clone() else {
+        let Some(cache) = self.prefix_cache.as_mut() else {
             return;
         };
-        let n_pages = save.token_len / KV_PAGE_TOKENS;
-        if n_pages < MIN_SSD_PREFIX_PAGES
-            || self.ssd_index.contains_key(&(n_pages, save.prefix_hash))
-        {
-            return;
-        }
-        let final_path = dir.join(format!(
-            "{}_{:016x}_{n_pages}.q4kv",
-            self.model_tag, save.prefix_hash
-        ));
-        let tmp_path = dir.join(format!(
-            ".{}_{:016x}_{n_pages}.q4kv.tmp",
-            self.model_tag, save.prefix_hash
-        ));
-        let page_ids: Vec<u32> = save.kv_pages.iter().map(|p| p.0).collect();
-        if self
-            .hal
-            .save_prefix_cache(save.slot_id.0, &page_ids, &tmp_path)
-            .is_err()
-        {
-            let _ = fs::remove_file(&tmp_path);
-            return;
-        }
-        if tmp_path.is_file() && fs::rename(&tmp_path, &final_path).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-            return;
-        }
-        let _ = self
-            .ssd_index
-            .insert((n_pages, save.prefix_hash), final_path);
-        self.enforce_ssd_lru_cap(&dir);
-    }
-
-    fn enforce_ssd_lru_cap(&mut self, dir: &Path) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e == "q4kv")
-            {
-                let mtime = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(UNIX_EPOCH);
-                files.push((mtime, path));
-            }
-        }
-        if files.len() <= SSD_PREFIX_MAX_FILES {
-            return;
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let remove_count = files.len().saturating_sub(SSD_PREFIX_MAX_FILES);
-        for (_, victim) in files.into_iter().take(remove_count) {
-            let _ = fs::remove_file(&victim);
-            self.ssd_index.retain(|_, path| path != &victim);
+        let len = usize::try_from(save.token_len).unwrap_or(usize::MAX);
+        let prefix = self.active.values().find_map(|stream| {
+            let prefix = stream.trace.prompt_ids.get(..len)?;
+            (stream.trace.hints.contains(&save.token_len)
+                && fnv1a_u32_slice(FNV1A_OFFSET_BASIS, prefix) == save.prefix_hash)
+                .then_some(prefix)
+        });
+        if let Some(prefix) = prefix {
+            // On top of other files it has to be worth the write, like any other state.
+            let min_new = MIN_SPILL_TOKENS.min(save.token_len);
+            let saved = cache.store(&self.hal, prefix, save.slot_id, &save.kv_pages, min_new);
+            self.ssd_prefix_saves += u64::from(saved);
         }
     }
 
@@ -1333,11 +1265,9 @@ impl HardwareWorker {
             if self.stop_filter.is_filtered(token) {
                 return;
             }
-            let piece = stream.decoder.push_token(&self.tokenizer, token);
-            if piece.is_empty() {
-                return;
-            }
-            let deltas = stream.parser.push(&piece);
+            let deltas = stream
+                .parser
+                .push_token(&mut stream.decoder, &self.tokenizer, token);
             deliver_deltas(stream, &deltas)
         };
         if hit_stop_seq {
@@ -1377,10 +1307,16 @@ impl HardwareWorker {
         let Some(mut stream) = self.active.remove(&request_id) else {
             return;
         };
+        // Before the client can send the next turn.
+        let trace = &stream.trace;
+        self.shared
+            .prompt_cache
+            .replies
+            .remember(&trace.prompt_ids, &trace.emitted_ids);
         let truncated = core_reason == CoreFinishReason::Length;
         let tail_text = stream.decoder.finish();
-        let mut deltas = stream.parser.push(&tail_text);
-        deltas.extend(stream.parser.finish_with(truncated));
+        let mut deltas = stream.parser.push(&tail_text, false);
+        deltas.extend(stream.parser.finish(truncated));
         let (_, hit_stop_seq) = deliver_deltas(&mut stream, &deltas);
         if !hit_stop_seq {
             let held = stream.stop.finish();
@@ -1462,6 +1398,7 @@ impl HardwareWorker {
             prefix_hit_tokens_total: sched.total_prefix_hit_tokens,
             prefix_prompt_tokens_total: sched.total_prefix_prompt_tokens,
             ssd_prefix_hits: self.ssd_prefix_hits,
+            ssd_prefix_saves: self.ssd_prefix_saves,
             uptime_seconds: self.shared.uptime_seconds(),
             residency: ResidencyStatus {
                 residency_held: hal_stats.residency_held != 0,
@@ -1582,7 +1519,8 @@ fn build_engine_config(
     info: &Q4ModelInfo,
     max_state_slots: u32,
 ) -> EngineConfig {
-    let kv_page_bytes = (info.kv_pool_bytes / u64::from(cfg.max_kv_pages.max(1))).max(1);
+    let hal_pages = u64::from(cfg.max_kv_pages).saturating_add(1);
+    let kv_page_bytes = (info.kv_pool_bytes / hal_pages).max(1);
     let state_slot_bytes = (info.state_pool_bytes / u64::from(max_state_slots.max(1))).max(1);
     let pool_bytes = kv_page_bytes
         .saturating_mul(u64::from(cfg.max_kv_pages))
@@ -1653,11 +1591,12 @@ pub(crate) fn build_stub_tokenizer() -> Result<Tokenizer, String> {
         chat_template: None,
         model_name: Some("offline-stub".to_owned()),
         pre_tokenizer: None,
+        architecture: None,
     };
     Tokenizer::from_vocab(vocab).map_err(|e| format!("stub tokenizer init failed: {e}"))
 }
 
-fn build_model_tag(paths: &ResolvedModelPaths, dflash_ready: bool) -> String {
+fn build_model_tag(paths: &ResolvedModelPaths, dflash_ready: bool, loop_count: u32) -> String {
     let raw_stem = paths
         .shard1
         .file_stem()
@@ -1675,81 +1614,17 @@ fn build_model_tag(paths: &ResolvedModelPaths, dflash_ready: bool) -> String {
         sanitized.push_str("model");
     }
     let df = if dflash_ready { "1" } else { "0" };
-    format!("{sanitized}-df{df}")
-}
-
-fn init_ssd_prefix_cache(
-    dir_opt: Option<&Path>,
-    model_tag: &str,
-) -> (Option<PathBuf>, BTreeMap<(u32, u64), PathBuf>) {
-    let Some(dir) = dir_opt else {
-        return (None, BTreeMap::new());
+    // State from another loop count is useless, so it gets its own files.
+    let loops = if loop_count == 0 {
+        String::new()
+    } else {
+        format!("-l{loop_count}")
     };
-    if fs::create_dir_all(dir).is_err() {
-        return (None, BTreeMap::new());
-    }
-    let mut index = BTreeMap::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return (Some(dir.to_path_buf()), index);
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if let Some((n_pages, hash)) = parse_ssd_cache_filename(name, model_tag) {
-            let _ = index.insert((n_pages, hash), path);
-        }
-    }
-    (Some(dir.to_path_buf()), index)
+    format!("{sanitized}-df{df}{loops}")
 }
 
-fn parse_ssd_cache_filename(name: &str, model_tag: &str) -> Option<(u32, u64)> {
-    let stem = name.strip_suffix(".q4kv")?;
-    let rest = stem.strip_prefix(model_tag)?.strip_prefix('_')?;
-    let (hash_hex, n_pages_str) = rest.split_once('_')?;
-    if hash_hex.is_empty() || n_pages_str.is_empty() {
-        return None;
-    }
-    let hash = u64::from_str_radix(hash_hex, 16).ok()?;
-    let n_pages = n_pages_str.parse::<u32>().ok()?;
-    if n_pages < MIN_SSD_PREFIX_PAGES {
-        return None;
-    }
-    Some((n_pages, hash))
-}
-
-fn find_longest_ssd_match(
-    index: &BTreeMap<(u32, u64), PathBuf>,
-    prompt_tokens: &[u32],
-) -> Option<(u32, u64, PathBuf)> {
-    let usable_len = prompt_tokens.len().saturating_sub(1);
-    let page_tokens = usize::try_from(KV_PAGE_TOKENS).unwrap_or(32);
-    let mut hash = FNV1A_OFFSET_BASIS;
-    let mut best: Option<(u32, u64, PathBuf)> = None;
-    for (page_idx, chunk) in prompt_tokens[..usable_len]
-        .chunks_exact(page_tokens)
-        .enumerate()
-    {
-        hash = fnv1a_u32_slice(hash, chunk);
-        let n_pages = u32::try_from(page_idx.saturating_add(1)).unwrap_or(u32::MAX);
-        if n_pages < MIN_SSD_PREFIX_PAGES {
-            continue;
-        }
-        if let Some(path) = index.get(&(n_pages, hash)) {
-            best = Some((n_pages, hash, path.clone()));
-        }
-    }
-    best
-}
-
-fn touch_file_mtime(path: &Path) {
-    if let Ok(file) = File::options().write(true).open(path) {
-        let _ = file.set_modified(SystemTime::now());
-    }
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 struct TraceLogJob {
@@ -2118,5 +1993,242 @@ mod idle_cycle_tests {
             let after = status_when(tx, |_| true);
             assert!(after.is_some_and(|s| s.residency.cold_starts_total == 1));
         });
+    }
+}
+
+/// Long conversations taking turns in a KV pool that cannot hold them together. The stub refuses to
+/// compute on state or KV of any other history, so a wrong restore fails the request.
+#[cfg(all(test, stub_hal))]
+mod prefix_cache_tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::mpsc::{Receiver, channel, sync_channel};
+
+    use engine_core::scheduler::SubmitRequest;
+    use engine_core::types::SamplingParams;
+
+    use super::{HardwareWorker, PreparedSubmit, RequestTraceMeta, SharedState, StreamEvent};
+    use crate::cli::{ResolvedModelPaths, ServerConfig};
+
+    const SYSTEM_TOKENS: u32 = 2_048;
+    const CONTEXT_TOKENS: u32 = 35_000;
+    const RESULT_TOKENS: u32 = 600;
+    const REPLY: &[u8] = b"Hello from stub.";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("nc-prefix-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+
+        fn files(&self) -> Vec<PathBuf> {
+            let entries = fs::read_dir(&self.0).into_iter().flatten().flatten();
+            entries.map(|entry| entry.path()).collect()
+        }
+
+        fn bytes(&self) -> u64 {
+            let files = self.files();
+            files
+                .iter()
+                .filter_map(|f| Some(f.metadata().ok()?.len()))
+                .sum()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Lowercase letters, so nothing in the prompt is a directive for the stub.
+    fn letters(tag: u32, len: u32) -> Vec<u32> {
+        let mut x = tag.wrapping_mul(2_654_435_761).wrapping_add(1);
+        let next = |_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            97 + (x >> 16) % 26
+        };
+        (0..len).map(next).collect()
+    }
+
+    fn conversations(count: u32) -> Vec<Vec<u32>> {
+        let start = |tag| {
+            let mut tokens = letters(0, SYSTEM_TOKENS);
+            tokens.extend(letters(tag, CONTEXT_TOKENS - SYSTEM_TOKENS));
+            tokens
+        };
+        (1..=count).map(start).collect()
+    }
+
+    struct Engine {
+        worker: HardwareWorker,
+    }
+
+    impl Engine {
+        fn start(dir: Option<&Path>) -> Self {
+            let cfg = ServerConfig {
+                prefix_cache_dir: dir.map(Path::to_path_buf),
+                ..ServerConfig::default()
+            };
+            let paths = ResolvedModelPaths {
+                shard1: PathBuf::from("stub.gguf"),
+                shard2: None,
+                draft_dir: None,
+                metallib: PathBuf::from("stub"),
+                has_real_gguf: false,
+            };
+            let shared = Arc::new(SharedState::new(4096));
+            let worker = HardwareWorker::init(&cfg, &paths, shared);
+            assert!(worker.is_ok());
+            let Ok(worker) = worker else {
+                unreachable!();
+            };
+            Self { worker }
+        }
+
+        fn submit(&mut self, prompt: &[u32]) -> Receiver<StreamEvent> {
+            let (stream_tx, stream_rx) = channel();
+            let submit = SubmitRequest {
+                prompt_tokens: prompt.to_vec(),
+                max_tokens: 64,
+                sampling: SamplingParams::default(),
+                stop_tokens: vec![257],
+                prefix_hints: vec![SYSTEM_TOKENS],
+                reasoning: None,
+            };
+            let prepared = PreparedSubmit {
+                submit,
+                thinking: false,
+                tool_schemas: super::ToolSchemas::default(),
+                stop_sequences: Vec::new(),
+                meta: RequestTraceMeta {
+                    n_msgs: 1,
+                    n_tools: 0,
+                    effort: "none",
+                    tokenize_ms: 0,
+                    temperature: 0.0,
+                    max_tokens: 64,
+                },
+            };
+            self.worker.handle_submit(prepared, stream_tx);
+            stream_rx
+        }
+
+        /// One step of every conversation, all submitted at once. Returns the tokens it computed.
+        fn step_all(&mut self, conversations: &mut [Vec<u32>], step: u32) -> u64 {
+            let before = self.computed();
+            let waiting: Vec<_> = conversations.iter().map(|c| self.submit(c)).collect();
+            let (tx, rx) = sync_channel(1);
+            let mut actions = 0;
+            while !self.worker.active.is_empty() {
+                actions += 1;
+                assert!(actions < 10_000, "a request hangs");
+                self.worker.step(&rx);
+            }
+            drop(tx);
+            for (idx, events) in (0_u32..).zip(waiting) {
+                let events: Vec<StreamEvent> = events.try_iter().collect();
+                let finished = matches!(events.last(), Some(StreamEvent::Finished { .. }));
+                assert!(
+                    finished,
+                    "conversation {idx} step {step}: {:?}",
+                    events.last()
+                );
+                let conversation = &mut conversations[idx as usize];
+                conversation.extend(REPLY.iter().map(|b| u32::from(*b)));
+                conversation.extend(letters(1_000 + step * 10 + idx, RESULT_TOKENS));
+            }
+            self.computed() - before
+        }
+
+        fn computed(&self) -> u64 {
+            self.worker
+                .hal
+                .stats()
+                .map_or(0, |stats| stats.prefill_tokens_total)
+        }
+    }
+
+    #[test]
+    fn conversations_that_evict_each_other_do_not_recompute_their_prompts() {
+        for count in [2, 4] {
+            let dir = TempDir::new(&format!("turns-{count}"));
+            let steps = 4;
+            let per_step = [None, Some(dir.0.as_path())].map(|cache| {
+                let mut engine = Engine::start(cache);
+                let mut all = conversations(count);
+                let _ = engine.step_all(&mut all, 0);
+                let computed: u64 = (1..=steps).map(|s| engine.step_all(&mut all, s)).sum();
+                computed / u64::from(steps * count)
+            });
+            let [without, with] = per_step;
+            assert!(
+                without > 8_000,
+                "{count}: the pool was never full: {without}"
+            );
+            assert!(
+                with < 1_200,
+                "{count}: {with} tokens per step, {RESULT_TOKENS} are new"
+            );
+        }
+    }
+
+    #[test]
+    fn a_restarted_server_continues_a_conversation_from_disk() {
+        let dir = TempDir::new("restart");
+        let mut all = conversations(2);
+        let mut engine = Engine::start(Some(&dir.0));
+        for step in 0..3 {
+            let _ = engine.step_all(&mut all, step);
+        }
+        assert!(engine.worker.ssd_prefix_saves > 2);
+        drop(engine);
+        let mut engine = Engine::start(Some(&dir.0));
+        let computed = engine.step_all(&mut all[..1], 3);
+        assert!(computed < 4_000, "computed {computed} tokens");
+        assert_eq!(engine.worker.ssd_prefix_hits, 1);
+    }
+
+    #[test]
+    fn damaged_files_are_deleted_and_their_tokens_computed_again() {
+        let dir = TempDir::new("damaged");
+        let mut all = conversations(3);
+        let mut engine = Engine::start(Some(&dir.0));
+        for step in 0..6 {
+            let _ = engine.step_all(&mut all, step);
+            let files = dir.files();
+            let victim = &files[step as usize * 7 % files.len()];
+            if step % 2 == 0 {
+                assert!(fs::write(victim, b"STUBKV01 cut short").is_ok());
+            } else {
+                assert!(fs::remove_file(victim).is_ok());
+            }
+        }
+        assert!(engine.worker.ssd_prefix_hits > 0);
+    }
+
+    #[test]
+    fn files_stay_private_and_within_the_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("limit");
+        let mut all = conversations(3);
+        let mut engine = Engine::start(Some(&dir.0));
+        let max_bytes = 250_000;
+        if let Some(cache) = engine.worker.prefix_cache.as_mut() {
+            cache.max_bytes = max_bytes;
+        }
+        for step in 0..5 {
+            let _ = engine.step_all(&mut all, step);
+            assert!(dir.bytes() <= max_bytes, "{} bytes", dir.bytes());
+        }
+        assert!(engine.worker.ssd_prefix_saves > 5);
+        for file in dir.files() {
+            let mode = file.metadata().map_or(0, |meta| meta.permissions().mode());
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }

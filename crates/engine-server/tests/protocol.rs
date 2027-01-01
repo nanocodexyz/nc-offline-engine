@@ -12,10 +12,13 @@ mod common;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, UdpSocket};
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{Response, Server, chat_body, emit, post_bytes, with, word_tokenizer_dir};
+use common::{
+    Response, Server, chat_body, emit, inkling_tokenizer_dir, post_bytes, with, word_tokenizer_dir,
+};
 use serde_json::{Value, json};
 
 const CHAT: &str = "/v1/chat/completions";
@@ -500,6 +503,130 @@ fn sampling_values_are_passed_on_and_bad_ones_rejected() {
     }
 }
 
+/// A reply that starts with "Reasoning" in single letters, while the tokenizer has one token for it.
+/// The rest is random, so that drafts do not jump over the places where the scheduler saves state.
+fn unusual_reply() -> String {
+    let mut state = 7_u32;
+    let random = (0..340).map(|_| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        char::from(b'a' + u8::try_from((state >> 16) % 26).unwrap())
+    });
+    "Reasoning\n".chars().chain(random).collect()
+}
+
+/// Prompt tokens of all requests so far that the prefix cache did not have.
+fn prompt_tokens_computed(server: &Server) -> u64 {
+    let status = server.status();
+    let total = |key: &str| status[key].as_u64().unwrap();
+    total("prefix_prompt_tokens_total") - total("prefix_hit_tokens_total")
+}
+
+/// The next turn must find the whole reply in the prefix cache.
+fn check_next_turn_reuses_the_reply(model: &Path, reply: &[u8], text: &str) {
+    let server = Server::start_with(&["--dflash", "off", "--model-dir", model.to_str().unwrap()]);
+    // The stub reads its instruction from one prefill chunk, and the last tokens are a chunk of
+    // their own.
+    let ask = json!({"role": "user", "content": emit(reply) + &".".repeat(64)});
+    let first = server
+        .chat(&with(chat_body(""), json!({"messages": [ask]})))
+        .json();
+    let message = first["choices"][0]["message"].clone();
+    assert_eq!(message["content"], text);
+    let before = prompt_tokens_computed(&server);
+    let next = json!({"role": "user", "content": "and now?"});
+    let second = with(chat_body(""), json!({"messages": [ask, message, next]}));
+    assert_eq!(server.chat(&second).status, 200);
+    let computed = prompt_tokens_computed(&server) - before;
+    assert!(
+        computed < 150,
+        "{computed} tokens computed again after a reply of {} tokens",
+        reply.len()
+    );
+}
+
+#[test]
+fn the_next_turn_reuses_a_reply_that_the_tokenizer_would_split_otherwise() {
+    let text = unusual_reply();
+    let model = word_tokenizer_dir("reply-ids");
+    check_next_turn_reuses_the_reply(&model, text.as_bytes(), &text);
+}
+
+#[test]
+fn the_next_turn_reuses_an_inkling_reply_that_the_tokenizer_would_split_otherwise() {
+    let text = unusual_reply();
+    let reply = [b"\xf0\xf4", text.as_bytes(), b"\xf7"].concat();
+    check_next_turn_reuses_the_reply(&inkling_tokenizer_dir("inkling-reply-ids"), &reply, &text);
+}
+
+/// Three conversations take turns in a pool that holds two. Every reply ends inside its reasoning.
+fn check_turns_through_the_disk(name: &str, return_reasoning: bool) {
+    let model = inkling_tokenizer_dir(name);
+    let cache = model.join("prefix-cache");
+    let _ = std::fs::remove_dir_all(&cache);
+    let server = Server::start_with(&[
+        "--dflash",
+        "off",
+        "--max-kv-pages",
+        "512",
+        "--model-dir",
+        model.to_str().unwrap(),
+        "--prefix-cache-dir",
+        cache.to_str().unwrap(),
+    ]);
+    let reasoning = &unusual_reply()[..80];
+    let script = emit([b"\xf0\xf5", reasoning.as_bytes()].concat()) + &".".repeat(40);
+    let user = |word: &str, len: usize| {
+        let filler = word.repeat(len / word.len() + 1);
+        json!({"role": "user", "content": filler[..len - script.len()].to_owned() + &script})
+    };
+    // Prompts of 7,011, 6,963 and 6,997 tokens: the newest state after 23 more is in the prompt for
+    // the first and in the reply for the others.
+    let mut talks = [("stone ", 6_981), ("iron ", 6_933), ("river ", 6_967)]
+        .map(|(word, len)| (vec![user(word, len)], 0));
+    for turn in 0..4 {
+        for (messages, prompt_before) in &mut talks {
+            let computed_before = prompt_tokens_computed(&server);
+            let body = json!({"messages": messages, "max_tokens": 24});
+            let resp = server.chat(&with(chat_body(""), body)).json();
+            let mut message = resp["choices"][0]["message"].clone();
+            assert!(reasoning.starts_with(message["reasoning_content"].as_str().unwrap()));
+            if !return_reasoning {
+                message.as_object_mut().unwrap().remove("reasoning_content");
+            }
+            messages.push(message);
+            messages.push(user("market ", 800));
+            let prompt = resp["usage"]["prompt_tokens"].as_u64().unwrap();
+            let computed = prompt_tokens_computed(&server) - computed_before;
+            let new = prompt - *prompt_before;
+            *prompt_before = prompt;
+            // The newest state may be a prompt chunk behind the end of the prompt.
+            assert!(
+                turn == 0 || computed < new + 1_100,
+                "turn {turn}: computed {computed} of {prompt} tokens, {new} are new"
+            );
+        }
+    }
+    // A file on top of another one holds at least 512 tokens: each carries a whole recurrent state.
+    for file in std::fs::read_dir(&cache).unwrap() {
+        let name = file.unwrap().file_name().into_string().unwrap();
+        let mut numbers = name.trim_end_matches(".q4kv").rsplit('_');
+        let [base, pages] = [0, 1].map(|_| numbers.next().unwrap().parse::<u32>());
+        if let (Ok(base), Ok(pages)) = (base, pages) {
+            assert!(pages - base >= 16, "{name}");
+        }
+    }
+}
+
+#[test]
+fn turns_through_the_disk_compute_little_when_the_client_drops_the_reasoning() {
+    check_turns_through_the_disk("turns-reasoning-dropped", false);
+}
+
+#[test]
+fn turns_through_the_disk_compute_little_when_the_client_returns_the_reasoning() {
+    check_turns_through_the_disk("turns-reasoning-returned", true);
+}
+
 // ---------------------------------------------------------------- tools
 
 fn write_file_tool() -> Value {
@@ -562,6 +689,119 @@ fn a_tool_call_cut_off_by_max_tokens_is_not_reported_as_a_call() {
         None,
         "{resp}"
     );
+}
+
+/// Sends a tool call that takes about a second to write to clients that give up after half a second
+/// without a byte. With one lane, all but the first also wait in the queue for longer than that.
+fn check_slow_tool_call(args: &[&str], reply: &[u8]) {
+    let server = Server::start_with_env(
+        &[&["--max-concurrent", "1", "--dflash", "off"], args].concat(),
+        &[("NC_OFFLINE_KEEP_ALIVE_MS", "50")],
+    );
+    let prompt = format!("stub_delay_ms:12; {}", emit(reply));
+    let chat = with(
+        chat_body(&prompt),
+        json!({"tools": write_file_tool(), "stream": true}),
+    );
+    let responses = json!({
+        "model": "offline", "input": prompt, "enable_thinking": false, "stream": true,
+        "tools": [{"type": "function", "name": "write_file",
+            "parameters": write_file_tool()[0]["function"]["parameters"]}],
+    });
+    let [first, second, cut] = [
+        server.open(CHAT, &chat),
+        server.open(RESPONSES, &responses),
+        server.open(CHAT, &with(chat, json!({"max_tokens": reply.len() - 20}))),
+    ]
+    .map(|stream| {
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        thread::spawn(move || Response::read(stream))
+    })
+    .map(|reader| reader.join().unwrap());
+    for resp in [&first, &second, &cut] {
+        assert_eq!(resp.io_error, None, "silent after: {}", resp.text());
+    }
+
+    let calls = |resp: &Response| -> Vec<Value> {
+        let events = resp.events();
+        let deltas = events.iter().map(|e| &e["choices"][0]["delta"]);
+        deltas
+            .filter_map(|d| d["tool_calls"].as_array())
+            .flatten()
+            .cloned()
+            .collect()
+    };
+    let call = calls(&first);
+    assert_eq!(call.len(), 1, "a call is sent in one piece");
+    assert_eq!(call[0]["function"]["arguments"], SLOW_ARGS);
+    assert_eq!(first.finish_reason().as_deref(), Some("tool_calls"));
+    let fin = check_responses_stream(&second);
+    assert_eq!(output_shape(&fin), ["function_call"]);
+    assert_eq!(fin["output"][0]["arguments"], SLOW_ARGS);
+    assert_eq!(calls(&cut), Vec::<Value>::new());
+    assert_eq!(cut.finish_reason().as_deref(), Some("length"));
+}
+
+#[test]
+fn comments_stop_while_the_worker_hangs_and_go_on_while_it_serves_others() {
+    let server = Server::start_with_env(
+        &["--max-concurrent", "1", "--dflash", "off"],
+        &[
+            ("NC_OFFLINE_KEEP_ALIVE_MS", "50"),
+            ("NC_OFFLINE_STEP_LIMIT_MS", "300"),
+        ],
+    );
+    let open = |body: &Value| {
+        let stream = server.open(CHAT, &with(body.clone(), json!({"stream": true})));
+        let silence = Duration::from_millis(600);
+        stream.set_read_timeout(Some(silence)).unwrap();
+        stream
+    };
+
+    // Many short steps for another request: comments go on for five times the limit.
+    let running = open(&endless());
+    server.wait_active(1);
+    let mut queued = open(&chat_body("hi"));
+    let start = Instant::now();
+    let mut got = Vec::new();
+    while start.elapsed() < Duration::from_millis(1500) {
+        let mut buf = [0; 4096];
+        let n = queued.read(&mut buf).expect("silent while the worker runs");
+        assert_ne!(n, 0, "the stream ended");
+        got.extend_from_slice(&buf[..n]);
+    }
+    let got = Response::parse(&got, None);
+    assert_eq!(got.events().len(), 1, "still queued: {}", got.text());
+    drop((running, queued));
+    server.wait_active(0);
+
+    // One step far over the limit: comments, then silence until the client gives up.
+    let hung = Response::read(open(&chat_body(&format!(
+        "stub_delay_ms:2000; {}",
+        emit("x")
+    ))));
+    assert!(hung.text().contains(": keep-alive"), "{}", hung.text());
+    assert!(hung.io_error.is_some(), "never silent: {}", hung.text());
+}
+
+const SLOW_ARGS: &str = r#"{"path":"a.txt","content":"The quick brown fox jumps"}"#;
+
+#[test]
+fn a_slow_tool_call_keeps_the_stream_alive_and_arrives_whole() {
+    let reply = "<tool_call>\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n\
+        <parameter=content>\nThe quick brown fox jumps\n</parameter>\n</function>\n</tool_call>";
+    check_slow_tool_call(&[], reply.as_bytes());
+}
+
+#[test]
+fn a_slow_inkling_tool_call_keeps_the_stream_alive_and_arrives_whole() {
+    let model = inkling_tokenizer_dir("slow-inkling-call");
+    let call = format!(r#"{{"name":"write_file","args":{SLOW_ARGS}}}"#);
+    // Message, tool name, tool call, arguments, end of message.
+    let reply = [b"\xf0write_file\xf6", call.as_bytes(), b"\xf7"].concat();
+    check_slow_tool_call(&["--model-dir", model.to_str().unwrap()], &reply);
 }
 
 #[test]

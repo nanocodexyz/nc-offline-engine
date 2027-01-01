@@ -11,6 +11,8 @@ const DEFAULT_MAX_CONCURRENT: u32 = 8;
 const DEFAULT_MAX_KV_PAGES: u32 = 2048;
 const DEFAULT_IDLE_RELEASE_SECS: u64 = 300;
 const DEFAULT_METAL_BUDGET_GB: u64 = 22;
+const DEFAULT_PREFIX_CACHE_GB: u64 = 16;
+const MAX_LOOP_COUNT: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ServerConfig {
@@ -19,6 +21,8 @@ pub(crate) struct ServerConfig {
     pub model_dir: Option<PathBuf>,
     pub metallib: Option<PathBuf>,
     pub prefix_cache_dir: Option<PathBuf>,
+    /// Most disk space for the files in `prefix_cache_dir`.
+    pub prefix_cache_gb: u64,
     pub max_concurrent: u32,
     pub max_kv_pages: u32,
     pub idle_release_secs: u64,
@@ -27,6 +31,8 @@ pub(crate) struct ServerConfig {
     pub metal_budget_gb: u64,
     /// Most memory for the model's experts; 0 loads all of them.
     pub expert_memory_gb: u64,
+    /// Passes over the core layers of a looped model (Inkling); 0 takes the model's own count.
+    pub loop_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +58,7 @@ impl Default for ServerConfig {
             model_dir: None,
             metallib: None,
             prefix_cache_dir: None,
+            prefix_cache_gb: DEFAULT_PREFIX_CACHE_GB,
             max_concurrent: DEFAULT_MAX_CONCURRENT,
             max_kv_pages: DEFAULT_MAX_KV_PAGES,
             idle_release_secs: DEFAULT_IDLE_RELEASE_SECS,
@@ -59,6 +66,7 @@ impl Default for ServerConfig {
             dflash_enabled: true,
             metal_budget_gb: DEFAULT_METAL_BUDGET_GB,
             expert_memory_gb: 0,
+            loop_count: 0,
         }
     }
 }
@@ -74,6 +82,10 @@ impl ServerConfig {
 
     pub(crate) fn metal_budget_bytes(&self) -> u64 {
         self.metal_budget_gb.saturating_mul(1024 * 1024 * 1024)
+    }
+
+    pub(crate) fn prefix_cache_bytes(&self) -> u64 {
+        self.prefix_cache_gb.saturating_mul(1024 * 1024 * 1024)
     }
 
     pub(crate) fn expert_memory_bytes(&self) -> u64 {
@@ -99,6 +111,9 @@ impl ServerConfig {
         }
         if self.expert_memory_gb > 0 && self.ane_enabled {
             return Err("--expert-memory-gb cannot be used with --ane on".to_owned());
+        }
+        if self.loop_count > MAX_LOOP_COUNT {
+            return Err(format!("--loop-count must be in 0..={MAX_LOOP_COUNT}"));
         }
         if self
             .prefix_cache_dir
@@ -164,6 +179,7 @@ fn apply_flag(cfg: &mut ServerConfig, flag: &str, value: &str) -> Result<(), Str
         "--model-dir" => cfg.model_dir = Some(PathBuf::from(value)),
         "--metallib" => cfg.metallib = Some(PathBuf::from(value)),
         "--prefix-cache-dir" => cfg.prefix_cache_dir = Some(PathBuf::from(value)),
+        "--prefix-cache-gb" => cfg.prefix_cache_gb = parse_u64(flag, value)?,
         "--max-concurrent" => cfg.max_concurrent = parse_u32(flag, value)?,
         "--max-kv-pages" => cfg.max_kv_pages = parse_u32(flag, value)?,
         "--idle-release-secs" => cfg.idle_release_secs = parse_u64(flag, value)?,
@@ -171,6 +187,7 @@ fn apply_flag(cfg: &mut ServerConfig, flag: &str, value: &str) -> Result<(), Str
         "--dflash" => cfg.dflash_enabled = parse_on_off(flag, value)?,
         "--metal-budget-gb" => cfg.metal_budget_gb = parse_u64(flag, value)?,
         "--expert-memory-gb" => cfg.expert_memory_gb = parse_u64(flag, value)?,
+        "--loop-count" => cfg.loop_count = parse_u32(flag, value)?,
         other => return Err(format!("unknown argument: {other}")),
     }
     Ok(())
@@ -313,6 +330,7 @@ fn usage_text() -> String {
         "  --model-dir <path>",
         "  --metallib <path>",
         "  --prefix-cache-dir <path>     (default disabled)",
+        "  --prefix-cache-gb <u64>       (default 16: most disk space for it)",
         "  --max-concurrent <u32>        (default 8, <= 8)",
         "  --max-kv-pages <u32>          (default 2048)",
         "  --idle-release-secs <u64>     (default 300; 0 disables)",
@@ -320,6 +338,7 @@ fn usage_text() -> String {
         "  --dflash <on|off>             (default on)",
         "  --metal-budget-gb <u64>       (default 22)",
         "  --expert-memory-gb <u64>      (default 0: all in memory; else the rest stay on the SSD)",
+        "  --loop-count <u32>            (default 0: the model's own; looped models only, <= 6)",
     ];
     lines.join("\n")
 }
@@ -345,6 +364,16 @@ mod tests {
         );
         assert!(parse(&["--expert-memory-gb", "six"]).is_err());
         assert!(usage_text().contains("--expert-memory-gb"));
+    }
+
+    #[test]
+    fn the_prefix_cache_has_a_size_limit() {
+        assert_eq!(parse(&[]).map(|c| c.prefix_cache_bytes()), Ok(16 << 30));
+        assert_eq!(
+            parse(&["--prefix-cache-gb=4"]).map(|c| c.prefix_cache_bytes()),
+            Ok(4 << 30)
+        );
+        assert!(usage_text().contains("--prefix-cache-gb"));
     }
 
     #[test]

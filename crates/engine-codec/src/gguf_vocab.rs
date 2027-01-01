@@ -41,6 +41,7 @@ pub struct GgufVocab {
     pub chat_template: Option<String>,
     pub model_name: Option<String>,
     pub pre_tokenizer: Option<String>,
+    pub architecture: Option<String>,
 }
 
 #[derive(Default)]
@@ -53,6 +54,7 @@ struct ParsedMeta {
     chat_template: Option<String>,
     model_name: Option<String>,
     pre_tokenizer: Option<String>,
+    architecture: Option<String>,
 }
 
 impl GgufVocab {
@@ -159,6 +161,7 @@ fn finalize_vocab(meta: ParsedMeta) -> Result<GgufVocab, CodecError> {
         chat_template: meta.chat_template,
         model_name: meta.model_name,
         pre_tokenizer: meta.pre_tokenizer,
+        architecture: meta.architecture,
     })
 }
 
@@ -211,6 +214,9 @@ fn read_kv_entry<R: Read>(
         }
         "tokenizer.chat_template" if value_type == GGUF_TYPE_STRING => {
             meta.chat_template = Some(read_gguf_string(reader)?);
+        }
+        "general.architecture" if value_type == GGUF_TYPE_STRING => {
+            meta.architecture = Some(read_gguf_string(reader)?);
         }
         "general.name" if value_type == GGUF_TYPE_STRING => {
             meta.model_name = Some(read_gguf_string(reader)?);

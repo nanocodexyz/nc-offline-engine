@@ -67,6 +67,7 @@ fn build_synthetic_vocab() -> GgufVocab {
         chat_template: None,
         model_name: Some("synthetic".to_owned()),
         pre_tokenizer: Some("qwen4".to_owned()),
+        architecture: None,
     }
 }
 

@@ -1,7 +1,11 @@
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use crate::error::CodecError;
+use crate::format::ChatFormat;
+use crate::inkling::Mark;
 use crate::openai::{AssistantToolCall, ChatMessage, MessageContent, ToolDefinition};
+use crate::replies::{ReplyEncoder, ReplyMemory};
 use crate::tokenizer::Tokenizer;
 use crate::tool_args::OrderedArgs;
 
@@ -134,12 +138,8 @@ pub fn render_chat_segments(
     }
 
     if options.add_generation_prompt {
-        let gen_prompt = if options.reasoning_effort == ReasoningEffort::Off {
-            "<|im_start|>assistant\n<think></think>"
-        } else {
-            "<|im_start|>assistant\n<think>"
-        };
-        segments.push(PromptSegment::Framing(gen_prompt.to_owned()));
+        let text = generation_prompt(options.reasoning_effort);
+        segments.push(PromptSegment::Framing(text.to_owned()));
     }
 
     assert!(!segments.is_empty());
@@ -168,7 +168,7 @@ const ENV_CONTEXT_TAG: &str = "<environment_context>";
 const MAX_CHECKPOINT_HINTS: usize = 4;
 const PREAMBLE_CACHE_SLOTS: usize = 16;
 const MESSAGE_CACHE_SLOTS: usize = 512;
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
 #[derive(Debug, Clone)]
@@ -205,6 +205,7 @@ struct TokenCacheInner {
 #[derive(Debug, Default)]
 pub struct PromptTokenCache {
     inner: Mutex<TokenCacheInner>,
+    pub replies: ReplyMemory,
 }
 
 impl PromptTokenCache {
@@ -214,6 +215,7 @@ impl PromptTokenCache {
                 preambles: vec![None; PREAMBLE_CACHE_SLOTS],
                 messages: vec![None; MESSAGE_CACHE_SLOTS],
             }),
+            replies: ReplyMemory::default(),
         }
     }
 
@@ -297,7 +299,7 @@ impl PromptTokenCache {
     }
 }
 
-fn fnv_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+pub(crate) fn fnv_bytes(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         h ^= u64::from(b);
         h = h.wrapping_mul(FNV_PRIME);
@@ -410,11 +412,43 @@ pub fn encode_chat_prompt_cached(
     options: TemplateOptions,
 ) -> Result<EncodedPrompt, CodecError> {
     assert!(tokenizer.vocab_size() > 0);
+    if tokenizer.format() == ChatFormat::Inkling {
+        let (segments, marks) = crate::inkling::render(messages, tools, options)?;
+        // The model writes the header of its message itself, so there is no generation prompt.
+        let mut replies = cache.map(|c| ReplyEncoder::new(&c.replies, &[]));
+        let mut tokens = Vec::new();
+        let mut hints = Vec::with_capacity(MAX_CHECKPOINT_HINTS);
+        let mut start = 0;
+        for mark in marks {
+            let (Mark::Reusable(end) | Mark::Reply(Range { start: end, .. })) = mark;
+            encode_segments_into(
+                tokenizer,
+                &segments[start..end],
+                &mut tokens,
+                &mut hints,
+                None,
+            );
+            start = end;
+            match (mark, &mut replies) {
+                (Mark::Reusable(_), _) => push_aligned_hint(&mut hints, tokens.len()),
+                (Mark::Reply(reply), Some(replies)) => {
+                    if replies.append(tokenizer, &segments[reply.clone()], &mut tokens) {
+                        start = reply.end;
+                    }
+                }
+                (Mark::Reply(_), None) => {}
+            }
+        }
+        encode_segments_into(tokenizer, &segments[start..], &mut tokens, &mut hints, None);
+        return Ok(finish_prompt(tokens, hints));
+    }
     let ordered = reorder_tool_result_runs(messages);
     assert_eq!(ordered.len(), messages.len());
     let last_user_idx = find_last_user_index(&ordered);
     let mut token_ids = Vec::with_capacity(messages.len() * 64 + 64);
     let mut hints = Vec::with_capacity(MAX_CHECKPOINT_HINTS);
+    let generation_prompt = tokenizer.encode(generation_prompt(options.reasoning_effort), true);
+    let mut replies = cache.map(|c| ReplyEncoder::new(&c.replies, &generation_prompt));
 
     // 1. System preamble + tools (cached by exact effort + tool definitions)
     if let Some(cache) = cache {
@@ -449,6 +483,15 @@ pub fn encode_chat_prompt_cached(
             push_aligned_hint(&mut hints, token_ids.len());
         }
         let keep_reasoning = options.preserve_thinking || last_user_idx.is_none_or(|lu| idx >= lu);
+        if message.role == "assistant"
+            && let Some(replies) = &mut replies
+        {
+            msg_segments.clear();
+            render_message_segments(&mut msg_segments, message, keep_reasoning)?;
+            if replies.append(tokenizer, &msg_segments, &mut token_ids) {
+                continue;
+            }
+        }
         if let Some(cache) = cache {
             let msg_hash = hash_message(message, keep_reasoning);
             if let Some((cached_toks, cached_hints)) =
@@ -489,23 +532,30 @@ pub fn encode_chat_prompt_cached(
     }
 
     if options.add_generation_prompt {
-        let gen_prompt = if options.reasoning_effort == ReasoningEffort::Off {
-            "<|im_start|>assistant\n<think></think>"
-        } else {
-            "<|im_start|>assistant\n<think>"
-        };
-        tokenizer.encode_into(gen_prompt, true, &mut token_ids);
+        token_ids.extend_from_slice(&generation_prompt);
     }
-    let prompt_len = u32::try_from(token_ids.len()).unwrap_or(u32::MAX);
+    assert!(!token_ids.is_empty());
+    Ok(finish_prompt(token_ids, hints))
+}
+
+fn generation_prompt(effort: ReasoningEffort) -> &'static str {
+    if effort == ReasoningEffort::Off {
+        "<|im_start|>assistant\n<think></think>"
+    } else {
+        "<|im_start|>assistant\n<think>"
+    }
+}
+
+fn finish_prompt(tokens: Vec<u32>, mut hints: Vec<u32>) -> EncodedPrompt {
+    let prompt_len = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
     hints.retain(|&h| h >= 32 && h < prompt_len);
     hints.sort_unstable();
     hints.dedup();
     hints.truncate(MAX_CHECKPOINT_HINTS);
-    assert!(!token_ids.is_empty());
-    Ok(EncodedPrompt {
-        tokens: token_ids,
+    EncodedPrompt {
+        tokens,
         checkpoint_hints: hints,
-    })
+    }
 }
 
 fn encode_segments_into(

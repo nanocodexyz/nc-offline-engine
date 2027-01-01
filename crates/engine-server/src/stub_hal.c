@@ -38,7 +38,21 @@ typedef struct {
     uint32_t fail_at;
     uint32_t produced;
     uint32_t dirty; /* state from an earlier prefill; only q4_hal_reset_slot clears it */
+    uint32_t len;   /* tokens this state has seen, and a hash of them */
+    uint64_t history;
 } stub_slot_t;
+
+/* KV depends on everything before it: the history hash before the page's first and after its last token. */
+typedef struct {
+    uint64_t before;
+    uint64_t after;
+} stub_page_t;
+
+typedef struct {
+    char magic[8];
+    uint32_t n_kv_pages;
+    uint32_t slot_bytes;
+} stub_file_header_t;
 
 struct q4_hal {
     q4_hal_config_t cfg;
@@ -60,6 +74,7 @@ struct q4_hal {
     uint64_t decode_tokens_total;
     uint64_t dflash_drafts_total;
     uint64_t dflash_accepted_total;
+    stub_page_t *pages;
     stub_slot_t slots[STUB_MAX_SLOTS];
 };
 
@@ -73,6 +88,39 @@ static void write_err(char *err_buf, uint32_t err_cap, const char *msg) {
     }
     memcpy(err_buf, msg, len);
     err_buf[len] = '\0';
+}
+
+/* True when the slot has seen exactly pos tokens and the pages hold the KV of those same tokens. */
+static int holds_history(const q4_hal_t *hal, const stub_slot_t *slot, uint32_t pos, const uint32_t *kv_pages,
+                         uint32_t n_kv_pages) {
+    uint32_t used = (pos + Q4_KV_PAGE_TOKENS - 1u) / Q4_KV_PAGE_TOKENS;
+    uint64_t history = 0u;
+    if (slot->len != pos || n_kv_pages < used) {
+        return 0;
+    }
+    for (uint32_t i = 0u; i < used; ++i) {
+        if (kv_pages[i] >= hal->max_kv_pages || hal->pages[kv_pages[i]].before != history) {
+            return 0;
+        }
+        history = hal->pages[kv_pages[i]].after;
+    }
+    return history == slot->history;
+}
+
+static int feed_token(q4_hal_t *hal, stub_slot_t *slot, uint32_t token, const uint32_t *kv_pages,
+                      uint32_t n_kv_pages) {
+    uint32_t at = slot->len / Q4_KV_PAGE_TOKENS;
+    if (at >= n_kv_pages || kv_pages[at] >= hal->max_kv_pages) {
+        return 0;
+    }
+    stub_page_t *page = &hal->pages[kv_pages[at]];
+    if (slot->len % Q4_KV_PAGE_TOKENS == 0u) {
+        page->before = slot->history;
+    }
+    slot->history = (slot->history ^ (token + 1u)) * 0x100000001b3ULL + 1u;
+    slot->len += 1u;
+    page->after = slot->history;
+    return 1;
 }
 
 static void sleep_ms(uint32_t ms) {
@@ -252,6 +300,12 @@ q4_status_t q4_hal_create(const q4_hal_config_t *cfg, q4_hal_t **out, q4_model_i
     if (hal->max_state_slots > STUB_MAX_SLOTS) {
         hal->max_state_slots = STUB_MAX_SLOTS;
     }
+    hal->pages = (stub_page_t *)calloc(hal->max_kv_pages, sizeof(stub_page_t));
+    if (!hal->pages) {
+        free(hal);
+        write_err(err_buf, err_cap, "stub: oom");
+        return Q4_ERR_OOM;
+    }
     hal->weights_loaded = 1u;
     hal->fail_next_restore = cfg->metallib_path && strstr(cfg->metallib_path, "fail-next-restore") != NULL;
     hal->ane_ready = cfg->enable_ane ? 1u : 0u;
@@ -286,6 +340,9 @@ q4_status_t q4_hal_create(const q4_hal_config_t *cfg, q4_hal_t **out, q4_model_i
 }
 
 void q4_hal_destroy(q4_hal_t *hal) {
+    if (hal) {
+        free(hal->pages);
+    }
     free(hal);
 }
 
@@ -367,6 +424,64 @@ q4_status_t q4_hal_copy_slot(q4_hal_t *hal, uint32_t src_slot, uint32_t dst_slot
     return Q4_OK;
 }
 
+q4_status_t q4_hal_save_prefix_cache(q4_hal_t *hal, uint32_t slot_id, const uint32_t *kv_pages, uint32_t n_kv_pages,
+                                     const char *file_path, char *err_buf, uint32_t err_cap) {
+    if (!hal || !file_path || slot_id >= hal->max_state_slots) {
+        write_err(err_buf, err_cap, "stub: invalid save arguments");
+        return Q4_ERR_ARG;
+    }
+    FILE *f = fopen(file_path, "wb");
+    if (!f) {
+        write_err(err_buf, err_cap, "stub: cannot create the file");
+        return Q4_ERR_IO;
+    }
+    stub_file_header_t h = {{'S', 'T', 'U', 'B', 'K', 'V', '0', '1'}, n_kv_pages, sizeof(stub_slot_t)};
+    int ok = fwrite(&h, sizeof(h), 1u, f) == 1u;
+    for (uint32_t i = 0u; i < n_kv_pages && ok; ++i) {
+        ok = kv_pages[i] < hal->max_kv_pages && fwrite(&hal->pages[kv_pages[i]], sizeof(stub_page_t), 1u, f) == 1u;
+    }
+    ok = ok && fwrite(&hal->slots[slot_id], sizeof(stub_slot_t), 1u, f) == 1u;
+    ok = fclose(f) == 0 && ok;
+    if (!ok) {
+        (void)remove(file_path);
+        write_err(err_buf, err_cap, "stub: cannot write the file");
+        return Q4_ERR_IO;
+    }
+    return Q4_OK;
+}
+
+/* Like the Metal HAL, this writes nothing before the whole file has been read and checked. */
+q4_status_t q4_hal_load_prefix_cache(q4_hal_t *hal, uint32_t slot_id, const uint32_t *kv_pages, uint32_t n_kv_pages,
+                                     const char *file_path, char *err_buf, uint32_t err_cap) {
+    if (!hal || !file_path || slot_id >= hal->max_state_slots) {
+        write_err(err_buf, err_cap, "stub: invalid load arguments");
+        return Q4_ERR_ARG;
+    }
+    FILE *f = fopen(file_path, "rb");
+    stub_page_t *pages = (stub_page_t *)calloc(n_kv_pages + 1u, sizeof(stub_page_t));
+    stub_slot_t slot;
+    stub_file_header_t h;
+    int ok = f && pages && fread(&h, sizeof(h), 1u, f) == 1u && memcmp(h.magic, "STUBKV01", 8u) == 0 &&
+             h.n_kv_pages == n_kv_pages && h.slot_bytes == sizeof(slot) &&
+             fread(pages, sizeof(stub_page_t), n_kv_pages, f) == n_kv_pages && fread(&slot, sizeof(slot), 1u, f) == 1u;
+    for (uint32_t i = 0u; i < n_kv_pages && ok; ++i) {
+        ok = kv_pages[i] < hal->max_kv_pages;
+    }
+    if (ok) {
+        for (uint32_t i = 0u; i < n_kv_pages; ++i) {
+            hal->pages[kv_pages[i]] = pages[i];
+        }
+        hal->slots[slot_id] = slot;
+    } else {
+        write_err(err_buf, err_cap, "stub: the file does not match this prefix");
+    }
+    free(pages);
+    if (f) {
+        (void)fclose(f);
+    }
+    return ok ? Q4_OK : Q4_ERR_IO;
+}
+
 q4_status_t q4_hal_prefill(q4_hal_t *hal, const q4_prefill_req_t *req, q4_prefill_out_t *out,
                            char *err_buf, uint32_t err_cap) {
     if (!hal || !req || !out || req->slot_id >= hal->max_state_slots) {
@@ -398,6 +513,10 @@ q4_status_t q4_hal_prefill(q4_hal_t *hal, const q4_prefill_req_t *req, q4_prefil
         write_err(err_buf, err_cap, "stub: prefill at position 0 in a slot that was not reset");
         return Q4_ERR_STATE;
     }
+    if (!holds_history(hal, slot, req->start_pos, req->kv_pages, req->n_kv_pages)) {
+        write_err(err_buf, err_cap, "stub: prefill continues from other state or KV");
+        return Q4_ERR_STATE;
+    }
     slot->dirty = 1u;
     if (req->start_pos == 0u) {
         slot->has_tools = 0u;
@@ -415,8 +534,14 @@ q4_status_t q4_hal_prefill(q4_hal_t *hal, const q4_prefill_req_t *req, q4_prefil
     if (tokens_contain_ascii(req->tokens, req->n_tokens, "slow_stream")) {
         slot->slow_mode = 1u;
     }
-    if (req->checkpoint_offset > 0u && req->checkpoint_slot_id < hal->max_state_slots) {
-        hal->slots[req->checkpoint_slot_id] = *slot;
+    for (uint32_t i = 0u; i < req->n_tokens; ++i) {
+        if (!feed_token(hal, slot, req->tokens[i], req->kv_pages, req->n_kv_pages)) {
+            write_err(err_buf, err_cap, "stub: prefill past its KV pages");
+            return Q4_ERR_ARG;
+        }
+        if (req->checkpoint_offset == i + 1u && req->checkpoint_slot_id < hal->max_state_slots) {
+            hal->slots[req->checkpoint_slot_id] = *slot;
+        }
     }
     if (req->want_logits) {
         build_slot_script(slot, req);
@@ -463,6 +588,10 @@ q4_status_t q4_hal_decode_batch(q4_hal_t *hal, const q4_decode_lane_t *lanes, ui
             write_err(err_buf, err_cap, "stub: requested decode failure");
             return Q4_ERR_STATE;
         }
+        if (!holds_history(hal, slot, ln->pos, ln->kv_pages, ln->n_kv_pages)) {
+            write_err(err_buf, err_cap, "stub: decode continues from other state or KV");
+            return Q4_ERR_STATE;
+        }
         q4_decode_lane_out_t *lo = &out->lanes[i];
         lo->top_logit = 10.0f;
         uint32_t draft_len = ln->n_tokens - 1u;
@@ -488,6 +617,12 @@ q4_status_t q4_hal_decode_batch(q4_hal_t *hal, const q4_decode_lane_t *lanes, ui
             }
         }
         lo->accepted_count = accepted;
+        for (uint32_t t = 0u; t <= accepted && t < ln->n_tokens; ++t) {
+            if (!feed_token(hal, slot, ln->tokens[t], ln->kv_pages, ln->n_kv_pages)) {
+                write_err(err_buf, err_cap, "stub: decode past its KV pages");
+                return Q4_ERR_ARG;
+            }
+        }
         hal->decode_tokens_total += lo->emitted_count;
     }
     if (need_delay) {

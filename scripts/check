@@ -38,6 +38,7 @@ if [[ $(uname) == Darwin ]]; then
   step gpu-top64 make -C hal test-topk
   step gpu-residency make -C hal test-residency
   step gpu-decode make -C hal test-decode
+  step gpu-inkling make -C hal test-inkling
 fi
 if ((model)); then
   dir=${MODEL_DIR:-$HOME/.cache/nanocode/offline/models/spellbreaker-v2-qwen4-35b-a3b-iq4-xs}
@@ -46,6 +47,7 @@ if ((model)); then
   step server cargo build --release -p engine-server
   step model-isolation-and-speed python3 hal/tests/model_gate.py "${args[@]}"
   step model-expert-memory python3 hal/tests/expert_memory_gate.py "${args[@]}"
+  step model-prefix-cache python3 hal/tests/prefix_cache_gate.py "${args[@]}"
   step model-idle python3 hal/tests/idle_gate.py "${args[@]}" --release 60
 fi
 echo "all checks passed"

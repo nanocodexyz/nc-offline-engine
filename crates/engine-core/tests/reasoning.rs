@@ -26,6 +26,7 @@ fn thinking(max_tokens: u32, budget: u32) -> SubmitRequest {
         reasoning: Some(ReasoningLimit {
             open_token: OPEN,
             close_token: CLOSE,
+            starts_open: true,
             max_tokens: budget,
             wrap_up: WRAP_UP.to_vec(),
         }),
@@ -174,4 +175,28 @@ fn no_wrap_up_when_the_reply_would_not_fit_after_it() {
     let got = play(&mut sched, thinking(503, 500), 1, unique);
     assert_eq!(got.causes, []);
     assert_eq!(got.finish, Some((FinishReason::Length, 503)));
+}
+
+#[test]
+fn closed_start_waits_for_model_open_then_injects_block_end() {
+    let mut sched = scheduler(config(2, 6, 512));
+    let req = SubmitRequest {
+        reasoning: Some(ReasoningLimit {
+            starts_open: false,
+            open_token: OPEN,
+            close_token: CLOSE,
+            max_tokens: 2,
+            wrap_up: vec![CLOSE],
+        }),
+        ..submit(tokens(1, 100), 50, Vec::new())
+    };
+    let got = play(
+        &mut sched,
+        req,
+        1,
+        |i| if i == 8 { OPEN } else { unique(i) },
+    );
+    assert_eq!(got.causes, [ReasoningStop::Budget]);
+    assert_eq!(got.out[8..13], [OPEN, unique(9), unique(10), CLOSE, REPLY]);
+    assert_eq!(got.finish, Some((FinishReason::Length, 50)));
 }

@@ -3,8 +3,11 @@
 
 pub mod chat_template;
 pub mod error;
+pub mod format;
 pub mod gguf_vocab;
+mod inkling;
 pub mod openai;
+pub mod replies;
 pub mod responses_stream;
 pub mod stop;
 pub mod stream_parser;

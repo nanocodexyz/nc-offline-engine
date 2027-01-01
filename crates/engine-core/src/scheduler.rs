@@ -7,8 +7,8 @@ use crate::reasoning::{ReasoningGuard, ReasoningLimit, ReasoningStop};
 use crate::speculator::{DEFAULT_SUFFIX_CAPACITY, DraftStrategy, SpecController, SuffixCache};
 use crate::types::{
     CoreError, EngineConfig, FNV1A_OFFSET_BASIS, FinishReason, KV_PAGE_TOKENS, LaneId,
-    MAX_BATCH_LANES, MAX_PLD_DRAFT_TOKENS, MAX_QUEUE_DEPTH, PageId, RequestId, RequestPhase,
-    SamplingParams, SlotId, WeightPhase, fnv1a_u32_slice,
+    MAX_BATCH_LANES, MAX_PLD_DRAFT_TOKENS, MAX_QUEUE_DEPTH, MAX_SPEC_TOKENS, PageId, RequestId,
+    RequestPhase, SamplingParams, SlotId, WeightPhase, fnv1a_u32_slice,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -22,6 +22,12 @@ const MIN_SPLIT_PREFILL_TOKENS: u32 = KV_PAGE_TOKENS * 2;
 const QUEUE_SHORT_SUFFIX_SCAN_LIMIT: usize = 8;
 /// How many later requests may take a waiting request's turn, in the queue or while prefilling.
 pub const MAX_REQUEST_BYPASS: u32 = 8;
+/// KV pages kept within reach for each running lane: one full draft and the token after it.
+const LANE_HEADROOM_PAGES: u32 = MAX_SPEC_TOKENS / KV_PAGE_TOKENS + 1;
+/// How many ended requests are remembered, so their cached state can be saved before it is evicted.
+const MAX_PARKED: usize = 16;
+/// A parked prefix is superseded by a later one that holds all but this many of its last pages.
+const PARKED_TAIL_PAGES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSsdSave {
@@ -29,6 +35,14 @@ pub struct PendingSsdSave {
     pub slot_id: SlotId,
     pub kv_pages: Vec<PageId>,
     pub token_len: u32,
+}
+
+/// Cached state about to be evicted: the checkpoint after `tokens` and the KV pages that hold them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spill {
+    pub tokens: Vec<u32>,
+    pub slot_id: SlotId,
+    pub kv_pages: Vec<PageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -213,6 +227,15 @@ struct QueueDemand {
     pages: BTreeSet<PageId>,
 }
 
+/// A request that left its lane. Its pages stay cached until something else needs the room.
+#[derive(Debug, Clone)]
+struct Parked {
+    tokens: Vec<u32>,
+    pages: Vec<PageId>,
+    /// Lengths of `tokens` still to offer for saving, the next one last.
+    unsaved: Vec<usize>,
+}
+
 /// Who may lose cached state to an allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Eviction {
@@ -279,6 +302,11 @@ pub struct Scheduler {
     admitting_checkpoint: Option<SlotId>,
     queue_demand: Option<QueueDemand>,
     pending_ssd_save: Option<PendingSsdSave>,
+    /// Least recently used first.
+    parked: VecDeque<Parked>,
+    /// The largest shortfall already known to need no spill. Anything that changes who would be
+    /// evicted resets it.
+    spill_checked: u32,
     weight_phase: WeightPhase,
     last_active_ms: u64,
     next_request_id: u64,
@@ -333,6 +361,8 @@ impl Scheduler {
             admitting_checkpoint: None,
             queue_demand: None,
             pending_ssd_save: None,
+            parked: VecDeque::new(),
+            spill_checked: 0,
             weight_phase: WeightPhase::Loaded,
             last_active_ms: now_ms,
             next_request_id: 1,
@@ -392,6 +422,7 @@ impl Scheduler {
             reasoning,
         });
         self.queue_demand = None;
+        self.spill_checked = 0;
         self.admission_recheck = true;
         let _ = self.phases.insert(id, RequestPhase::Queued);
         self.total_submitted = self.total_submitted.saturating_add(1);
@@ -503,6 +534,163 @@ impl Scheduler {
         taken
     }
 
+    /// The queued request that the next call of `next_action` admits, and its prompt. Loading its
+    /// prefix from disk now takes only pages the request is about to take anyway.
+    pub fn next_admission(&self) -> Option<(RequestId, &[u32])> {
+        if self.weight_phase != WeightPhase::Loaded
+            || self.prefill_in_flight.is_some()
+            || self.decode_in_flight
+            || !self.pending_copies.is_empty()
+            || self.queue.is_empty()
+            || !self.lanes.iter().any(Option::is_none)
+            || (!self.admission_recheck && self.active_lane_count() > 0)
+        {
+            return None;
+        }
+        let queued = self.queue.get(self.select_queued_index()?)?;
+        Some((queued.id, &queued.req.prompt_tokens))
+    }
+
+    /// Cached state of an ended request that the next allocations will evict, for the caller to save
+    /// first: the newest from its prompt, then the newest of all, which can be the same. Each is
+    /// returned once. Call until it returns nothing, then `next_action`.
+    pub fn next_spill(&mut self) -> Option<Spill> {
+        if self.parked.is_empty()
+            || self.weight_phase != WeightPhase::Loaded
+            || self.prefill_in_flight.is_some()
+            || self.decode_in_flight
+            || !self.pending_copies.is_empty()
+        {
+            return None;
+        }
+        let (shortfall, admitting) = self.kv_shortfall();
+        if shortfall <= self.spill_checked {
+            return None;
+        }
+        self.queue_demand = None;
+        self.refresh_queue_demand();
+        let demand = self.queue_demand.take().unwrap_or_default();
+        self.forget_evicted_pages();
+        // A page several of them share is evicted after the pages that follow it, so it is no help.
+        let mut owners: BTreeMap<PageId, u32> = BTreeMap::new();
+        for page in self.parked.iter().flat_map(|parked| &parked.pages) {
+            *owners.entry(*page).or_default() += 1;
+        }
+        for page in admitting {
+            *owners.entry(page).or_default() += 2;
+        }
+        let mut covered = 0_u32;
+        // The order eviction follows: what queued requests wait for goes last.
+        for demanded in [false, true] {
+            for idx in 0..self.parked.len() {
+                let evictable = self.evictable_pages(&self.parked[idx], |page| {
+                    owners.get(&page) == Some(&1) && demand.pages.contains(&page) == demanded
+                });
+                if evictable == 0 {
+                    continue;
+                }
+                while let Some(len) = self.parked[idx].unsaved.pop() {
+                    if let Some(spill) = self.build_spill(&self.parked[idx].tokens[..len]) {
+                        return Some(spill);
+                    }
+                }
+                covered = covered.saturating_add(evictable);
+                if covered >= shortfall {
+                    self.spill_checked = shortfall;
+                    return None;
+                }
+            }
+        }
+        self.spill_checked = shortfall;
+        None
+    }
+
+    fn build_spill(&self, tokens: &[u32]) -> Option<Spill> {
+        let best = self.find_best_prefix(tokens)?;
+        let len = usize::try_from(best.tokens).ok()?;
+        (best.tokens >= MIN_SSD_PREFIX_TOKENS).then(|| Spill {
+            tokens: tokens[..len].to_vec(),
+            slot_id: best.slot,
+            kv_pages: best.pages,
+        })
+    }
+
+    /// Cached prefixes lose their last pages first, and those pages then hold other tokens.
+    fn forget_evicted_pages(&mut self) {
+        let page_tokens = usize::try_from(KV_PAGE_TOKENS).unwrap_or(32);
+        for parked in &mut self.parked {
+            let blocks = parked.tokens.chunks_exact(page_tokens);
+            let still_held = parked.pages.iter().zip(blocks).take_while(|(page, block)| {
+                let held = self.kv_pool.page_tokens(**page);
+                held.is_some_and(|held| held.as_slice() == *block)
+            });
+            let count = still_held.count();
+            parked.pages.truncate(count);
+        }
+    }
+
+    /// Cached pages of a parked request that no lane uses, among those `counts` accepts.
+    fn evictable_pages(&self, parked: &Parked, counts: impl Fn(PageId) -> bool) -> u32 {
+        let evictable = parked
+            .pages
+            .iter()
+            .filter(|page| self.kv_pool.is_unreferenced(**page) && counts(**page));
+        u32::try_from(evictable.count()).unwrap_or(u32::MAX)
+    }
+
+    /// Pages that running lanes and the next admission need beyond the free ones, and the cached
+    /// pages that admission will use.
+    fn kv_shortfall(&self) -> (u32, Vec<PageId>) {
+        let full_pages = |prompt: &[u32]| {
+            let len = u32::try_from(prompt.len()).unwrap_or(u32::MAX);
+            self.config.pages_for_tokens(len.saturating_add(1))
+        };
+        let mut needed = 0_u32;
+        for lane in self.lanes.iter().flatten() {
+            let held = u32::try_from(lane.kv_pages.len()).unwrap_or(u32::MAX);
+            if matches!(lane.phase, RequestPhase::Prefilling { .. }) {
+                needed =
+                    needed.saturating_add(full_pages(&lane.prompt_tokens).saturating_sub(held));
+            }
+            needed = needed.saturating_add(LANE_HEADROOM_PAGES);
+        }
+        let mut admitting = Vec::new();
+        if let Some((_, prompt)) = self.next_admission() {
+            admitting = self.kv_pool.match_prefix(prompt).page_ids;
+            let cached = u32::try_from(admitting.len()).unwrap_or(u32::MAX);
+            needed = needed
+                .saturating_add(full_pages(prompt).saturating_sub(cached))
+                .saturating_add(LANE_HEADROOM_PAGES);
+        }
+        let budget_pages = self.governor.available_bytes() / self.config.kv_page_bytes;
+        let free = self
+            .kv_pool
+            .free_pages()
+            .min(u32::try_from(budget_pages).unwrap_or(u32::MAX));
+        (needed.saturating_sub(free), admitting)
+    }
+
+    /// Remembers the tokens of a request whose lane was just released. A client may leave the
+    /// reasoning out of the reply it sends back, and then only state from the prompt is of use.
+    fn park(&mut self, tokens: &[u32], prompt_len: usize) {
+        self.spill_checked = 0;
+        let pages = self.kv_pool.match_prefix(tokens).page_ids;
+        let shared = |old: &[PageId]| old.iter().zip(&pages).take_while(|(a, b)| a == b).count();
+        self.parked
+            .retain(|old| shared(&old.pages) + PARKED_TAIL_PAGES < old.pages.len());
+        if u32::try_from(pages.len()).unwrap_or(u32::MAX) < MIN_SSD_PREFIX_TOKENS / KV_PAGE_TOKENS {
+            return;
+        }
+        if self.parked.len() == MAX_PARKED {
+            let _ = self.parked.pop_front();
+        }
+        self.parked.push_back(Parked {
+            tokens: tokens.to_vec(),
+            pages,
+            unsaved: vec![tokens.len(), tokens.len().min(prompt_len + 1)],
+        });
+    }
+
     pub fn prepare_ssd_prefix_hydrate(
         &mut self,
         prefix_tokens: &[u32],
@@ -531,7 +719,7 @@ impl Scheduler {
             return None;
         }
         let slot_id = self
-            .alloc_state_slot_governed(now_ms, Eviction::SpareQueued)
+            .alloc_state_slot_governed(now_ms, Eviction::AllowQueued)
             .ok()?;
         let n_pages_u = usize::try_from(n_pages).ok()?;
         let mut kv_pages = Vec::with_capacity(n_pages_u);
@@ -544,7 +732,7 @@ impl Scheduler {
             kv_pages.push(page_id);
         }
         for _ in reuse_count..n_pages_u {
-            let Ok(page_id) = self.alloc_kv_page_governed(now_ms, Eviction::SpareQueued) else {
+            let Ok(page_id) = self.alloc_kv_page_governed(now_ms, Eviction::AllowQueued) else {
                 self.rollback_ssd_hydrate(slot_id, &kv_pages, now_ms);
                 return None;
             };
@@ -1074,6 +1262,7 @@ impl Scheduler {
         let (matched_pages, matched_tokens) = (claimed.pages, claimed.tokens);
         let _ = self.queue.remove(queue_idx);
         self.queue_demand = None;
+        self.spill_checked = 0;
         let Ok(lane_id_raw) = u32::try_from(lane_idx) else {
             let _ = self.free_state_slot_governed(slot_id, now_ms);
             return false;
@@ -1739,19 +1928,7 @@ impl Scheduler {
                 let durable = lane.prefix_hints.contains(&cp_pos);
                 lane.prefill_cp_key = (!durable).then_some((cp_hash, cp_pos));
             }
-            if cp_pos >= MIN_SSD_PREFIX_TOKENS
-                && let Some(lane) = self.lanes[lane_idx].as_ref()
-            {
-                let n_pages = usize::try_from(cp_pos / KV_PAGE_TOKENS).unwrap_or(0);
-                if lane.kv_pages.len() >= n_pages {
-                    self.pending_ssd_save = Some(PendingSsdSave {
-                        prefix_hash: cp_hash,
-                        slot_id: cp_slot,
-                        kv_pages: lane.kv_pages[..n_pages].to_vec(),
-                        token_len: cp_pos,
-                    });
-                }
-            }
+            self.queue_ssd_save(lane_idx, cp_hash, cp_slot, cp_pos);
         }
         if new_cursor < prompt_len {
             self.maybe_save_prefix_checkpoint(lane_idx, slot_id, new_cursor, now_ms);
@@ -1892,6 +2069,8 @@ impl Scheduler {
             if let Some(lane_mut) = self.lanes[lane_idx].as_mut() {
                 lane_mut.last_prefix_check_epoch = self.checkpoint_epoch;
             }
+            // The state can outlive its pages, and the disk may have neither.
+            self.queue_ssd_save(lane_idx, prefix_hash, src_slot, cursor);
             return;
         }
         // Every chunk boundary is a checkpoint. In a full bank a long prompt recycles its own
@@ -1921,23 +2100,32 @@ impl Scheduler {
             lane.prefill_cp_key = (!durable).then_some((prefix_hash, cursor));
             lane.last_prefix_check_epoch = self.checkpoint_epoch;
         }
-        if cursor >= MIN_SSD_PREFIX_TOKENS
-            && let Some(lane) = self.lanes[lane_idx].as_ref()
-        {
-            let n_pages = usize::try_from(cursor / KV_PAGE_TOKENS).unwrap_or(0);
-            if lane.kv_pages.len() >= n_pages {
-                self.pending_ssd_save = Some(PendingSsdSave {
-                    prefix_hash,
-                    slot_id: src_slot,
-                    kv_pages: lane.kv_pages[..n_pages].to_vec(),
-                    token_len: cursor,
-                });
-            }
-        }
+        self.queue_ssd_save(lane_idx, prefix_hash, src_slot, cursor);
         assert_eq!(
             self.gdn_bank.find_checkpoint(prefix_hash, cursor),
             Some(cp_slot)
         );
+    }
+
+    fn queue_ssd_save(
+        &mut self,
+        lane_idx: usize,
+        prefix_hash: u64,
+        slot_id: SlotId,
+        token_len: u32,
+    ) {
+        let n_pages = usize::try_from(token_len / KV_PAGE_TOKENS).unwrap_or(0);
+        if token_len >= MIN_SSD_PREFIX_TOKENS
+            && let Some(lane) = self.lanes[lane_idx].as_ref()
+            && let Some(kv_pages) = lane.kv_pages.get(..n_pages)
+        {
+            self.pending_ssd_save = Some(PendingSsdSave {
+                prefix_hash,
+                slot_id,
+                kv_pages: kv_pages.to_vec(),
+                token_len,
+            });
+        }
     }
 
     fn state_slot_needs_eviction(&self) -> bool {
@@ -2215,6 +2403,8 @@ impl Scheduler {
             self.release_kv_page_governed(*page_id, now_ms)?;
         }
         self.free_state_slot_governed(lane.slot_id, now_ms)?;
+        let resumed_after = usize::try_from(lane.resumed_after.unwrap_or(0)).unwrap_or(0);
+        self.park(&lane.history, lane.prompt_tokens.len() - resumed_after);
         self.admission_recheck = true;
         self.speculator.remove_lane(lane.request_id);
         assert!(self.speculator.lane_state(lane.request_id).is_none());
@@ -2345,6 +2535,7 @@ impl Scheduler {
         if evicted == 0 {
             return Ok(false);
         }
+        self.spill_checked = 0;
         self.governor.release_kv(self.config.kv_page_bytes)?;
         Ok(true)
     }

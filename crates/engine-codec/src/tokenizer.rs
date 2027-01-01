@@ -2,8 +2,12 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use crate::error::CodecError;
+use crate::format::ChatFormat;
 use crate::gguf_vocab::{GgufVocab, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
 
 const GPT2_REVERSE_LEN: usize = 324;
@@ -56,6 +60,8 @@ pub struct Tokenizer {
     token_bytes: Vec<Vec<u8>>,
     byte_to_token: [u32; BYTE_COUNT],
     merges: MergeTable,
+    inkling_pieces: Option<HashMap<Vec<u8>, u32>>,
+    format: ChatFormat,
     special_tokens: Vec<(String, u32)>,
     special_first_byte: [bool; BYTE_COUNT],
     eos_token_id: u32,
@@ -89,7 +95,20 @@ impl Tokenizer {
         let (special_tokens, special_first_byte) =
             build_special_index(&vocab.tokens, &vocab.token_types)?;
 
+        let format = ChatFormat::from_architecture(vocab.architecture.as_deref());
+        let inkling_pieces = (format == ChatFormat::Inkling).then(|| {
+            token_bytes
+                .iter()
+                .zip(&vocab.token_types)
+                .zip(0_u32..)
+                .filter(|((_, kind), _)| **kind == TOKEN_TYPE_NORMAL)
+                .map(|((bytes, _), id)| (bytes.clone(), id))
+                .collect()
+        });
+
         let tok = Self {
+            format,
+            inkling_pieces,
             tokens: vocab.tokens,
             token_types: vocab.token_types,
             token_bytes,
@@ -102,6 +121,10 @@ impl Tokenizer {
         };
         assert_eq!(tok.tokens.len(), tok.token_bytes.len());
         Ok(tok)
+    }
+
+    pub fn format(&self) -> ChatFormat {
+        self.format
     }
 
     pub fn vocab_size(&self) -> u32 {
@@ -271,7 +294,12 @@ impl Tokenizer {
         let mut pos: usize = 0;
         let mut ids = Vec::new();
         while pos < text.len() {
-            let step = next_pretoken_len(&text[pos..]);
+            let rest = &text[pos..];
+            let step = if self.inkling_pieces.is_some() {
+                inkling_pretoken_len(rest)
+            } else {
+                next_pretoken_len(rest)
+            };
             assert!(step > 0);
             let piece = &text[pos..pos + step];
             self.encode_piece(piece, &mut ids, out);
@@ -286,6 +314,14 @@ impl Tokenizer {
         if bytes.len() == 1 {
             out.push(self.byte_to_token[usize::from(bytes[0])]);
             assert_eq!(bytes.len(), 1);
+            return;
+        }
+
+        // Inkling's o200k-style vocabulary takes an exact normal-token match before BPE.
+        if let Some(words) = &self.inkling_pieces
+            && let Some(&id) = words.get(bytes)
+        {
+            out.push(id);
             return;
         }
 
@@ -645,6 +681,36 @@ pub fn split_pretokens(text: &str) -> Vec<&str> {
     }
     assert_eq!(pos, text.len());
     pieces
+}
+
+// Ordered alternatives from llama.cpp's GPT4O pretokenizer. The last whitespace
+// alternative's negative lookahead is handled in Rust (the regex crate has no lookaround).
+static INKLING_PRETOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    let pattern = concat!(
+        r"\A(?:",
+        r"(?:[^\r\n\pL\pN]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\pM]*[\p{Ll}\p{Lm}\p{Lo}\pM]+",
+        r"|[^\r\n\pL\pN]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\pM]+[\p{Ll}\p{Lm}\p{Lo}\pM]*)",
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+        r"|\pN{1,3}| ?[^\s\pL\pN]+[\r\n/]*|\s*[\r\n]+|(?P<spaces>\s+))",
+    );
+    match Regex::new(pattern) {
+        Ok(regex) => regex,
+        Err(err) => unreachable!("invalid Inkling pretokenizer: {err}"),
+    }
+});
+
+fn inkling_pretoken_len(rest: &str) -> usize {
+    let Some(captures) = INKLING_PRETOKEN.captures(rest) else {
+        return rest.chars().next().map_or(0, char::len_utf8);
+    };
+    let end = captures.get(0).map_or(0, |m| m.end());
+    if end < rest.len() && captures.name("spaces").is_some() {
+        let prev = rest[..end].char_indices().next_back().map_or(0, |(i, _)| i);
+        if prev != 0 {
+            return prev;
+        }
+    }
+    end
 }
 
 fn next_pretoken_len(rest: &str) -> usize {

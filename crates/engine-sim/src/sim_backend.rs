@@ -1,4 +1,5 @@
-use crate::device::Device;
+use crate::device::{Device, extend_chains};
+use crate::disk::Disk;
 use crate::invariants::{
     InvariantViolation, OracleState, RequestOracle, check_decode_plan,
     check_end_of_seed_invariants, check_prefill_plan, check_tick_invariants,
@@ -8,15 +9,16 @@ use crate::progress::Progress;
 use crate::rng::{SimRng, VirtualClock};
 use engine_core::CanaryFlags;
 use engine_core::ane_policy::{AnePolicyConfig, CircuitState};
+use engine_core::disk_index::MIN_SPILL_TOKENS;
 use engine_core::reasoning::ReasoningLimit;
 use engine_core::scheduler::{
-    DecodeBatchPlan, DecodeBatchResult, DecodeLanePlan, DecodeLaneResult, HalOp,
-    MIN_SSD_PREFIX_TOKENS, PrefillPlan, PrefillResult, Scheduler, SchedulerAction, SubmitRequest,
+    DecodeBatchPlan, DecodeBatchResult, DecodeLanePlan, DecodeLaneResult, HalOp, PrefillPlan,
+    PrefillResult, Scheduler, SchedulerAction, SubmitRequest,
 };
 use engine_core::speculator::DraftStrategy;
 use engine_core::types::{
-    CoreError, EngineConfig, FNV1A_OFFSET_BASIS, FinishReason, KV_PAGE_TOKENS, MAX_DRAFT_TOKENS,
-    RequestId, SamplingParams, WeightPhase, fnv1a_u32_slice,
+    CoreError, EngineConfig, FinishReason, KV_PAGE_TOKENS, MAX_DRAFT_TOKENS, RequestId,
+    SamplingParams, WeightPhase,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -42,6 +44,7 @@ struct SeedScenario {
     ane_config: AnePolicyConfig,
     dflash_enabled: bool,
     ssd_enabled: bool,
+    disk_bytes: u64,
     arrivals: Vec<PlannedArrival>,
     /// Client disconnects while a HAL call runs, and between any two scheduler actions.
     abort_bps: u32,
@@ -61,6 +64,7 @@ pub(crate) struct Coverage {
     aborted: u64,
     preempted: u64,
     ssd_hydrated: u64,
+    spilled: u64,
     hal_failures: u64,
     weight_op_failures: u64,
     prefix_promises_kept: u64,
@@ -71,12 +75,13 @@ pub(crate) struct Coverage {
 }
 
 impl Coverage {
-    fn fields(&self) -> [(&'static str, u64); 11] {
+    fn fields(&self) -> [(&'static str, u64); 12] {
         [
             ("completed", self.completed),
             ("aborted", self.aborted),
             ("preempted", self.preempted),
             ("ssd_hydrated", self.ssd_hydrated),
+            ("spilled", self.spilled),
             ("hal_failures", self.hal_failures),
             ("weight_op_failures", self.weight_op_failures),
             ("prefix_promises_kept", self.prefix_promises_kept),
@@ -92,6 +97,7 @@ impl Coverage {
         self.aborted += other.aborted;
         self.preempted += other.preempted;
         self.ssd_hydrated += other.ssd_hydrated;
+        self.spilled += other.spilled;
         self.hal_failures += other.hal_failures;
         self.weight_op_failures += other.weight_op_failures;
         self.prefix_promises_kept += other.prefix_promises_kept;
@@ -115,8 +121,7 @@ struct Sim<'a> {
     scenario: &'a SeedScenario,
     sched: Scheduler,
     device: Device,
-    /// Prefix caches on disk, keyed like the server's index: (tokens, hash).
-    ssd: BTreeMap<(usize, u64), Vec<u32>>,
+    disk: Option<Disk>,
     oracles: BTreeMap<RequestId, RequestOracle>,
     next_arrival: usize,
     ane_calls: u32,
@@ -146,7 +151,13 @@ pub(crate) fn run_seed(seed: u64, canary: CanaryFlags) -> Result<Coverage, Invar
             scenario.config.max_state_slots,
             scenario.config.max_kv_pages,
         ),
-        ssd: BTreeMap::new(),
+        disk: scenario.ssd_enabled.then(|| {
+            Disk::new(
+                scenario.disk_bytes,
+                scenario.config.kv_page_bytes,
+                scenario.config.state_slot_bytes,
+            )
+        }),
         oracles: BTreeMap::new(),
         next_arrival: 0,
         ane_calls: 0,
@@ -183,6 +194,7 @@ impl Sim<'_> {
         while self.clock.tick() < MAX_TICKS_PER_SEED {
             self.submit_due_arrivals()?;
             self.maybe_abort(self.scenario.tick_abort_bps)?;
+            self.use_disk()?;
             self.check_tick()?;
             let prev_ane_state = self.sched.snapshot_invariants().ane_stats.state;
             let action = self.sched.next_action(self.clock.now_ms());
@@ -574,7 +586,15 @@ impl Sim<'_> {
             if planned.arrive_ms > self.clock.now_ms() {
                 break;
             }
-            self.hydrate_from_ssd(&planned.req.prompt_tokens)?;
+            // A prefix may also be loaded as soon as its request arrives, with slot copies pending.
+            if self.rng.chance_bps(3_000)
+                && let Some(disk) = self.disk.as_mut()
+            {
+                let (prompt, now) = (&planned.req.prompt_tokens, self.clock.now_ms());
+                let loaded = disk.load(&mut self.device, &mut self.sched, prompt, now, || false);
+                self.coverage.ssd_hydrated += u64::from(!loaded.is_empty());
+                self.check_tick()?;
+            }
             let cached = self
                 .sched
                 .find_ram_prefix_match_len(&planned.req.prompt_tokens);
@@ -595,50 +615,36 @@ impl Sim<'_> {
         Ok(())
     }
 
-    /// Mirrors the server: on a RAM miss, load the longest prefix on disk before submitting.
-    fn hydrate_from_ssd(&mut self, prompt: &[u32]) -> Result<(), InvariantViolation> {
-        let page = usize::try_from(KV_PAGE_TOKENS).unwrap_or(32);
-        if !self.scenario.ssd_enabled
-            || self.sched.find_ram_prefix_match_len(prompt) >= MIN_SSD_PREFIX_TOKENS
-        {
-            return Ok(());
-        }
-        let mut hash = FNV1A_OFFSET_BASIS;
-        let mut longest = None;
-        for (block, chunk) in prompt[..prompt.len() - 1].chunks_exact(page).enumerate() {
-            hash = fnv1a_u32_slice(hash, chunk);
-            let len = (block + 1) * page;
-            if self.ssd.contains_key(&(len, hash)) {
-                longest = Some(len);
-            }
-        }
-        let Some(len) = longest else {
+    /// Mirrors the server: before each action, save what it would evict and load what it can use.
+    fn use_disk(&mut self) -> Result<(), InvariantViolation> {
+        let Some(mut disk) = self.disk.take() else {
             return Ok(());
         };
-        let prefix = &prompt[..len];
-        let now = self.clock.now_ms();
-        let Some((slot, pages)) = self.sched.prepare_ssd_prefix_hydrate(prefix, now) else {
-            return Ok(());
-        };
-        if self.rng.chance_bps(1_000) {
-            // The HAL validates the file before writing, so a bad one leaves memory untouched.
-            self.sched.abort_ssd_prefix_hydrate(slot, &pages);
-        } else {
-            self.device.load(slot, &pages, prefix);
-            self.sched
-                .commit_ssd_prefix_hydrate(prefix, slot, &pages, now);
-            self.coverage.ssd_hydrated += 1;
-        }
-        self.check_tick()
+        let saved = disk.save_spills(&mut self.device, &mut self.sched, |device, spill| {
+            let mut chains = Vec::new();
+            extend_chains(&mut chains, &spill.tokens);
+            let len = spill.tokens.len();
+            device.check(spill.slot_id, &spill.kv_pages, &spill.tokens, &chains, len)
+        });
+        let saved = saved.map_err(|detail| self.fail("spill_wrong_state", detail))?;
+        self.coverage.spilled += u64::try_from(saved.len()).unwrap_or(0);
+        self.check_tick()?;
+        let (rng, now) = (&mut self.rng, self.clock.now_ms());
+        let loaded = disk.load_next(&mut self.device, &mut self.sched, now, || {
+            rng.chance_bps(1_000)
+        });
+        self.coverage.ssd_hydrated += u64::from(!loaded.is_empty());
+        self.disk = Some(disk);
+        Ok(())
     }
 
     fn persist_ssd_checkpoint(&mut self) -> Result<(), InvariantViolation> {
         let Some(save) = self.sched.take_pending_ssd_save() else {
             return Ok(());
         };
-        if !self.scenario.ssd_enabled {
+        let Some(mut disk) = self.disk.take() else {
             return Ok(());
-        }
+        };
         let len = usize::try_from(save.token_len).unwrap_or(usize::MAX);
         let owner = self.oracles.values().find(|oracle| {
             oracle.state == OracleState::Pending
@@ -657,7 +663,15 @@ impl Sim<'_> {
         );
         let tokens = oracle.sequence[..len].to_vec();
         check_res.map_err(|detail| self.fail("ssd_save_wrong_state", detail))?;
-        let _ = self.ssd.insert((len, save.prefix_hash), tokens);
+        let min_new = MIN_SPILL_TOKENS.min(save.token_len);
+        let _ = disk.store(
+            &mut self.device,
+            &tokens,
+            save.slot_id,
+            &save.kv_pages,
+            min_new,
+        );
+        self.disk = Some(disk);
         Ok(())
     }
 
@@ -826,6 +840,8 @@ fn build_scenario(seed: u64, canary: CanaryFlags, rng: &mut SimRng) -> SeedScena
         ane_config,
         dflash_enabled,
         ssd_enabled: rng.chance_bps(5_000),
+        // Often too small for every prefix of the seed.
+        disk_bytes: u64::from(budget_kv_pages) * kv_page_bytes * (1 + seed / 4 % 4),
         arrivals,
         abort_bps,
         tick_abort_bps: rng.range_u32(0, 60),
@@ -1103,6 +1119,7 @@ fn cut_reasoning(
     Some(ReasoningLimit {
         open_token: REASONING_CLOSE - 1,
         close_token: REASONING_CLOSE,
+        starts_open: true,
         max_tokens: at,
         wrap_up,
     })

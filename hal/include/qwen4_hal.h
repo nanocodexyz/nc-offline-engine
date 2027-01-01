@@ -35,6 +35,8 @@ typedef struct {
     uint32_t enable_fp16_ane;
     uint64_t metal_budget_bytes;
     uint64_t expert_memory_bytes; // most memory for MoE experts, the rest stay on the SSD; 0 loads all of them
+    uint32_t loop_count; // looped models only: passes over the core layers, 1 to 6. 0 takes the count in the GGUF.
+    uint32_t reserved;
 } q4_hal_config_t;
 
 typedef struct {

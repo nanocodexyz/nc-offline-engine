@@ -6,6 +6,8 @@ mod handlers;
 #[forbid(unsafe_code)]
 mod http;
 #[forbid(unsafe_code)]
+mod prefix_cache;
+#[forbid(unsafe_code)]
 mod worker;
 
 use std::collections::VecDeque;
