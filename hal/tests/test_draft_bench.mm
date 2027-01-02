@@ -9,7 +9,8 @@
 //                                                                              greedy reply of n tokens (binary)
 //   test_draft_bench <model dir> <metallib> <out dir> report <ids file>...     all that the choice of rows needs, for
 //                                                                              examples/draft_replay --table
-// The ids file holds the prompt's token ids as text. TMAX limits the prompt, REPLY sets the length of the reply (420).
+// The ids file holds the prompt's token ids as text. TMAX limits the prompt, REPLY sets the length of the reply (420), and
+// EXPERT_MEMORY_GB the experts kept in memory, for a Mac that cannot hold all.
 #include "qwen4_hal.h"
 #include "sampling.hpp"
 
@@ -63,6 +64,7 @@ struct Bench {
         cfg.max_state_slots = 8;
         cfg.enable_dflash = 1;
         cfg.metal_budget_bytes = (std::getenv("Q4_REPEAT_LAYERS") ? 5ULL : 22ULL) << 30;
+        if (const char *gb = std::getenv("EXPERT_MEMORY_GB")) cfg.expert_memory_bytes = uint64_t(std::atof(gb) * (1ULL << 30));
         check(q4_hal_create(&cfg, &hal, &info, err, sizeof(err)), "create");
         q4_residency_t res{};
         check(q4_hal_acquire_residency(hal, &res, err, sizeof(err)), "residency");
