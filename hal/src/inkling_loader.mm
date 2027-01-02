@@ -314,15 +314,31 @@ bool InkStore::open(const std::string &path, std::string &err) {
         lo[e.t.buf] = std::min(lo[e.t.buf], e.t.file_off);
         hi[e.t.buf] = std::max(hi[e.t.buf], e.t.file_off + e.t.bytes);
     }
-    buf_off_.clear();
-    buf_len_.clear();
     for (uint32_t b = 0; b <= INK_LAYERS; ++b) {
         if (hi[b] == 0) {
             err = "no tensors for layer " + std::to_string(int(b) - 1) + " in '" + path + "'";
             return false;
         }
-        buf_off_.push_back(lo[b] / kPage * kPage);
-        buf_len_.push_back((hi[b] + kPage - 1) / kPage * kPage - buf_off_.back());
+    }
+    // Layers that point at the same bytes of the file share one buffer, so the GPU counts those bytes once.
+    std::vector<uint32_t> order(INK_LAYERS + 1u), shared(INK_LAYERS + 1u);
+    for (uint32_t b = 0; b <= INK_LAYERS; ++b) order[b] = b;
+    std::sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) { return lo[x] < lo[y]; });
+    std::vector<uint64_t> first, last;
+    for (uint32_t b : order) {
+        if (first.empty() || lo[b] >= last.back()) {
+            first.push_back(lo[b]);
+            last.push_back(hi[b]);
+        }
+        last.back() = std::max(last.back(), hi[b]);
+        shared[b] = static_cast<uint32_t>(first.size()) - 1u;
+    }
+    for (Entry &e : entries) e.t.buf = shared[e.t.buf];
+    buf_off_.clear();
+    buf_len_.clear();
+    for (size_t b = 0; b < first.size(); ++b) {
+        buf_off_.push_back(first[b] / kPage * kPage);
+        buf_len_.push_back((last[b] + kPage - 1) / kPage * kPage - buf_off_.back());
     }
     tensors_.clear();
     for (Entry &e : entries) {

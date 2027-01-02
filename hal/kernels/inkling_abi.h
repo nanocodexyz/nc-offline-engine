@@ -37,6 +37,10 @@
 #define INK_MAX_LANES     8u
 #define INK_PAGE_TOKENS   32u
 #define INK_STATIC_MAX    4u
+#define INK_FEW_ROWS      15u    // decode steps of 2 to this many rows read each expert once for all its routes
+#define INK_FEW           4u     // routes per tile of such a step
+#define INK_FEW_UP        1u     // outputs per half simdgroup, and per quarter for the down projection
+#define INK_FEW_DOWN      2u
 
 // One full-attention visit in a KV page: K then V, each [8 heads][32 tokens][128] f16.
 #define INK_PAGE_KV_BYTES    (INK_KV_HEADS * INK_PAGE_TOKENS * INK_HEAD_DIM * 2u)   // 65536
@@ -126,15 +130,33 @@ struct InkVisitParams {
 #define INK_KV_PAGE  1u  // full attention: write into KV pages
 #define INK_KV_CHUNK 2u  // sliding: write to scratch, commit to the ring after attention
 
+#define INK_PROJ_PARTS 8u
+
+// Several projections of the same input width in one dispatch.
+struct InkProjParams {
+    uint32_t M;
+    uint32_t stride_rows;                 // rows per input
+    uint32_t has_norm;                    // 1: RMS-normalize the input with the weights at norm_off first
+    uint32_t n_parts;
+    uint32_t first[INK_PROJ_PARTS + 1u];  // threadgroups before each part; the last entry is the sum
+    uint32_t width[INK_PROJ_PARTS];       // outputs
+    uint32_t w_off[INK_PROJ_PARTS];       // Q8_0 weights, in units of 32 bytes
+    uint32_t input[INK_PROJ_PARTS];
+    uint32_t norm_off[3];                 // per input, in floats
+    float eps;
+    uint32_t inputs;                      // width of an input
+    uint32_t pad0;
+};
+
 struct InkMoeParams {
     uint32_t M;
     uint32_t n_routes;
     float route_scale;
     float situ_beta;
     float situ_linear_beta;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
+    uint32_t grid_up;        // threadgroups per tile, written into the indirect grids
+    uint32_t grid_down;
+    uint32_t tile_rows;      // most routes of a prompt tile: 32 or 64
 };
 
 #endif

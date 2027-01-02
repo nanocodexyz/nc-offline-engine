@@ -161,6 +161,11 @@ struct BufferSpan {
 bool load_file_buffers(void *mtl_device, int fd, uint64_t file_size, uint32_t n_bufs, const uint64_t *offsets,
                        const uint64_t *sizes, MappedFile &map_out, std::vector<void *> &bufs_out);
 
+// Maps the DFlash 2 drafter in dir, matrices as Q8_0 and the rest as F32. buf_out is a retained id<MTLBuffer>.
+bool load_dflash_weights(void *mtl_device, const std::string &dir, DFlashConfig &cfg,
+                         std::unordered_map<std::string, DFlashTensorView> &tensors, MappedFile &map_out, void *&buf_out,
+                         std::string &err);
+
 class GgufStore {
 public:
     GgufStore();

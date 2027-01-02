@@ -4,6 +4,7 @@
 pub mod ane_policy;
 pub mod budget;
 pub mod disk_index;
+pub mod drafting;
 pub mod gdn_bank;
 pub mod radix_kv;
 pub mod reasoning;

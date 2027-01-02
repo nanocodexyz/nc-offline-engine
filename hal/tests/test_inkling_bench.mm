@@ -1,5 +1,6 @@
 // Speed of the Inkling backend through the C interface.
 //   test_inkling_bench --model M.gguf --metallib qwen4.metallib --tokens p.tok [--lanes 1] [-n 128] [--loops N]
+//   ... --rows 2,4,8        also steps of that many rows, replaying the decoded tokens as drafts
 // Every lane gets the prompt with a different first token, so nothing is shared. Prompts run one after another, as the
 // scheduler does it; decode steps all lanes together.
 #include "qwen4_hal.h"
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -27,7 +29,7 @@ int main(int argc, char **argv) {
     cfg.gguf_shard1_path = a["--model"].c_str();
     cfg.metallib_path = a["--metallib"].c_str();
     cfg.max_kv_pages = per_lane * lanes;
-    cfg.max_state_slots = lanes;
+    cfg.max_state_slots = lanes + 2u;
     cfg.loop_count = num("--loops", 0);
     q4_hal_t *hal = nullptr;
     q4_model_info_t info{};
@@ -70,6 +72,14 @@ int main(int argc, char **argv) {
         }
     }
     std::vector<double> steps;
+    std::vector<uint32_t> widths;
+    {
+        std::stringstream ss(a["--rows"]);
+        for (std::string w; std::getline(ss, w, ',');) widths.push_back(static_cast<uint32_t>(std::atoi(w.c_str())));
+    }
+    if (!widths.empty() && q4_hal_copy_slot(hal, 0, lanes) != Q4_OK) fail("copy");
+    std::vector<uint32_t> said = {next[0]};
+    std::vector<float> logit; // of said[i + 1], decoded one row at a time
     static q4_decode_out_t out;
     for (uint32_t i = 0; i < n; ++i) {
         std::vector<q4_decode_lane_t> d(lanes);
@@ -85,6 +95,8 @@ int main(int argc, char **argv) {
         if (q4_hal_decode_batch(hal, d.data(), lanes, &out, err, sizeof(err)) != Q4_OK) fail("decode");
         steps.push_back(ms(t0));
         for (uint32_t l = 0; l < lanes; ++l) next[l] = out.lanes[l].emitted_tokens[0];
+        said.push_back(next[0]);
+        logit.push_back(out.lanes[0].top_logit);
     }
     double sum = 0.0;
     for (double s : steps) sum += s;
@@ -94,6 +106,36 @@ int main(int argc, char **argv) {
     printf("lanes %u, prompt %u, %u visits: prefill %.1f tok/s, decode %.2f tok/s together, %.2f per lane (step median %.2f ms), metal %.2f GiB\n",
            lanes, P, info.num_layers, P * lanes / prefill_ms * 1000.0, n * lanes / sum * 1000.0, n / sum * 1000.0, steps[steps.size() / 2],
            st.metal_allocated_bytes / 1073741824.0);
+    for (uint32_t w : widths) {
+        std::vector<double> t;
+        uint32_t accepted = 0, offered = 0;
+        for (int round = 0; round < 2; ++round) {
+            if (q4_hal_copy_slot(hal, lanes, lanes + 1u) != Q4_OK) fail("copy");
+            for (uint32_t i = 0; i + w < said.size();) {
+                q4_decode_lane_t d{};
+                d.slot_id = lanes + 1u;
+                d.pos = P + i;
+                d.n_tokens = w;
+                std::copy_n(said.begin() + i, w, d.tokens);
+                d.kv_pages = pages[0].data();
+                d.n_kv_pages = per_lane;
+                const auto t0 = Clock::now();
+                if (q4_hal_decode_batch(hal, &d, 1, &out, err, sizeof(err)) != Q4_OK) fail("decode");
+                if (i > 0) t.push_back(ms(t0));
+                const uint32_t got = out.lanes[0].accepted_count;
+                accepted += got;
+                offered += w - 1u;
+                if (got + 1u < w && round == 0) {
+                    printf("     %u rows: step %u gives %u at %.4f, one row at a time it was %u at %.4f\n", w, i + got, out.lanes[0].emitted_tokens[got],
+                           out.lanes[0].top_logit, said[i + got + 1u], logit[i + got]);
+                }
+                i += got + 1u; // the state holds the accepted rows only
+            }
+        }
+        std::sort(t.begin(), t.end());
+        printf("  %2u rows: step median %.2f ms, %.2fx one row, %u of %u drafts accepted\n", w, t[t.size() / 2], t[t.size() / 2] / steps[steps.size() / 2],
+               accepted, offered);
+    }
     q4_hal_destroy(hal);
     return 0;
 }

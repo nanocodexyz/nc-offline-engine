@@ -632,13 +632,13 @@ q4_status_t q4_hal_decode_batch(q4_hal_t *hal, const q4_decode_lane_t *lanes, ui
     return Q4_OK;
 }
 
-q4_status_t q4_hal_dflash_draft(q4_hal_t *hal, uint32_t slot_id, uint32_t last_token, uint32_t pos,
-                                uint32_t block_size, uint32_t *draft_out, uint32_t *n_draft_out,
-                                char *err_buf, uint32_t err_cap) {
+// The script's next tokens lead at every position, far ahead of fifteen others.
+q4_status_t q4_hal_draft_lattice(q4_hal_t *hal, uint32_t slot_id, uint32_t last_token, uint32_t pos,
+                                 uint32_t block_size, q4_draft_lattice_t *out, char *err_buf, uint32_t err_cap) {
     (void)last_token;
     (void)pos;
-    if (!hal || !draft_out || !n_draft_out || slot_id >= hal->max_state_slots) {
-        write_err(err_buf, err_cap, "stub: invalid dflash args");
+    if (!hal || !out || slot_id >= hal->max_state_slots) {
+        write_err(err_buf, err_cap, "stub: invalid draft arguments");
         return Q4_ERR_ARG;
     }
     if (!hal->weights_loaded || !hal->dflash_ready) {
@@ -652,16 +652,22 @@ q4_status_t q4_hal_dflash_draft(q4_hal_t *hal, uint32_t slot_id, uint32_t last_t
         block_size = Q4_DFLASH_BLOCK_SIZE;
     }
     stub_slot_t *slot = &hal->slots[slot_id];
-    uint32_t count = block_size - 1u;
-    if (slot->slow_mode && count > 1u) {
-        count = 1u;
+    memset(out, 0, sizeof(*out));
+    out->n_positions = block_size - 1u;
+    if (slot->slow_mode && out->n_positions > 1u) {
+        out->n_positions = 1u;
     }
-    for (uint32_t i = 0u; i < count; ++i) {
-        uint32_t idx = slot->cursor + i;
-        draft_out[i] = (idx < slot->script_len) ? slot->script[idx] : STUB_EOS_TOKEN;
+    for (uint32_t p = 0u; p < out->n_positions; ++p) {
+        uint32_t idx = slot->cursor + p;
+        uint32_t next = (idx < slot->script_len) ? slot->script[idx] : STUB_EOS_TOKEN;
+        for (uint32_t j = 0u; j < Q4_DRAFT_CANDIDATES; ++j) {
+            out->token[p][j] = next + j;
+            for (uint32_t i = 0u; i < Q4_DRAFT_CANDIDATES; ++i) {
+                out->score[p][i][j] = j ? 0.0f : 12.0f;
+            }
+        }
     }
-    *n_draft_out = count;
-    hal->dflash_drafts_total += count;
+    hal->dflash_drafts_total += out->n_positions;
     return Q4_OK;
 }
 

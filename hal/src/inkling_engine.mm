@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "inkling_draft.hpp"
 #include "inkling_engine.hpp"
 #include "inkling_loader.hpp"
 #include "sampling.hpp"
@@ -16,6 +17,7 @@
 #include <fcntl.h>
 #include <map>
 #include <mutex>
+#include <simd/simd.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -32,13 +34,11 @@ uint64_t us_since(Clock::time_point t0) {
 
 constexpr uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
 
-constexpr uint32_t kTile = 512;                          // most rows in one forward pass
+constexpr uint32_t kTile = 1024;                         // most rows in one forward pass
 constexpr uint32_t kSpecRows = Q4_MAX_SPEC_TOKENS + 8u;  // rows a speculative step may hold: one long lane, or eight short
 constexpr uint32_t kLogitRows = 8;
 constexpr uint32_t kMaxSplit = 16;
 constexpr uint32_t kStages = 4;
-constexpr uint32_t kBucketRows = 16;                     // from here on, experts multiply their rows together
-constexpr uint32_t kBlockRows = 16;                      // from here on, attention takes 8 rows at a time
 constexpr uint32_t kMaxTiles = kTile * INK_TOP_K / 32u + INK_EXPERTS;
 
 struct Ref {
@@ -94,7 +94,7 @@ struct PrefixHeader {
     uint32_t kv_page_bytes;
     uint64_t slot_bytes;
     uint64_t model_bytes;        // size of the GGUF the state belongs to
-    uint64_t pad;
+    uint64_t draft_from;         // first position the drafter's context covers
 };
 static_assert(sizeof(PrefixHeader) == 48);
 
@@ -130,15 +130,21 @@ struct InklingEngine::Impl {
 
     // Kernels shared with the Qwen backend
     id<MTLComputePipelineState> matvec_q8[4] = {}, matvec_q8_splitk[4] = {}, matvec_f32_splitk[4] = {};
-    id<MTLComputePipelineState> gemm_q8_tiled = nil, gemm_q8_64 = nil, gemm_q8_small_n = nil, gemm_f32_tiled = nil;
+    id<MTLComputePipelineState> gemm_q8_tiled = nil, gemm_q8_64 = nil, gemm_q8_small_n = nil, gemm_q8_m8 = nil, gemm_f32_tiled = nil;
     id<MTLComputePipelineState> embed_q8 = nil, topk_blocks = nil, topk64 = nil;
     // Inkling kernels
-    id<MTLComputePipelineState> rms_norm = nil, mix = nil, ctrl_down = nil, ctrl_apply = nil, q_prep = nil, kv_conv = nil;
+    id<MTLComputePipelineState> rms_norm = nil, mix = nil, ctrl_down[2] = {}, ctrl_apply[2] = {}, q_prep = nil, kv_conv = nil;
     id<MTLComputePipelineState> out_conv = nil, conv_mix = nil, conv_commit = nil, ring_commit = nil, attn_row[3] = {}, attn_block[3] = {}, attn_reduce = nil;
     id<MTLComputePipelineState> ctrl_concat = nil, ctrl_finish = nil;
-    id<MTLComputePipelineState> route = nil, gate_up_iq4 = nil, gate_up_q8 = nil, down_iq4 = nil, down_q8 = nil;
+    id<MTLComputePipelineState> route = nil, gate_up_iq4 = nil, gate_up_q8 = nil, down_conv_iq4 = nil, down_conv_q8 = nil;
+    id<MTLComputePipelineState> route_few = nil, few_gate_up_iq4 = nil, few_gate_up_q8 = nil, few_down_iq4 = nil, few_down_q8 = nil, few_tail = nil;
+    id<MTLComputePipelineState> attn_whole[2] = {}, proj[4] = {}, router_norm = nil;
     id<MTLComputePipelineState> bucket_sort = nil, tile_gate_up_iq4 = nil, tile_gate_up_q8 = nil, tile_down_iq4 = nil, tile_down_q8 = nil;
     id<MTLComputePipelineState> reduce_routes = nil;
+
+    id<MTLComputePipelineState> attn_tile[3] = {};
+    uint32_t attn_tile_heads = 0, attn_tile_groups = 0;
+    std::string attn_shape, configured;
 
     InkStore store;
     Layer layers[INK_LAYERS];
@@ -158,12 +164,14 @@ struct InklingEngine::Impl {
     id<MTLBuffer> b_cur = nil, b_states = nil, b_msgs = nil, b_in = nil, b_ctl = nil, b_ffn_in = nil, b_gate64 = nil;
     id<MTLBuffer> b_q = nil, b_gate = nil, b_rel = nil, b_sink = nil, b_kdyn = nil, b_vdyn = nil, b_attn = nil;
     id<MTLBuffer> b_part_o = nil, b_part_l = nil, b_router = nil, b_ids = nil, b_weights = nil, b_inter = nil, b_final = nil;
-    id<MTLBuffer> b_offsets = nil, b_sorted = nil, b_tiles = nil, b_tile_args = nil, b_route_out = nil; // bucketed experts
+    id<MTLBuffer> b_sorted = nil, b_tiles = nil, b_tile_args = nil, b_route_out = nil; // bucketed experts
     id<MTLBuffer> b_raw = nil;       // convolution inputs: K, V, attention output, FFN output
     id<MTLBuffer> b_chunk = nil;     // K and V of the sliding layers before they enter the ring
     id<MTLBuffer> b_raw_tape = nil;  // the same two for every visit, kept until a speculative step is verified
     id<MTLBuffer> b_chunk_tape = nil;
     id<MTLBuffer> b_logits = nil, b_topk_keys = nil, b_topk = nil;
+    id<MTLBuffer> b_gates = nil;     // controller weights of the core layers in half precision, see ink_ctrl_down
+    static constexpr uint64_t kGateBytes = INK_CTRLS * INK_GATE_RANK * 4ull * INK_HIDDEN * 2u;
     id<MTLBuffer> b_rel_pad = nil;   // bias table of every layer between INK_REL_PAD zero rows
     float rel_norm[INK_LAYERS] = {}; // largest row norm of each bias table
     static constexpr uint64_t kRelPadRows = INK_EXTENT + 2u * INK_REL_PAD;
@@ -171,7 +179,8 @@ struct InklingEngine::Impl {
 
     struct Stage {
         id<MTLBuffer> tokens = nil, rows = nil, lanes = nil, cp_lanes = nil, pages = nil;
-        id<MTLCommandBuffer> cb = nil;
+        id<MTLCommandBuffer> cb = nil;             // the last one of the pass
+        std::vector<id<MTLCommandBuffer>> parts;   // those before it
     };
     Stage stages[kStages];
     uint32_t stage_next = 0;
@@ -180,7 +189,7 @@ struct InklingEngine::Impl {
     // The next decode step, encoded while the GPU ran the last one. Its tokens, rows, lanes and pages are filled in
     // when it is used. Anything that breaks the run of decode steps throws it away.
     struct Prepared {
-        id<MTLCommandBuffer> cb = nil;
+        std::vector<id<MTLCommandBuffer>> cbs;
         Stage *stage = nullptr;
         std::vector<id<MTLBuffer>> slots;
         uint32_t full_split = 0;
@@ -188,16 +197,44 @@ struct InklingEngine::Impl {
     };
     Prepared prepared;
 
+    // The drafter's context covers positions [from, done) of a slot; the rows of [done, end) wait in the slot.
+    struct DraftSpan {
+        uint32_t from = 0, done = 0, end = 0;
+        bool loaded = false; // read from a file, up to wherever the sequence continues
+        void expect(uint32_t pos) {
+            if (loaded) done = end = pos;
+            else if (end != pos) from = done = end = pos;
+            loaded = false;
+        }
+    };
+    InkDraft draft;
+    uint64_t draft_base = 0;     // the drafter's part of a slot
+    std::string draft_dir;
+    std::vector<DraftSpan> spans;
+    std::atomic<uint64_t> stat_drafted{0}, stat_accepted{0};
+
     id<MTLResidencySet> state_set = nil, weight_set = nil;
     bool residency_held = false;
     bool weights_loaded = false;
     std::atomic<uint64_t> stat_prefill{0}, stat_decode{0};
 
+    // Visits per command buffer. Steps of one row are encoded ahead of time, so they take one command buffer; the others
+    // start on the GPU while the rest is encoded.
+    uint32_t direct_part = 0, spec_part = 8, chunk_part = 8;
     std::string dump_dir; // INK_DUMP: writes every visit's tensors there, for comparison with the reference
     uint32_t dump_seq = 0;
     bool timing = false;   // INK_TIMING: prints GPU, encoding and total time of every decode step
-    bool profile = false;  // INK_PROFILE: runs every stage in its own command buffer and prints GPU time per stage
-    std::map<std::string, std::pair<double, uint32_t>> stage_ms;
+    bool top2 = false;     // INK_TOP2: prints the two best logits of every sampled row
+    // INK_PROFILE: 1 gives every stage its own encoder and prints GPU time per stage, 2 gives it its own command buffer,
+    // for GPUs without timestamp counters
+    int profile = 0;
+    // See configure().
+    uint32_t tile_rows = 0, chunk_rows = kTile, bucket_rows = INK_FEW_ROWS + 1u;
+    bool fuse = true, tune = false;
+    static constexpr uint32_t kMaxMarks = 2000;
+    id<MTLCounterSampleBuffer> marks = nil;
+    std::vector<const char *> mark_names;
+    std::map<std::string, double> stage_ms;
 
     // ------------------------------------------------------------------ setup
 
@@ -229,22 +266,81 @@ struct InklingEngine::Impl {
             MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
             [fc setConstantValue:&m type:MTLDataTypeUInt atIndex:0];
             if (!pipeline("ink_attn_row", attn_row[m], err, fc) || !pipeline("ink_attn_block", attn_block[m], err, fc)) return false;
+            if (m != INK_KV_CHUNK) {
+                const bool whole = true;
+                [fc setConstantValue:&whole type:MTLDataTypeBool atIndex:1];
+                if (!pipeline("ink_attn_row", attn_whole[m], err, fc)) return false;
+            }
         }
         return pipeline("gemm_q8_0_tiled", gemm_q8_tiled, err) && pipeline("gemm_q8_0_64x64_128t", gemm_q8_64, err) &&
-               pipeline("gemm_q8_0_small_n", gemm_q8_small_n, err) && pipeline("gemm_f32_tiled", gemm_f32_tiled, err) &&
+               pipeline("gemm_q8_0_small_n", gemm_q8_small_n, err) && pipeline("gemm_q8_0_m8_mma", gemm_q8_m8, err) && pipeline("gemm_f32_tiled", gemm_f32_tiled, err) &&
                pipeline("embed_q8_0_f32", embed_q8, err) && pipeline("logits_topk_blocks", topk_blocks, err) &&
                pipeline("logits_topk64", topk64, err) && pipeline("ink_rms_norm", rms_norm, err) &&
-               pipeline("ink_mix", mix, err) && pipeline("ink_ctrl_down", ctrl_down, err) &&
-               pipeline("ink_ctrl_apply", ctrl_apply, err) && pipeline("ink_ctrl_concat", ctrl_concat, err) &&
+               pipeline("ink_mix", mix, err) && pipeline("ink_ctrl_down", ctrl_down[0], err) &&
+               pipeline("ink_ctrl_down_4", ctrl_down[1], err) && pipeline("ink_ctrl_apply", ctrl_apply[0], err) &&
+               pipeline("ink_ctrl_apply_4", ctrl_apply[1], err) && pipeline("ink_ctrl_concat", ctrl_concat, err) &&
                pipeline("ink_ctrl_finish", ctrl_finish, err) && pipeline("ink_q_prep", q_prep, err) &&
                pipeline("ink_kv_conv", kv_conv, err) && pipeline("ink_out_conv", out_conv, err) && pipeline("ink_conv_mix", conv_mix, err) &&
                pipeline("ink_conv_commit", conv_commit, err) && pipeline("ink_ring_commit", ring_commit, err) &&
                pipeline("ink_attn_reduce", attn_reduce, err) && pipeline("ink_route", route, err) &&
                pipeline("ink_moe_gate_up_iq4", gate_up_iq4, err) && pipeline("ink_moe_gate_up_q8", gate_up_q8, err) &&
-               pipeline("ink_moe_down_iq4", down_iq4, err) && pipeline("ink_moe_down_q8", down_q8, err) &&
-               pipeline("moe_bucket_sort_tiles", bucket_sort, err) && pipeline("moe_prefill_reduce_routes", reduce_routes, err) &&
-               pipeline("ink_tile_gate_up_iq4", tile_gate_up_iq4, err) && pipeline("ink_tile_gate_up_q8", tile_gate_up_q8, err) &&
-               pipeline("ink_tile_down_iq4", tile_down_iq4, err) && pipeline("ink_tile_down_q8", tile_down_q8, err);
+               pipeline("ink_moe_down_conv_iq4", down_conv_iq4, err) && pipeline("ink_moe_down_conv_q8", down_conv_q8, err) &&
+               pipeline("ink_route_few", route_few, err) && pipeline("ink_few_tail", few_tail, err) &&
+               pipeline(("ink_few_gate_up_iq4_" + std::to_string(INK_FEW_UP)).c_str(), few_gate_up_iq4, err) && pipeline(("ink_few_gate_up_q8_" + std::to_string(INK_FEW_UP)).c_str(), few_gate_up_q8, err) &&
+               pipeline(("ink_few_down_iq4_" + std::to_string(INK_FEW_DOWN)).c_str(), few_down_iq4, err) && pipeline(("ink_few_down_q8_" + std::to_string(INK_FEW_DOWN)).c_str(), few_down_q8, err) &&
+               pipeline("ink_proj_1", proj[0], err) &&
+               pipeline("ink_proj_2", proj[1], err) && pipeline("ink_proj_4", proj[2], err) && pipeline("ink_proj_8", proj[3], err) && pipeline("ink_router_norm", router_norm, err) &&
+               pipeline("ink_bucket", bucket_sort, err) && pipeline("moe_prefill_reduce_routes", reduce_routes, err);
+    }
+
+    // Alternatives that an M1 and an M4 may rank differently. Read once, or before every pass with INK_TUNE=1, which lets
+    // a benchmark switch them with the model loaded:
+    //   INK_ATTN        prompt attention: "3x2x32" or "1x4x16" (query heads x groups of 8 rows x keys) share keys and values
+    //                   between simdgroups, with "block" every simdgroup reads them from device memory
+    //   INK_TILE_ROWS   rows an expert multiplies at once in prompts, 32 or 64
+    //   INK_TILE        rows of a prompt pass
+    //   INK_BUCKET_ROWS decode steps of this many rows and more treat experts like prompts do
+    //   INK_FUSE        0: steps of few rows use one kernel per operation
+    //   INK_PART        visits per command buffer, 0 for one command buffer
+    bool configure(std::string &err) {
+        const auto number = [](const char *name, uint32_t fallback) {
+            const char *v = std::getenv(name);
+            return v ? static_cast<uint32_t>(std::atoi(v)) : fallback;
+        };
+        std::string now;
+        for (const char *name : {"INK_ATTN", "INK_TILE_ROWS", "INK_TILE", "INK_BUCKET_ROWS", "INK_FUSE", "INK_PART"}) {
+            const char *v = std::getenv(name);
+            now += std::string(v ? v : "") + ",";
+        }
+        if (now == configured) return true;
+        prepared = Prepared{}; // encoded with the old choice
+        fuse = number("INK_FUSE", 1) != 0;
+        chunk_rows = std::clamp(number("INK_TILE", kTile), 1u, kTile);
+        bucket_rows = std::clamp(number("INK_BUCKET_ROWS", INK_FEW_ROWS + 1u), 2u, INK_FEW_ROWS + 1u);
+        direct_part = number("INK_PART", 0);
+        spec_part = chunk_part = number("INK_PART", 8);
+        const uint32_t rows = number("INK_TILE_ROWS", 32) == 64 ? 64u : 32u;
+        if (rows != tile_rows) {
+            const std::string n = std::to_string(rows);
+            if (!pipeline(("ink_tile_gate_up_iq4_" + n).c_str(), tile_gate_up_iq4, err) || !pipeline(("ink_tile_gate_up_q8_" + n).c_str(), tile_gate_up_q8, err) ||
+                !pipeline(("ink_tile_down_iq4_" + n).c_str(), tile_down_iq4, err) || !pipeline(("ink_tile_down_q8_" + n).c_str(), tile_down_q8, err)) return false;
+            tile_rows = rows;
+        }
+        const char *set = std::getenv("INK_ATTN");
+        const std::string shape = set ? set : "3x2x32";
+        if (shape != attn_shape) {
+            for (uint32_t m = 0; m < 3; ++m) {
+                attn_tile[m] = nil;
+                if (shape == "block") continue;
+                MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
+                [fc setConstantValue:&m type:MTLDataTypeUInt atIndex:0];
+                if (std::sscanf(shape.c_str(), "%ux%ux", &attn_tile_heads, &attn_tile_groups) != 2 ||
+                    !pipeline(("ink_attn_tile_" + shape).c_str(), attn_tile[m], err, fc)) return false;
+            }
+            attn_shape = shape;
+        }
+        configured = now;
+        return true;
     }
 
     bool resolve_tensors(std::string &err) {
@@ -395,7 +491,7 @@ struct InklingEngine::Impl {
                   make(b_part_l, std::max<uint64_t>(T, 8 * kMaxSplit) * INK_Q_HEADS * f) && make(b_router, T * INK_EXPERTS * f) &&
                   make(b_ids, T * INK_TOP_K * 4) && make(b_weights, T * INK_TOP_K * f) && make(b_inter, T * INK_TOP_K * INK_FFN * f) &&
                   make(b_final, T * H * f) &&
-                  make(b_offsets, 257 * 4) && make(b_sorted, T * INK_TOP_K * 12) && make(b_tiles, kMaxTiles * 12) && make(b_tile_args, 32) &&
+                  make(b_sorted, T * INK_TOP_K * 12) && make(b_tiles, kMaxTiles * 12) && make(b_tile_args, 32) &&
                   make(b_route_out, T * INK_TOP_K * H * f) && make(b_raw, T * INK_CONV_CH * f) && make(b_chunk, T * 2 * INK_KV_DIM * 2) &&
                   make(b_logits, static_cast<uint64_t>(kLogitRows) * store.config().vocab * f) &&
                   make(b_topk_keys, static_cast<uint64_t>(kLogitRows) * Q4_TOPK_MAX_BLOCKS * 4) &&
@@ -411,12 +507,37 @@ struct InklingEngine::Impl {
                 rel_norm[i] = std::max(rel_norm[i], static_cast<float>(std::sqrt(n)));
             }
         }
+        ok = ok && make(b_gates, (INK_CORE_END - INK_CORE_START) * kGateBytes);
+        if (ok) fill_gates();
         for (Stage &s : stages) {
             ok = ok && make(s.tokens, T * 4) && make(s.rows, T * sizeof(InkRow)) && make(s.lanes, INK_MAX_LANES * sizeof(InkLane)) &&
                  make(s.cp_lanes, INK_MAX_LANES * sizeof(InkLane)) &&
                  make(s.pages, static_cast<uint64_t>(INK_MAX_LANES) * max_kv_pages * 4);
         }
         return ok;
+    }
+
+    void fill_gates() {
+        constexpr uint32_t H = INK_HIDDEN, R = INK_GATE_RANK;
+        dispatch_apply(INK_CORE_END - INK_CORE_START, DISPATCH_APPLY_AUTO, ^(size_t i) {
+          const Layer &l = layers[INK_CORE_START + i];
+          auto *dst = reinterpret_cast<__fp16 *>(static_cast<uint8_t *>([b_gates contents]) + i * kGateBytes);
+          const auto values = [&](const InkTensor *t) {
+              const Ref r = ref(t);
+              return reinterpret_cast<const float *>(static_cast<const uint8_t *>([r.buf contents]) + r.off);
+          };
+          for (uint32_t ctrl = 0; ctrl < INK_CTRLS; ++ctrl) {
+              const float *down = values(l.ctrl_down[ctrl]);
+              for (uint32_t k = 0; k < 2u * R * H; ++k) dst[ctrl * 2u * R * H + k] = static_cast<__fp16>(down[k]);
+              const float *sides[2] = {values(l.ctrl_gain[ctrl]), values(l.ctrl_forget[ctrl])};
+              for (uint32_t side = 0; side < 2u; ++side) {
+                  __fp16 *out = dst + ((INK_CTRLS + ctrl) * 2ull + side) * R * H;
+                  for (uint32_t h = 0; h < H; ++h) {
+                      for (uint32_t r = 0; r < R; ++r) out[r * H + h] = static_cast<__fp16>(sides[side][h * R + r]);
+                  }
+              }
+          }
+        });
     }
 
     // The first step with drafts pays for this; many sessions never have one.
@@ -454,10 +575,14 @@ struct InklingEngine::Impl {
         state_set = [device newResidencySetWithDescriptor:d error:nil];
         weight_set = [device newResidencySetWithDescriptor:d error:nil];
         for (void *p : store.buffers()) [weight_set addAllocation:(__bridge id<MTLBuffer>)p];
+        if (draft.ready()) {
+            [weight_set addAllocation:draft.weights()];
+            for (id<MTLBuffer> b : draft.buffers()) [state_set addAllocation:b];
+        }
         [weight_set commit];
         for (id<MTLBuffer> b : {kv_pool, b_cur, b_states, b_msgs, b_in, b_ctl, b_ffn_in, b_gate64, b_q, b_gate, b_rel, b_sink,
                                 b_kdyn, b_vdyn, b_attn, b_part_o, b_part_l, b_router, b_ids, b_weights, b_inter, b_final, b_raw,
-                                b_sorted, b_tiles, b_route_out, b_rel_pad,
+                                b_sorted, b_tiles, b_tile_args, b_route_out, b_rel_pad, b_gates,
                                 b_chunk, b_raw_tape, b_chunk_tape, b_logits, b_topk_keys, b_topk}) {
             if (b) [state_set addAllocation:b];
         }
@@ -469,9 +594,10 @@ struct InklingEngine::Impl {
 
     void drain() {
         prepared = Prepared{};
+        ahead = Ahead{};
         for (Stage &s : stages) {
-            if (s.cb) [s.cb waitUntilCompleted];
-            s.cb = nil;
+            std::string ignored;
+            finish(s, ignored);
         }
         if (last_cb) [last_cb waitUntilCompleted];
         last_cb = nil;
@@ -501,17 +627,45 @@ struct InklingEngine::Impl {
     // A concurrent compute encoder. Dispatches between two barriers may overlap.
     struct Enc {
         id<MTLCommandBuffer> cb = nil;
+        std::vector<id<MTLCommandBuffer>> done; // earlier parts of the same pass
+        uint32_t part_visits = 0;               // visits per command buffer, 0 for one command buffer
+        bool eager = false;                     // commit every part as soon as it is encoded
         id<MTLComputeCommandEncoder> e = nil;
         const Batch *batch = nullptr;
         std::vector<id<MTLBuffer>> indirect; // slot buffers, reached through addresses in the lane table
+        id<MTLCounterSampleBuffer> marks = nil; // profiling: timestamps around every encoder
+        uint32_t n_marks = 0;
 
         void begin() {
-            e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            if (marks) {
+                MTLComputePassDescriptor *d = [MTLComputePassDescriptor computePassDescriptor];
+                d.dispatchType = MTLDispatchTypeConcurrent;
+                d.sampleBufferAttachments[0].sampleBuffer = marks;
+                d.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2u * n_marks;
+                d.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2u * n_marks + 1u;
+                ++n_marks;
+                e = [cb computeCommandEncoderWithDescriptor:d];
+            } else {
+                e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            }
             for (id<MTLBuffer> b : indirect) [e useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         }
         void end() {
             [e endEncoding];
             e = nil;
+        }
+        void next_part() {
+            end();
+            if (eager) [cb commit];
+            done.push_back(cb);
+            cb = [cb.commandQueue commandBuffer];
+            begin();
+        }
+        void commit() {
+            for (id<MTLCommandBuffer> d : done) {
+                if ([d status] < MTLCommandBufferStatusCommitted) [d commit];
+            }
+            [cb commit];
         }
         void barrier() { [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
         void set(uint32_t i, Ref r) { [e setBuffer:r.buf offset:r.off atIndex:i]; }
@@ -533,6 +687,21 @@ struct InklingEngine::Impl {
     void linear(Enc &c, const InkTensor *w, Ref x, Ref y, uint32_t M) {
         const uint32_t K = static_cast<uint32_t>(w->dims[0]);
         const uint32_t N = w == output ? store.config().vocab : static_cast<uint32_t>(w->dims[1]);
+        if (w->type == GgmlType::Q8_0 && M <= 16u && (M > 8u || (M > 4u && N > 512u))) {
+            InkProjParams p{};
+            p.M = M;
+            p.n_parts = 1;
+            p.width[0] = N;
+            p.first[1] = div_up(N, 32);
+            p.w_off[0] = static_cast<uint32_t>(w->buf_off / 32u);
+            p.inputs = K;
+            c.set(0, Ref{ref(w).buf, 0});
+            c.set(1, x);
+            c.bytes(2, p);
+            for (uint32_t i = 0; i < INK_PROJ_PARTS; ++i) c.set(3u + i, y);
+            c.run(proj[3], p.first[1], div_up(M, 8), 1, 128);
+            return;
+        }
         Q4MatmulParams p{M, N, K, N, 0, K, 0, 0};
         c.set(0, ref(w));
         c.set(1, x);
@@ -544,7 +713,7 @@ struct InklingEngine::Impl {
             else c.run(gemm_f32_tiled, div_up(N, 64), div_up(M, 32), 1, 128);
         } else if (M <= 8u) {
             if (N <= 512u) c.run(matvec_q8_splitk[mb], N, 1, 1, 128);
-            else c.run(matvec_q8[mb], div_up(N, 4), 1, 1, mb == 3u ? 128 : 64);
+            else c.run(matvec_q8[mb], div_up(N, 4), 1, 1, 64);
         } else if (N <= 512u && M < 256u) {
             c.run(gemm_q8_small_n, div_up(N, 32), div_up(M, 16), 1, 128);
         } else if (N >= 1024u && M >= 96u) {
@@ -594,11 +763,12 @@ struct InklingEngine::Impl {
         c.set(3, out);
         c.set(4, base);
         c.bytes(5, p);
-        c.run(mix, M, n_query, 1, 192);
+        c.run(mix, M, n_query, 1, INK_HIDDEN / 4u);
     }
 
     // in and tmp: [count][kTile][2304]; with shared_in every controller reads the first one. Returns where the
-    // normalized results are: [count][kTile][2304].
+    // normalized results are: [count][kTile][2304]. Without norms it leaves that to the kernel that reads them, for up to
+    // 8 rows.
     Ref control(Enc &c, const Layer &l, uint32_t first, uint32_t count, bool shared_in, Ref in, Ref tmp, const InkTensor *const *norms, uint32_t M) {
         InkCtrlParams p{};
         p.M = M;
@@ -611,7 +781,7 @@ struct InklingEngine::Impl {
             p.gain_off[i] = static_cast<uint32_t>(l.ctrl_gain[i]->buf_off / 4);
             p.forget_off[i] = static_cast<uint32_t>(l.ctrl_forget[i]->buf_off / 4);
         }
-        for (uint32_t i = 0; i < count; ++i) p.norm_off[i] = static_cast<uint32_t>(norms[i]->buf_off / 4);
+        for (uint32_t i = 0; i < count && norms; ++i) p.norm_off[i] = static_cast<uint32_t>(norms[i]->buf_off / 4);
         const Ref weights{ref(l.ctrl_down[0]).buf, 0};
         const uint64_t stride = static_cast<uint64_t>(kTile) * INK_HIDDEN * sizeof(float);
         const uint64_t gate_stride = static_cast<uint64_t>(kTile) * INK_GATE_RANK * sizeof(float);
@@ -643,20 +813,17 @@ struct InklingEngine::Impl {
             c.run(ctrl_finish, M, count, 1, 64);
             return out;
         }
+        const uint32_t wide = M > 1u ? 1u : 0u, groups = wide ? div_up(M, 4u) : 1u;
         c.set(0, in);
         c.set(1, b_msgs);
-        c.set(2, weights);
+        c.set(2, b_gates, (static_cast<uint64_t>(&l - layers) - INK_CORE_START) * kGateBytes);
         c.set(3, b_gate64);
         c.bytes(4, p);
-        c.run(ctrl_down, INK_GATE_RANK / 4u, M, count, 128);
+        c.run(ctrl_down[wide], INK_GATE_RANK / 4u, groups, count, 128);
         c.barrier();
-        c.set(0, in);
-        c.set(1, b_msgs);
-        c.set(2, weights);
-        c.set(3, b_gate64);
-        c.bytes(4, p);
         c.set(5, tmp);
-        c.run(ctrl_apply, INK_HIDDEN / 128u, M, count, 128);
+        c.run(ctrl_apply[wide], INK_HIDDEN / 128u, groups, count, 32);
+        if (!norms) return tmp;
         c.barrier();
         for (uint32_t i = 0; i < count; ++i) norm(c, tmp.at(i * stride), norms[i], in.at(i * stride), M);
         return in;
@@ -664,7 +831,13 @@ struct InklingEngine::Impl {
 
     static uint32_t key_splits(bool full, uint32_t max_pos, uint32_t M) {
         const uint32_t keys = full ? max_pos + 1u : std::min(max_pos + 1u, INK_WINDOW);
-        return M <= 8u ? std::clamp(div_up(keys, 256u * M), 1u, kMaxSplit) : 1u;
+        return M <= 8u ? std::clamp(div_up(keys, 256u), 1u, kMaxSplit / M) : 1u;
+    }
+
+    // The same for attention in blocks of 8 rows, whose splits are single simdgroups.
+    static uint32_t block_splits(bool full, uint32_t max_pos, uint32_t M) {
+        const uint32_t keys = full ? max_pos + 1u : std::min(max_pos + 1u, INK_WINDOW);
+        return M <= 16u ? std::clamp(div_up(keys, 128u * div_up(M, 8u)), 1u, kMaxSplit) : 1u;
     }
 
     InkVisitParams visit_params(const Visit &v, const Batch &b) const {
@@ -770,28 +943,69 @@ struct InklingEngine::Impl {
         return n.push < 0 && !n.full;
     }
 
+    // True when v also mixes the loop messages of the visit after it. The first visit of a pass needs v's own output.
+    bool messages_ahead(const Visit &v) const {
+        return fuse && v.index + 1u < visits.size() && visits[v.index + 1u].ctrl && v.save_out < 0;
+    }
+
+    void mix_messages(Enc &c, const Visit &v, uint32_t M) {
+        mix_depth(c, {v.bank[0], v.bank[1]}, false, layers[v.layer].msg_query, INK_CTRLS, nullptr, ref(b_msgs), M);
+    }
+
+    // All projections of an attention layer, from inputs that are not normalized yet.
+    void project(Enc &c, const Visit &v, bool split, Ref in, Ref raw_k, Ref raw_v, uint32_t M) {
+        const Layer &l = layers[v.layer];
+        const struct { const InkTensor *w; Ref out; uint32_t input; } parts[INK_PROJ_PARTS] = {
+            {l.q, ref(b_q), 0}, {l.gate, ref(b_gate), 0}, {l.k, raw_k, 1}, {l.v, raw_v, 2},
+            {l.rel, ref(b_rel), 0}, {l.sink, ref(b_sink), 0}, {l.k_dyn, ref(b_kdyn), 1}, {l.v_dyn, ref(b_vdyn), 2}};
+        InkProjParams p{};
+        p.M = M;
+        p.stride_rows = kTile;
+        p.has_norm = 1;
+        p.inputs = INK_HIDDEN;
+        p.n_parts = v.full ? 8u : 6u;
+        p.eps = store.config().rms_eps;
+        const uint32_t outputs = M <= 4u ? 4u : 32u; // per threadgroup
+        for (uint32_t i = 0; i < p.n_parts; ++i) {
+            p.width[i] = static_cast<uint32_t>(parts[i].w->dims[1]);
+            p.first[i + 1u] = p.first[i] + div_up(p.width[i], outputs);
+            p.w_off[i] = static_cast<uint32_t>(parts[i].w->buf_off / 32u);
+            p.input[i] = split ? parts[i].input : 0u;
+        }
+        for (uint32_t i = 0; i < 3u; ++i) p.norm_off[i] = static_cast<uint32_t>(l.in_norm[i]->buf_off / 4u);
+        c.set(0, Ref{ref(l.q).buf, 0});
+        c.set(1, in);
+        c.bytes(2, p);
+        for (uint32_t i = 0; i < INK_PROJ_PARTS; ++i) c.set(3u + i, parts[i].out);
+        c.run(proj[M == 1u ? 0 : M == 2u ? 1 : M <= 4u ? 2 : 3], p.first[p.n_parts], 1, 1, M <= 4u ? 64 : 128);
+    }
+
     void encode_visit(Enc &c, const Visit &v, const Batch &b) {
         const Layer &l = layers[v.layer];
         const uint32_t M = b.M;
         const uint64_t row_stride = static_cast<uint64_t>(kTile) * INK_HIDDEN * sizeof(float);
         const auto state = [&](int32_t s) { return ref(b_states, static_cast<uint64_t>(s) * row_stride); };
 
+        const int tap = draft.ready() ? InkDraft::tap_before(v.index) : -1;
+        if (tap >= 0) draft_tap(c, b, b_cur, static_cast<uint32_t>(tap));
         // Inputs of Q, K and V: a mix over depth, then the loop controllers, then the input norms
         if (v.push >= 0 && !v.push_ready) norm(c, ref(b_cur), nullptr, state(v.push), M);
         const bool split = v.full || v.ctrl;
+        const bool joined = fuse && M <= 8u; // the projections normalize their inputs themselves
+        Ref attn_in = ref(b_in);
         if (!l.attn_query) {
-            norm(c, ref(b_cur), l.in_norm[0], ref(b_in), M);
+            if (joined) attn_in = ref(b_cur);
+            else norm(c, ref(b_cur), l.in_norm[0], ref(b_in), M);
         } else if (v.index == 0u || !mixes_ahead(visits[v.index - 1u])) {
             if (v.push >= 0 && !v.push_ready) c.barrier();
-            mix_depth(c, v.before, v.push < 0, l.attn_query, v.full ? 3 : 1, v.ctrl ? nullptr : l.in_norm, ref(b_in), M);
+            mix_depth(c, v.before, v.push < 0, l.attn_query, v.full ? 3 : 1, v.ctrl || joined ? nullptr : l.in_norm, ref(b_in), M);
         }
-        if (v.ctrl) mix_depth(c, {v.bank[0], v.bank[1]}, false, l.msg_query, INK_CTRLS, nullptr, ref(b_msgs), M);
+        if (v.ctrl && !messages_ahead(visits[v.index - 1u])) mix_messages(c, v, M);
         c.barrier();
         mark(c, "mix");
-        Ref attn_in = ref(b_in);
         if (v.ctrl) {
             // The sliding layers mix one input; the controllers turn it into three.
-            attn_in = control(c, l, 0, 3, !v.full, ref(b_in), ref(b_ctl), l.in_norm, M);
+            attn_in = control(c, l, 0, 3, !v.full, ref(b_in), ref(b_ctl), joined ? nullptr : l.in_norm, M);
             c.barrier();
             mark(c, "ctrl");
         }
@@ -799,15 +1013,19 @@ struct InklingEngine::Impl {
 
         // Projections
         const Ref raw_k = raw_input(v, b, INK_CONV_OFF_K), raw_v = raw_input(v, b, INK_CONV_OFF_V);
-        linear(c, l.q, q_in, ref(b_q), M);
-        linear(c, l.gate, q_in, ref(b_gate), M);
-        linear(c, l.k, k_in, raw_k, M);
-        linear(c, l.v, v_in, raw_v, M);
-        linear(c, l.rel, q_in, ref(b_rel), M);
-        linear(c, l.sink, q_in, ref(b_sink), M);
-        if (v.full) {
-            linear(c, l.k_dyn, k_in, ref(b_kdyn), M);
-            linear(c, l.v_dyn, v_in, ref(b_vdyn), M);
+        if (joined) {
+            project(c, v, split, attn_in, raw_k, raw_v, M);
+        } else {
+            linear(c, l.q, q_in, ref(b_q), M);
+            linear(c, l.gate, q_in, ref(b_gate), M);
+            linear(c, l.k, k_in, raw_k, M);
+            linear(c, l.v, v_in, raw_v, M);
+            linear(c, l.rel, q_in, ref(b_rel), M);
+            linear(c, l.sink, q_in, ref(b_sink), M);
+            if (v.full) {
+                linear(c, l.k_dyn, k_in, ref(b_kdyn), M);
+                linear(c, l.v_dyn, v_in, ref(b_vdyn), M);
+            }
         }
         c.barrier();
         mark(c, "proj");
@@ -815,40 +1033,45 @@ struct InklingEngine::Impl {
         InkVisitParams p = visit_params(v, b);
         const uint32_t is_full = v.full ? 1u : 0u;
         const float rel_clip = store.config().rel_clip;
-        c.set(0, b_q);
-        c.set(1, b_rel);
-        c.set(2, ref(l.q_clip));
-        c.set(3, ref(l.rel_clip));
-        c.set(4, b.rows);
-        c.bytes(5, p);
-        c.bytes(6, rel_clip);
-        c.bytes(7, is_full);
-        c.run(q_prep, INK_Q_HEADS, M, 1, 32);
+        // One row per lane: attention prepares its own inputs. Dumps want them as separate tensors.
+        const bool whole = fuse && b.mode == Mode::Direct && dump_dir.empty();
+        if (!whole) {
+            c.set(0, b_q);
+            c.set(1, b_rel);
+            c.set(2, ref(l.q_clip));
+            c.set(3, ref(l.rel_clip));
+            c.set(4, b.rows);
+            c.bytes(5, p);
+            c.bytes(6, rel_clip);
+            c.bytes(7, is_full);
+            c.run(q_prep, INK_Q_HEADS, M, 1, 32);
 
-        p.scale = store.config().rms_eps;
-        c.set(0, raw_k);
-        c.set(1, raw_v);
-        c.set(2, ref(l.k_conv));
-        c.set(3, ref(l.v_conv));
-        c.set(4, b_kdyn);
-        c.set(5, b_vdyn);
-        c.set(6, b.lanes);
-        c.set(7, b.rows);
-        c.set(8, b.pages);
-        c.set(9, kv_pool);
-        c.set(10, chunk_kv(v, b));
-        c.bytes(11, p);
-        c.run(kv_conv, INK_KV_HEADS, 2, M, 32);
-        c.barrier();
-        mark(c, "kv");
+            p.scale = store.config().rms_eps;
+            c.set(0, raw_k);
+            c.set(1, raw_v);
+            c.set(2, ref(l.k_conv));
+            c.set(3, ref(l.v_conv));
+            c.set(4, b_kdyn);
+            c.set(5, b_vdyn);
+            c.set(6, b.lanes);
+            c.set(7, b.rows);
+            c.set(8, b.pages);
+            c.set(9, kv_pool);
+            c.set(10, chunk_kv(v, b));
+            c.bytes(11, p);
+            c.run(kv_conv, INK_KV_HEADS, 2, M, 32);
+            c.barrier();
+            mark(c, "kv");
+        }
 
         // Attention
         // Few rows leave most cores idle, so their keys are split over more threadgroups.
-        p.n_split = key_splits(v.full, b.max_pos, M);
+        // Full attention of 2 or 3 drafted rows is faster row by row.
+        const bool blocks = M > (v.full && b.mode == Mode::Spec ? 3u : 1u) && b.mode != Mode::Direct && b.n_lanes == 1u, tiles = blocks && M > 16u && attn_tile[0];
+        p.n_split = blocks ? block_splits(v.full, b.max_pos, M) : key_splits(v.full, b.max_pos, M);
         c.set(0, b_q);
         c.set(1, b_rel);
         c.set(2, b_sink);
-        const bool blocks = b.mode == Mode::Chunk && M >= kBlockRows;
         c.set(3, blocks ? ref(b_rel_pad, v.layer * kRelPadRows * INK_REL * sizeof(float)) : ref(l.rel_bias));
         p.scale = rel_norm[v.layer];
         c.set(4, b.lanes);
@@ -861,8 +1084,21 @@ struct InklingEngine::Impl {
         c.set(11, b_part_l);
         c.set(12, b_gate);
         c.set(13, b_attn);
-        if (blocks) c.run(attn_block[p.kv_mode], INK_Q_HEADS, div_up(M, 8), 1, 32);
-        else c.run(attn_row[p.kv_mode], INK_KV_HEADS, p.n_split, M, 128);
+        if (tiles) c.run(attn_tile[p.kv_mode], INK_Q_HEADS / attn_tile_heads, div_up(M, 8u * attn_tile_groups), p.n_split, 32u * attn_tile_heads * attn_tile_groups);
+        else if (blocks) c.run(attn_block[p.kv_mode], INK_Q_HEADS, div_up(M, 8), p.n_split, 32);
+        else if (whole) {
+            const simd_float2 clip_eps = {rel_clip, store.config().rms_eps};
+            c.set(14, raw_k);
+            c.set(15, raw_v);
+            c.set(16, ref(l.k_conv));
+            c.set(17, ref(l.v_conv));
+            c.set(18, b_kdyn);
+            c.set(19, b_vdyn);
+            c.set(20, ref(l.q_clip));
+            c.set(21, ref(l.rel_clip));
+            c.bytes(22, clip_eps);
+            c.run(attn_whole[p.kv_mode], INK_KV_HEADS, p.n_split, M, 128);
+        } else c.run(attn_row[p.kv_mode], INK_KV_HEADS, p.n_split, M, 128);
         if (p.n_split > 1u) {
             c.barrier();
             c.set(0, b_part_o);
@@ -884,7 +1120,7 @@ struct InklingEngine::Impl {
         mark(c, v.full ? "attn_full" : "attn_swa");
         linear(c, l.o, ref(b_attn), raw_input(v, b, INK_CONV_OFF_ATTN), M);
         c.barrier();
-        mark(c, "proj");
+        mark(c, "proj_o");
         output_conv_mix(c, v, b, l.attn_conv, INK_CONV_OFF_ATTN, v.push < 0, v.after, l.ffn_query, v.ctrl ? nullptr : l.ffn_norm, ref(b_ffn_in));
         c.barrier();
         if (b.mode == Mode::Chunk) {
@@ -902,34 +1138,60 @@ struct InklingEngine::Impl {
         Ref ffn_in = ref(b_ffn_in);
         if (v.ctrl) {
             mark(c, "mix");
-            ffn_in = control(c, l, 3, 1, true, ref(b_ffn_in), ref(b_ffn_in, row_stride), &ffn_norm, M);
+            ffn_in = control(c, l, 3, 1, true, ref(b_ffn_in), ref(b_ffn_in, row_stride), joined ? nullptr : &ffn_norm, M);
             c.barrier();
             mark(c, "ctrl");
         }
-        linear(c, l.router, ffn_in, ref(b_router), M);
+        if (v.ctrl && joined) {
+            // The router normalizes its input itself, while the experts' copy is made next to it.
+            norm(c, ffn_in, ffn_norm, ref(b_ffn_in), M);
+            InkNormParams rp{M, 1, store.config().rms_eps, 0};
+            c.set(0, ref(l.router));
+            c.set(1, ffn_in);
+            c.set(2, ref(ffn_norm));
+            c.set(3, b_router);
+            c.bytes(4, rp);
+            c.run(router_norm, INK_EXPERTS / 4u, 1, 1, 64);
+            ffn_in = ref(b_ffn_in);
+        } else {
+            linear(c, l.router, ffn_in, ref(b_router), M);
+        }
         c.barrier();
         const InkConfig &cfg = store.config();
-        InkMoeParams mp{M, M * INK_TOP_K, cfg.route_scale, cfg.situ_beta, cfg.situ_linear_beta, 0, 0, 0};
+        const bool one = M == 1u && b.mode == Mode::Direct, few = !one && M < bucket_rows;
+        InkMoeParams mp{M, M * INK_TOP_K, cfg.route_scale, cfg.situ_beta, cfg.situ_linear_beta, INK_FFN / (8u * INK_FEW_UP), INK_HIDDEN / (16u * INK_FEW_DOWN), 0};
         c.set(0, b_router);
         c.set(1, ref(l.router_bias));
         c.set(2, b_ids);
         c.set(3, b_weights);
         c.bytes(4, mp);
-        c.run(route, M, 1, 1, 128);
+        if (few) {
+            c.set(5, b_tiles);
+            c.set(6, b_tile_args);
+            c.run(route_few, 1, 1, 1, 128);
+        } else {
+            c.run(route, M, 1, 1, 128);
+        }
         c.barrier();
         mark(c, "route");
+        // The next pass over the core needs messages that only depend on the pass before: they run next to the experts.
+        if (messages_ahead(v)) mix_messages(c, visits[v.index + 1u], M);
         const Ref ffn_out = raw_input(v, b, INK_CONV_OFF_FFN);
         const bool up_q8 = l.gate_up->type == GgmlType::Q8_0, down_is_q8 = l.down->type == GgmlType::Q8_0;
-        if (M >= kBucketRows) {
+        const Visit *next = mixes_ahead(v) ? &visits[v.index + 1u] : nullptr;
+        const Layer *nl = next ? &layers[next->layer] : nullptr;
+        if (M >= bucket_rows) {
             Q4MoeParams sp{M, INK_HIDDEN, INK_FFN, INK_EXPERTS, INK_TOP_K, INK_FFN / 32u, INK_HIDDEN / 64u, 0};
+            mp.grid_up = INK_FFN / 32u;
+            mp.grid_down = INK_HIDDEN / 64u;
+            mp.tile_rows = tile_rows;
             c.set(0, b_ids);
             c.set(1, b_weights);
-            c.set(2, b_offsets);
-            c.set(3, b_sorted);
-            c.set(4, b_tiles);
-            c.set(5, b_tile_args);
-            c.bytes(6, sp);
-            c.run(bucket_sort, 1, 1, 1, 256);
+            c.set(2, b_sorted);
+            c.set(3, b_tiles);
+            c.set(4, b_tile_args);
+            c.bytes(5, mp);
+            c.run(bucket_sort, 1, 1, 1, INK_EXPERTS);
             c.barrier();
             c.set(0, ref(l.gate_up));
             c.set(1, ffn_in);
@@ -937,7 +1199,7 @@ struct InklingEngine::Impl {
             c.set(3, b_tiles);
             c.set(4, b_inter);
             c.bytes(5, mp);
-            c.run_indirect(up_q8 ? tile_gate_up_q8 : tile_gate_up_iq4, b_tile_args, 0, 128);
+            c.run_indirect(up_q8 ? tile_gate_up_q8 : tile_gate_up_iq4, b_tile_args, 0, 4u * tile_rows);
             c.barrier();
             mark(c, "gate_up");
             c.set(0, ref(l.down));
@@ -945,38 +1207,62 @@ struct InklingEngine::Impl {
             c.set(2, b_sorted);
             c.set(3, b_tiles);
             c.set(4, b_route_out);
-            c.run_indirect(down_is_q8 ? tile_down_q8 : tile_down_iq4, b_tile_args, 16, 128);
+            c.run_indirect(down_is_q8 ? tile_down_q8 : tile_down_iq4, b_tile_args, 16, 4u * tile_rows);
             c.barrier();
             mark(c, "down");
             c.set(0, b_route_out);
             c.set(1, ffn_out);
             c.bytes(2, sp);
             c.run(reduce_routes, M, div_up(INK_HIDDEN, 1024), 1, 256);
+            c.barrier();
+            mark(c, "down");
+            if (next) output_conv_mix(c, v, b, l.ffn_conv, INK_CONV_OFF_FFN, true, next->before, nl->attn_query, next->ctrl || joined ? nullptr : nl->in_norm[0], ref(b_in));
+            else output_conv(c, v, b, l.ffn_conv, INK_CONV_OFF_FFN, true);
         } else {
+            InkVisitParams tp = visit_params(v, b);
+            tp.channel_off = INK_CONV_OFF_FFN;
+            tp.scale = 1.0f / std::sqrt(static_cast<float>(INK_CONV_K + 1u));
             c.set(0, ref(l.gate_up));
             c.set(1, ffn_in);
-            c.set(2, b_ids);
+            c.set(2, few ? b_tiles : b_ids);
             c.set(3, b_inter);
             c.bytes(4, mp);
-            c.run(up_q8 ? gate_up_q8 : gate_up_iq4, INK_FFN / 4u, M * INK_TOP_K, 1, 128);
+            if (few) c.run_indirect(up_q8 ? few_gate_up_q8 : few_gate_up_iq4, b_tile_args, 0, 128);
+            else c.run(up_q8 ? gate_up_q8 : gate_up_iq4, INK_FFN / 16u, INK_TOP_K, 1, 128);
             c.barrier();
             mark(c, "gate_up");
             c.set(0, ref(l.down));
             c.set(1, b_inter);
-            c.set(2, b_ids);
+            c.set(2, few ? b_tiles : b_ids);
             c.set(3, b_weights);
-            c.set(4, ffn_out);
-            c.bytes(5, mp);
-            c.run(down_is_q8 ? down_q8 : down_iq4, INK_HIDDEN / 8u, M, 1, 128);
-        }
-        c.barrier();
-        mark(c, "down");
-        if (mixes_ahead(v)) {
-            const Visit &n = visits[v.index + 1u];
-            const Layer &nl = layers[n.layer];
-            output_conv_mix(c, v, b, l.ffn_conv, INK_CONV_OFF_FFN, true, n.before, nl.attn_query, n.ctrl ? nullptr : nl.in_norm[0], ref(b_in));
-        } else {
-            output_conv(c, v, b, l.ffn_conv, INK_CONV_OFF_FFN, true);
+            if (few) {
+                c.set(4, b_route_out);
+                c.run_indirect(down_is_q8 ? few_down_q8 : few_down_iq4, b_tile_args, 16, 128);
+                c.barrier();
+                mark(c, "down");
+                c.set(0, b_route_out);
+                c.set(1, ref(l.ffn_conv));
+                c.set(2, b_cur);
+                c.set(3, b_cur);
+                c.set(4, b.lanes);
+                c.set(5, b.rows);
+                c.bytes(6, tp);
+                c.set(7, ffn_out);
+                c.run(few_tail, INK_HIDDEN / 256u, 1, 1, 64);
+            } else {
+                c.set(4, ref(l.ffn_conv));
+                c.set(5, b_cur);
+                c.set(6, b_cur);
+                c.set(7, b.lanes);
+                c.set(8, b.rows);
+                c.bytes(9, tp);
+                c.run(down_is_q8 ? down_conv_q8 : down_conv_iq4, INK_HIDDEN / 16u, M, 1, 128);
+            }
+            if (next) {
+                c.barrier();
+                mark(c, few ? "conv" : "down");
+                mix_depth(c, next->before, true, nl->attn_query, 1, next->ctrl || joined ? nullptr : nl->in_norm, ref(b_in), M);
+            }
         }
         c.barrier();
         if (b.mode == Mode::Chunk) {
@@ -1004,10 +1290,15 @@ struct InklingEngine::Impl {
         c.barrier();
         norm(c, ref(b_final), tok_norm, ref(b_cur), b.M);
         c.barrier();
-        for (const Visit &v : visits) encode_visit(c, v, b);
+        mark(c, "embed");
+        for (const Visit &v : visits) {
+            encode_visit(c, v, b);
+            if (c.part_visits && (v.index + 1u) % c.part_visits == 0u && v.index + 1u < visits.size()) c.next_part();
+        }
         const InkTensor *n = output_norm;
         mix_depth(c, final_states, true, output_query, 1, &n, ref(b_final), b.M);
         c.barrier();
+        if (draft.ready()) draft_tap(c, b, b_final, INK_DRAFT_TAPS - 1u);
         mark(c, "mix");
     }
 
@@ -1042,6 +1333,9 @@ struct InklingEngine::Impl {
     // Encodes a decode step of b.M rows into c.cb.
     void encode_decode(Enc &c, const Batch &b) {
         c.cb = [queue commandBuffer];
+        c.part_visits = b.mode == Mode::Direct ? direct_part : spec_part;
+        c.eager = b.mode != Mode::Direct;
+        start_profile(c);
         c.begin();
         encode_forward(c, b);
         for (uint32_t r = 0; r < b.M; r += kLogitRows) encode_logits(c, r, std::min(kLogitRows, b.M - r), r);
@@ -1058,41 +1352,154 @@ struct InklingEngine::Impl {
         Enc c;
         c.indirect = slot_bufs;
         encode_decode(c, b);
-        prepared = Prepared{c.cb, st, slot_bufs, key_splits(true, b.max_pos, b.M), key_splits(false, b.max_pos, b.M)};
+        c.done.push_back(c.cb);
+        prepared = Prepared{std::move(c.done), st, slot_bufs, key_splits(true, b.max_pos, b.M), key_splits(false, b.max_pos, b.M)};
     }
 
     bool prepared_fits(const Batch &b, const std::vector<id<MTLBuffer>> &slot_bufs) const {
-        return prepared.cb && b.mode == Mode::Direct && prepared.slots == slot_bufs &&
+        return !prepared.cbs.empty() && b.mode == Mode::Direct && prepared.slots == slot_bufs &&
                prepared.full_split == key_splits(true, b.max_pos, b.M) && prepared.sliding_split == key_splits(false, b.max_pos, b.M);
+    }
+
+    // ------------------------------------------------------------------ drafting
+
+    // A decode step leaves its rows in the slots, a prompt chunk in scratch.
+    void draft_tap(Enc &c, const Batch &b, id<MTLBuffer> x, uint32_t which) {
+        draft.tap(c.e, InkDraft::Ref{x}, which, b.lanes, b.rows, b.M, b.mode != Mode::Chunk);
+    }
+
+    InkDraft::Scratch draft_scratch() const {
+        return {{b_ctl, 0}, {b_ctl, static_cast<uint64_t>(kTile) * INK_HIDDEN * sizeof(float)}, {b_route_out, 0}};
+    }
+
+    void encode_flush(Enc &c, uint32_t slot_id) {
+        DraftSpan &d = spans[slot_id];
+        if (!draft.ready() || d.done == d.end) return;
+        draft.flush(c.e, slots[slot_id], d.done, d.end - d.done, draft_scratch());
+        d.done = d.end;
+    }
+
+    // A pass of the drafter on the GPU, for the tokens after the one at pos.
+    struct Ahead {
+        Enc c;
+        uint32_t slot_id = 0, token = 0, pos = 0;
+    };
+    Ahead ahead;                 // started right after a step that verified drafts, before anyone asked for it
+    int32_t drafted_slot = -1;   // the last call drafted for this slot
+
+    bool start_draft(uint32_t slot_id, uint32_t token, uint32_t pos, uint32_t n, Ahead &out, std::string &err) {
+        prepared = Prepared{};
+        Stage *st = acquire_stage(err);
+        if (!st) return false;
+        DraftSpan &d = spans[slot_id];
+        d.expect(pos);
+        auto *tokens = static_cast<uint32_t *>([st->tokens contents]);
+        tokens[0] = token;
+        std::fill(tokens + 1, tokens + INK_DRAFT_BLOCK, draft.mask_token());
+        out = Ahead{{}, slot_id, token, pos};
+        Enc &c = out.c;
+        c.cb = [queue commandBuffer];
+        start_profile(c);
+        c.begin();
+        encode_flush(c, slot_id);
+        mark(c, "flush");
+        const uint32_t rows = INK_DRAFT_BLOCK, hidden = INK_HIDDEN;
+        c.set(0, ref(tok_embd));
+        c.set(1, st->tokens);
+        c.set(2, b_cur);
+        c.bytes(3, rows);
+        c.bytes(4, hidden);
+        c.run(embed_q8, rows, INK_HIDDEN / 256u, 1, 256);
+        c.barrier();
+        norm(c, ref(b_cur), tok_norm, ref(draft.block()), rows);
+        c.barrier();
+        mark(c, "embed");
+        InkDraft::Mark next;
+        if (profile) {
+            next = [&](const char *stage) {
+                mark(c, stage);
+                return c.e;
+            };
+        }
+        draft.forward(c.e, slots[slot_id], pos, pos - d.from, InkDraft::Ref{b_final}, next);
+        encode_logits(c, 1, n, 0);
+        c.end();
+        [c.cb commit];
+        st->cb = c.cb;
+        return true;
+    }
+
+    void flush_slot(uint32_t slot_id) {
+        if (!draft.ready() || spans[slot_id].done == spans[slot_id].end) return;
+        Enc c;
+        c.cb = last_cb = [queue commandBuffer];
+        c.begin();
+        encode_flush(c, slot_id);
+        c.end();
+        [c.cb commit];
     }
 
     // ------------------------------------------------------------------ debugging
 
     void mark(Enc &c, const char *stage) {
-        if (!profile) return;
+        if (profile == 2) {
+            c.end();
+            c.commit();
+            c.done.clear();
+            [c.cb waitUntilCompleted];
+            stage_ms[stage] += ([c.cb GPUEndTime] - [c.cb GPUStartTime]) * 1000.0;
+            c.cb = [queue commandBuffer];
+            c.begin();
+        }
+        if (!c.marks || mark_names.size() + 1u >= kMaxMarks) return;
+        mark_names.push_back(stage);
         c.end();
-        [c.cb commit];
-        [c.cb waitUntilCompleted];
-        auto &t = stage_ms[stage];
-        t.first += ([c.cb GPUEndTime] - [c.cb GPUStartTime]) * 1000.0;
-        ++t.second;
-        c.cb = [queue commandBuffer];
         c.begin();
+    }
+
+    void start_profile(Enc &c) {
+        if (profile) c.part_visits = 0;
+        if (profile != 1) return;
+        if (!marks) {
+            MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
+            for (id<MTLCounterSet> set in device.counterSets) {
+                if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) d.counterSet = set;
+            }
+            d.sampleCount = 2u * kMaxMarks;
+            d.storageMode = MTLStorageModeShared;
+            marks = [device newCounterSampleBufferWithDescriptor:d error:nil];
+        }
+        mark_names.clear();
+        c.marks = marks;
+    }
+
+    // Splits the time of a finished command buffer over its stages: each lasts from the end of the one before to its own.
+    void collect_profile(const Enc &c) {
+        if (!c.marks || mark_names.empty()) return;
+        NSData *data = [marks resolveCounterRange:NSMakeRange(0, 2u * mark_names.size())];
+        const auto *t = static_cast<const MTLCounterResultTimestamp *>([data bytes]);
+        uint64_t last = t[0].timestamp;
+        for (size_t i = 0; i < mark_names.size(); ++i) {
+            const uint64_t end = std::max<uint64_t>(t[2u * i + 1u].timestamp, last);
+            stage_ms[mark_names[i]] += (end - last) / 1e6;
+            last = end;
+        }
     }
 
     void print_profile(const char *what, uint32_t rows) {
         if (!profile) return;
         double total = 0.0;
-        for (const auto &t : stage_ms) total += t.second.first;
-        fprintf(stderr, "[ink %s, %u rows] %.2f ms:", what, rows, total);
-        for (const auto &t : stage_ms) fprintf(stderr, " %s %.2f", t.first.c_str(), t.second.first);
+        for (const auto &t : stage_ms) total += t.second;
+        fprintf(stderr, "[ink %s, %u rows] total %.3f", what, rows, total);
+        for (const auto &t : stage_ms) fprintf(stderr, " %s %.3f", t.first.c_str(), t.second);
         fprintf(stderr, "\n");
         stage_ms.clear();
     }
 
     void dump(Enc &c, const Visit &v, const char *name, id<MTLBuffer> buf, uint64_t off, uint64_t count) {
         c.end();
-        [c.cb commit];
+        c.commit();
+        c.done.clear();
         [c.cb waitUntilCompleted];
         // The reference numbers the first pass by layer and later passes after all stored layers.
         uint32_t il = v.ip;
@@ -1111,14 +1518,18 @@ struct InklingEngine::Impl {
     Stage *acquire_stage(std::string &err) {
         Stage &s = stages[stage_next];
         stage_next = (stage_next + 1u) % kStages;
-        if (s.cb) {
-            [s.cb waitUntilCompleted];
-            const bool failed = [s.cb status] == MTLCommandBufferStatusError;
-            if (failed) err = "Metal command buffer failed: " + std::string([[[s.cb error] localizedDescription] UTF8String]);
-            s.cb = nil;
-            if (failed) return nullptr;
-        }
-        return &s;
+        return finish(s, err) ? &s : nullptr;
+    }
+
+    // Waits for the pass of a stage and frees the stage. A failure in any part of the pass counts.
+    bool finish(Stage &s, std::string &err) {
+        std::vector<id<MTLCommandBuffer>> cbs = std::move(s.parts);
+        if (s.cb) cbs.push_back(s.cb);
+        s.parts.clear();
+        s.cb = nil;
+        bool ok = true;
+        for (id<MTLCommandBuffer> cb : cbs) ok = finish(cb, err) && ok;
+        return ok;
     }
 
     bool finish(id<MTLCommandBuffer> cb, std::string &err) {
@@ -1140,10 +1551,11 @@ struct InklingEngine::Impl {
     }
 
     // The cap is monotonic, so it can wait until 64 candidates are left.
-    uint32_t sample(uint32_t row, float temperature, uint32_t top_k, float top_p, uint64_t seed, float &top_logit) const {
+    uint32_t sample(uint32_t row, uint32_t pos, float temperature, uint32_t top_k, float top_p, uint64_t seed, float &top_logit) const {
         Q4TopKCandidate c[64];
         std::memcpy(c, static_cast<const Q4TopKCandidate *>([b_topk contents]) + row * 64u, sizeof(c));
         for (Q4TopKCandidate &x : c) x.logit = softcap(x.logit);
+        if (top2) fprintf(stderr, "[ink top2] position %u: %u %.5f, %u %.5f\n", pos, c[0].token_id, c[0].logit, c[1].token_id, c[1].logit);
         return sample_from_topk64(c, top_k, temperature, top_p, seed, top_logit);
     }
 
@@ -1200,7 +1612,8 @@ q4_status_t InklingEngine::init(const q4_hal_config_t &cfg, q4_model_info_t *inf
             err = std::string("cannot load metallib '") + cfg.metallib_path + "': " + [[e localizedDescription] UTF8String];
             return Q4_ERR_IO;
         }
-        if (!s.load_pipelines(err)) return Q4_ERR_METAL;
+        if (!s.load_pipelines(err) || !s.configure(err)) return Q4_ERR_METAL;
+        s.tune = std::getenv("INK_TUNE") != nullptr;
         if (!s.store.map((__bridge void *)s.device, err)) return Q4_ERR_IO;
         if (!s.resolve_tensors(err)) return Q4_ERR_STATE;
         s.weights_loaded = true;
@@ -1209,6 +1622,14 @@ q4_status_t InklingEngine::init(const q4_hal_config_t &cfg, q4_model_info_t *inf
         s.page_bytes = static_cast<uint64_t>(s.n_full) * INK_PAGE_VISIT_BYTES;
         s.ring_base = (s.visits.size() * INK_CONV_VISIT_BYTES + 16383u) / 16384u * 16384u;
         s.slot_bytes = s.ring_base + static_cast<uint64_t>(s.n_sliding) * INK_RING_VISIT_BYTES;
+        s.spans.assign(s.max_slots, {});
+        if (cfg.enable_dflash && cfg.draft_dir_path && s.visits.size() == InkDraft::kVisits) {
+            s.draft_base = s.slot_bytes;
+            s.draft_dir = cfg.draft_dir_path;
+            s.slot_bytes += INK_DRAFT_SLOT_BYTES;
+            if (!s.draft.load(s.device, cfg.draft_dir_path, err)) return Q4_ERR_IO;
+            if (!s.draft.prepare(s.device, s.library, kTile, s.draft_base, err)) return Q4_ERR_METAL;
+        }
         s.slots.assign(s.max_slots, nil);
         s.kv_pool = s.alloc(s.page_bytes * s.max_kv_pages, s.kv_bytes, err, true);
         if (!s.kv_pool || !s.alloc_scratch(err)) return Q4_ERR_OOM;
@@ -1222,8 +1643,9 @@ q4_status_t InklingEngine::init(const q4_hal_config_t &cfg, q4_model_info_t *inf
             s.last_cb = cb;
         }
         if (const char *d = std::getenv("INK_DUMP")) s.dump_dir = d;
-        s.profile = std::getenv("INK_PROFILE") != nullptr;
+        if (const char *d = std::getenv("INK_PROFILE")) s.profile = std::atoi(d);
         s.timing = std::getenv("INK_TIMING") != nullptr;
+        s.top2 = std::getenv("INK_TOP2") != nullptr;
 
         if (info) {
             const InkConfig &c = s.store.config();
@@ -1238,7 +1660,8 @@ q4_status_t InklingEngine::init(const q4_hal_config_t &cfg, q4_model_info_t *inf
             info->max_state_slots = s.max_slots;
             info->eos_token_id = c.eos_token_id;
             info->pad_token_id = c.pad_token_id;
-            info->weights_bytes = s.store.file_size();
+            info->weights_bytes = s.store.file_size() + s.draft.file().size;
+            info->dflash_ready = s.draft.ready() ? 1u : 0u;
             info->kv_pool_bytes = s.kv_bytes;
             info->state_pool_bytes = s.slot_bytes * s.max_slots;
             info->total_metal_bytes = info->weights_bytes + info->kv_pool_bytes + info->state_pool_bytes + s.scratch_bytes;
@@ -1252,6 +1675,7 @@ q4_status_t InklingEngine::release_weights(std::string &) {
     @autoreleasepool {
         impl_->clear_residency_sets();
         impl_->store.unmap();
+        impl_->draft.unload();
         impl_->weights_loaded = false;
         return Q4_OK;
     }
@@ -1265,6 +1689,7 @@ q4_status_t InklingEngine::restore_weights(std::string &err) {
             return Q4_ERR_STATE;
         }
         if (!impl_->store.map((__bridge void *)impl_->device, err)) return Q4_ERR_IO;
+        if (impl_->draft_base && !impl_->draft.load(impl_->device, impl_->draft_dir, err)) return Q4_ERR_IO;
         impl_->weights_loaded = true;
         return Q4_OK;
     }
@@ -1286,6 +1711,7 @@ q4_status_t InklingEngine::acquire_residency(q4_residency_t *out, std::string &e
             const uint64_t size = s.store.file().size;
             out->paged_in_bytes = size - std::min(size, s.store.file().resident_bytes());
             s.store.file().page_in_range(0, size);
+            if (s.draft.ready()) s.draft.file().page_in_range(0, s.draft.file().size);
             [s.weight_set requestResidency];
         }
         s.residency_held = s.weight_set != nil && s.state_set != nil;
@@ -1321,6 +1747,8 @@ q4_status_t InklingEngine::reset_slot(uint32_t slot_id) {
     std::lock_guard<std::mutex> lock(s.mu);
     if (slot_id >= s.max_slots) return Q4_ERR_ARG;
     s.prepared = Impl::Prepared{};
+    s.spans[slot_id] = {};
+    s.ahead = Impl::Ahead{};
     if (!s.slots[slot_id]) return Q4_OK; // allocated clear on first use
     @autoreleasepool {
         // The rings need no clearing: attention never reads entries the new sequence has not written.
@@ -1340,10 +1768,12 @@ q4_status_t InklingEngine::copy_slot(uint32_t src_slot, uint32_t dst_slot) {
     if (src_slot >= s.max_slots || dst_slot >= s.max_slots) return Q4_ERR_ARG;
     if (src_slot == dst_slot) return Q4_OK;
     s.prepared = Impl::Prepared{};
+    s.ahead = Impl::Ahead{};
     @autoreleasepool {
         std::string err;
         id<MTLBuffer> src = s.slot(src_slot, err), dst = s.slot(dst_slot, err);
         if (!src || !dst) return Q4_ERR_OOM;
+        s.spans[dst_slot] = s.spans[src_slot];
         id<MTLCommandBuffer> cb = [s.queue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:s.slot_bytes];
@@ -1380,7 +1810,9 @@ q4_status_t InklingEngine::save_prefix_cache(uint32_t slot_id, const uint32_t *k
         h.kv_page_bytes = static_cast<uint32_t>(s.page_bytes);
         h.slot_bytes = s.slot_bytes;
         h.model_bytes = s.store.file_size();
+        h.draft_from = s.spans[slot_id].from;
         std::memcpy([staging contents], &h, sizeof(h));
+        s.flush_slot(slot_id);
         id<MTLCommandBuffer> cb = [s.queue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         uint64_t off = sizeof(h);
@@ -1448,6 +1880,10 @@ q4_status_t InklingEngine::load_prefix_cache(uint32_t slot_id, const uint32_t *k
             [blit copyFromBuffer:staging sourceOffset:off toBuffer:s.kv_pool destinationOffset:kv_pages[i] * s.page_bytes size:s.page_bytes];
         }
         [blit copyFromBuffer:staging sourceOffset:off toBuffer:slot destinationOffset:0 size:s.slot_bytes];
+        s.ahead = Impl::Ahead{};
+        s.spans[slot_id] = {};
+        s.spans[slot_id].from = static_cast<uint32_t>(h.draft_from);
+        s.spans[slot_id].loaded = true;
         [blit endEncoding];
         [cb commit];
         return s.finish(cb, err) ? Q4_OK : Q4_ERR_METAL;
@@ -1472,13 +1908,16 @@ q4_status_t InklingEngine::prefill(const q4_prefill_req_t &req, q4_prefill_out_t
         const auto t0 = Clock::now();
         *out = q4_prefill_out_t{};
         s.prepared = Impl::Prepared{};
+        if (s.tune && !s.configure(err)) return Q4_ERR_METAL;
         id<MTLBuffer> slot = s.slot(req.slot_id, err);
         id<MTLBuffer> cp_slot = cp ? s.slot(req.checkpoint_slot_id, err) : nil;
         if (!slot || (cp && !cp_slot)) return Q4_ERR_OOM;
 
+        s.ahead = Impl::Ahead{};
+        s.spans[req.slot_id].expect(req.start_pos);
+        s.flush_slot(req.slot_id);
         id<MTLCommandBuffer> cb = nil;
-        uint32_t tile = kTile;
-        if (const char *t = std::getenv("INK_TILE")) tile = std::clamp(static_cast<uint32_t>(std::atoi(t)), 1u, kTile);
+        const uint32_t tile = s.chunk_rows;
         for (uint32_t t = 0; t < req.n_tokens; t += tile) {
             const uint32_t m = std::min(tile, req.n_tokens - t);
             Impl::Stage *st = s.acquire_stage(err);
@@ -1514,21 +1953,39 @@ q4_status_t InklingEngine::prefill(const q4_prefill_req_t &req, q4_prefill_out_t
             }
             Impl::Enc c;
             c.cb = cb;
+            c.part_visits = s.chunk_part;
+            c.eager = true;
             c.indirect = {slot};
             if (b.checkpoint) c.indirect.push_back(cp_slot);
+            s.start_profile(c);
             c.begin();
             s.encode_forward(c, b);
+            if (s.draft.ready()) {
+                std::vector<InkDraft::Target> targets = {{slot, m}};
+                if (b.checkpoint) targets.push_back({cp_slot, lane.commit});
+                s.draft.ingest(c.e, req.start_pos + t, m, targets, s.draft_scratch());
+            }
             if (req.want_logits && t + m == req.n_tokens) s.encode_logits(c, m - 1u, 1, 0);
             c.end();
             cb = c.cb;
-            [cb commit];
+            c.commit();
             st->cb = cb;
+            st->parts = std::move(c.done);
+            if (s.profile) {
+                if (!s.finish(*st, err)) return Q4_ERR_METAL;
+                s.collect_profile(c);
+            }
         }
         ++s.dump_seq;
-        if (!s.finish(cb, err)) return Q4_ERR_METAL;
+        const uint32_t from = s.spans[req.slot_id].from;
+        s.spans[req.slot_id].done = s.spans[req.slot_id].end = req.start_pos + req.n_tokens;
+        if (cp) s.spans[req.checkpoint_slot_id] = {from, req.start_pos + req.checkpoint_offset, req.start_pos + req.checkpoint_offset};
+        for (Impl::Stage &st : s.stages) {
+            if (!s.finish(st, err)) return Q4_ERR_METAL;
+        }
         s.print_profile("prefill", req.n_tokens);
         if (req.want_logits) {
-            out->next_token = s.sample(0, req.temperature, req.top_k, req.top_p, prefill_sample_seed(req), out->top_logit);
+            out->next_token = s.sample(0, req.start_pos + req.n_tokens - 1u, req.temperature, req.top_k, req.top_p, prefill_sample_seed(req), out->top_logit);
         }
         out->gpu_us = us_since(t0);
         s.stat_prefill.fetch_add(req.n_tokens, std::memory_order_relaxed);
@@ -1551,6 +2008,7 @@ q4_status_t InklingEngine::decode_batch(const q4_decode_lane_t *lanes, uint32_t 
         const auto t0 = Clock::now();
         std::memset(out, 0, sizeof(*out));
         out->n_lanes = n_lanes;
+        if (s.tune && !s.configure(err)) return Q4_ERR_METAL;
         Batch b;
         b.n_lanes = n_lanes;
         Impl::Enc c;
@@ -1569,6 +2027,9 @@ q4_status_t InklingEngine::decode_batch(const q4_decode_lane_t *lanes, uint32_t 
             if (!s.check_pages(ln.kv_pages, ln.n_kv_pages, ln.pos + ln.n_tokens, err)) return Q4_ERR_ARG;
             id<MTLBuffer> slot = s.slot(ln.slot_id, err);
             if (!slot) return Q4_ERR_OOM;
+            Impl::DraftSpan &d = s.spans[ln.slot_id];
+            d.expect(ln.pos);
+            if (d.end - d.done + ln.n_tokens > INK_DRAFT_PENDING) s.flush_slot(ln.slot_id);
             c.indirect.push_back(slot);
             b.M += ln.n_tokens;
             if (ln.n_tokens > 1) b.mode = Mode::Spec;
@@ -1579,10 +2040,15 @@ q4_status_t InklingEngine::decode_batch(const q4_decode_lane_t *lanes, uint32_t 
             return Q4_ERR_ARG;
         }
         if (b.mode == Mode::Spec && !s.alloc_tapes(err)) return Q4_ERR_OOM;
+        s.ahead = Impl::Ahead{};
         const bool ready = s.prepared_fits(b, c.indirect);
         Impl::Stage *st = ready ? s.prepared.stage : s.acquire_stage(err);
         if (!st) return Q4_ERR_METAL;
-        if (ready) c.cb = s.prepared.cb;
+        if (ready) {
+            c.done = std::move(s.prepared.cbs);
+            c.cb = c.done.back();
+            c.done.pop_back();
+        }
         s.prepared = Impl::Prepared{};
         Impl::use_stage(b, *st);
         auto *tokens = static_cast<uint32_t *>([b.tokens contents]);
@@ -1603,16 +2069,18 @@ q4_status_t InklingEngine::decode_batch(const q4_decode_lane_t *lanes, uint32_t 
         const auto t1 = Clock::now();
         if (!ready) s.encode_decode(c, b);
         const uint64_t encode_us = us_since(t1);
-        [c.cb commit];
+        c.commit();
+        const id<MTLCommandBuffer> first = c.done.empty() ? c.cb : c.done.front();
         st->cb = c.cb;
+        st->parts = std::move(c.done);
         ++s.dump_seq;
         if (b.mode == Mode::Direct && !s.profile && s.dump_dir.empty()) s.prepare_next(b, c.indirect);
-        if (!s.finish(c.cb, err)) return Q4_ERR_METAL;
-        st->cb = nil;
+        if (!s.finish(*st, err)) return Q4_ERR_METAL;
+        s.collect_profile(c);
         s.print_profile("decode", b.M);
         if (s.timing) {
             fprintf(stderr, "[ink decode, %u rows] GPU %.2f ms, encoding %.2f ms%s, until done %.2f ms\n", b.M,
-                    ([c.cb GPUEndTime] - [c.cb GPUStartTime]) * 1000.0, encode_us / 1000.0, ready ? " (prepared)" : "", us_since(t0) / 1000.0);
+                    ([c.cb GPUEndTime] - [first GPUStartTime]) * 1000.0, encode_us / 1000.0, ready ? " (prepared)" : "", us_since(t0) / 1000.0);
         }
 
         uint64_t emitted = 0;
@@ -1621,12 +2089,14 @@ q4_status_t InklingEngine::decode_batch(const q4_decode_lane_t *lanes, uint32_t 
             q4_decode_lane_out_t &o = out->lanes[l];
             uint32_t n = 0;
             for (;; ++n) {
-                o.emitted_tokens[n] = s.sample(descs[l].row_offset + n, ln.temperature, ln.top_k, ln.top_p, decode_sample_seed(ln, n), o.top_logit);
+                o.emitted_tokens[n] = s.sample(descs[l].row_offset + n, ln.pos + n, ln.temperature, ln.top_k, ln.top_p, decode_sample_seed(ln, n), o.top_logit);
                 if (n + 1u >= ln.n_tokens || o.emitted_tokens[n] != ln.tokens[n + 1u]) break;
             }
             o.accepted_count = n;
             o.emitted_count = n + 1u;
             descs[l].commit = n + 1u; // the anchor and the accepted drafts
+            s.spans[ln.slot_id].end += n + 1u;
+            s.stat_accepted.fetch_add(n, std::memory_order_relaxed);
             emitted += o.emitted_count;
         }
         if (b.mode == Mode::Spec) {
@@ -1645,15 +2115,73 @@ q4_status_t InklingEngine::decode_batch(const q4_decode_lane_t *lanes, uint32_t 
             [k.cb commit];
             st->cb = k.cb;
         }
+        // Most steps that verify drafts are followed by another draft, so the GPU starts on it while the host reads these.
+        if (b.mode == Mode::Spec && n_lanes == 1u && s.drafted_slot == static_cast<int32_t>(lanes[0].slot_id)) {
+            const q4_decode_lane_out_t &o = out->lanes[0];
+            if (!s.start_draft(lanes[0].slot_id, o.emitted_tokens[o.emitted_count - 1u], lanes[0].pos + o.emitted_count, INK_DRAFT_BLOCK - 1u, s.ahead, err)) return Q4_ERR_METAL;
+        }
+        s.drafted_slot = -1;
+        for (uint32_t l = 0; l < n_lanes; ++l) {
+            const Impl::DraftSpan &d = s.spans[lanes[l].slot_id];
+            if (d.end - d.done >= INK_DRAFT_PENDING / 2u) s.flush_slot(lanes[l].slot_id);
+        }
         out->gpu_us = us_since(t0);
         s.stat_decode.fetch_add(emitted, std::memory_order_relaxed);
         return Q4_OK;
     }
 }
 
-q4_status_t InklingEngine::dflash_draft(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *, uint32_t *, std::string &err) {
-    err = "this model has no DFlash draft";
-    return Q4_ERR_STATE;
+q4_status_t InklingEngine::draft_lattice(uint32_t slot_id, uint32_t last_token, uint32_t pos, uint32_t block_size,
+                                         q4_draft_lattice_t *out, std::string &err) {
+    Impl &s = *impl_;
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.weights_loaded || !s.draft.ready()) {
+        err = "no drafter is loaded";
+        return Q4_ERR_STATE;
+    }
+    if (slot_id >= s.max_slots || last_token >= s.store.config().vocab) {
+        err = "invalid draft arguments";
+        return Q4_ERR_ARG;
+    }
+    @autoreleasepool {
+        const auto t0 = Clock::now();
+        const uint32_t n = std::clamp(block_size, 2u, INK_DRAFT_BLOCK) - 1u;
+        if (!s.slot(slot_id, err)) return Q4_ERR_OOM;
+        Impl::Ahead run = s.ahead;
+        s.ahead = Impl::Ahead{};
+        const bool ready = run.c.cb && run.slot_id == slot_id && run.token == last_token && run.pos == pos;
+        if (!ready && !s.start_draft(slot_id, last_token, pos, n, run, err)) return Q4_ERR_METAL;
+        s.drafted_slot = static_cast<int32_t>(slot_id);
+        if (!s.finish(run.c.cb, err)) return Q4_ERR_METAL;
+        s.collect_profile(run.c);
+        s.print_profile("draft", n);
+        s.stat_drafted.fetch_add(n, std::memory_order_relaxed);
+        const auto t1 = Clock::now();
+        static_assert(sizeof(InkDraft::Candidate) == sizeof(Q4TopKCandidate));
+        s.draft.lattice(last_token, static_cast<const InkDraft::Candidate *>([s.b_topk contents]), 64, n, out);
+        if (s.timing) {
+            fprintf(stderr, "[ink draft, %u tokens] GPU %.2f ms%s, until done %.2f ms, lattice %.3f ms\n", n,
+                    ([run.c.cb GPUEndTime] - [run.c.cb GPUStartTime]) * 1000.0, ready ? " (ahead)" : "", us_since(t0) / 1000.0, us_since(t1) / 1000.0);
+        }
+        return Q4_OK;
+    }
+}
+
+q4_status_t InklingEngine::dflash_draft(uint32_t slot_id, uint32_t last_token, uint32_t pos, uint32_t block_size,
+                                        uint32_t *draft_out, uint32_t *n_draft_out, std::string &err) {
+    if (!draft_out || !n_draft_out) {
+        err = "invalid draft arguments";
+        return Q4_ERR_ARG;
+    }
+    q4_draft_lattice_t l;
+    const q4_status_t st = draft_lattice(slot_id, last_token, pos, block_size, &l, err);
+    if (st != Q4_OK) return st;
+    for (uint32_t p = 0, i = 0; p < l.n_positions; ++p) {
+        i = static_cast<uint32_t>(std::max_element(l.score[p][i], l.score[p][i] + Q4_DRAFT_CANDIDATES) - l.score[p][i]);
+        draft_out[p] = l.token[p][i];
+    }
+    *n_draft_out = l.n_positions;
+    return Q4_OK;
 }
 
 q4_status_t InklingEngine::stats(q4_hal_stats_t *out) const {
@@ -1664,6 +2192,8 @@ q4_status_t InklingEngine::stats(q4_hal_stats_t *out) const {
     out->metal_recommended_bytes = s.device ? [s.device recommendedMaxWorkingSetSize] : 0;
     out->prefill_tokens_total = s.stat_prefill.load(std::memory_order_relaxed);
     out->decode_tokens_total = s.stat_decode.load(std::memory_order_relaxed);
+    out->dflash_drafts_total = s.stat_drafted.load(std::memory_order_relaxed);
+    out->dflash_accepted_total = s.stat_accepted.load(std::memory_order_relaxed);
     out->weights_loaded = s.weights_loaded ? 1u : 0u;
     out->residency_held = s.residency_held ? 1u : 0u;
     out->weights_mapped_bytes = s.store.file().size;

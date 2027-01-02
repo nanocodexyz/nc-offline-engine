@@ -187,6 +187,18 @@ q4_status_t q4_hal_dflash_draft(q4_hal_t *hal, uint32_t slot_id, uint32_t last_t
     return st;
 }
 
+q4_status_t q4_hal_draft_lattice(q4_hal_t *hal, uint32_t slot_id, uint32_t last_token, uint32_t pos,
+                                 uint32_t block_size, q4_draft_lattice_t *out, char *err_buf, uint32_t err_cap) {
+    if (!hal || !out) {
+        write_err(err_buf, err_cap, "q4_hal_draft_lattice: null argument");
+        return Q4_ERR_ARG;
+    }
+    std::string err;
+    q4_status_t st = hal->with([&](auto &e) { return e.draft_lattice(slot_id, last_token, pos, block_size, out, err); });
+    if (st != Q4_OK) write_err(err_buf, err_cap, err);
+    return st;
+}
+
 q4_status_t q4_hal_stats(const q4_hal_t *hal, q4_hal_stats_t *out) {
     if (!hal || !out) return Q4_ERR_ARG;
     return hal->with([&](auto &e) { return e.stats(out); });

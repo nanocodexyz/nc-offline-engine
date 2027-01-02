@@ -1695,7 +1695,7 @@ struct Q4MoeTile {
     uint32_t cnt;
 };
 
-// Work-splitting bucket sort for Prefill (M >= 16): splits any hot expert with >32 tokens
+// Work-splitting bucket sort: splits any expert with more than p.pad2 (0: 32) tokens
 // into parallel <=32-token M-tiles -> ZERO GPU core stragglers + full 32x64x32 MMA!
 kernel void moe_bucket_sort_tiles(
     device const uint32_t *expert_ids [[buffer(0)]],
@@ -1710,6 +1710,7 @@ kernel void moe_bucket_sort_tiles(
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
     const uint total_routes = p.M * p.top_k;
+    const uint tile_rows = p.pad2 ? p.pad2 : 32u;
     threadgroup atomic_uint counts[256];
     threadgroup atomic_uint cursors[256];
     threadgroup uint sg_sums[8];
@@ -1725,7 +1726,7 @@ kernel void moe_bucket_sort_tiles(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint c = atomic_load_explicit(&counts[tid], memory_order_relaxed);
-    uint n_tiles = (c + 31u) >> 5;
+    uint n_tiles = (c + tile_rows - 1u) / tile_rows;
     uint local_off = simd_prefix_exclusive_sum(c);
     uint local_t   = simd_prefix_exclusive_sum(n_tiles);
     if (lane == 31u) {
@@ -1750,8 +1751,8 @@ kernel void moe_bucket_sort_tiles(
     uint t_off = sg_tiles[sg] + local_t;
     expert_offsets[tid] = off;
     for (uint k = 0u; k < n_tiles; ++k) {
-        uint s0 = off + k * 32u;
-        uint cnt = min(32u, (off + c) - s0);
+        uint s0 = off + k * tile_rows;
+        uint cnt = min(tile_rows, (off + c) - s0);
         tiles_out[t_off + k] = Q4MoeTile{tid, s0, cnt};
     }
     if (tid == 255u) {

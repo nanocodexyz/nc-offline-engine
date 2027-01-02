@@ -30,6 +30,7 @@ kernel void gdn_conv_silu(
     device float *qkv_conv [[buffer(3)]],         // [total_rows, 8192] FP32
     device const Q4LaneDesc *lanes [[buffer(4)]],
     constant Q4GdnParams &p [[buffer(5)]],
+    device float *qkv_raw_tape [[buffer(6)]],     // [n_lanes, max_spec_rows, 8192] raw QKV for the commit, without commit_direct
     uint2 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
@@ -58,6 +59,7 @@ kernel void gdn_conv_silu(
         float x = qkv_gate[ulong(row) * 12288u + c];
         float y = fma(w0, h0, fma(w1, h1, fma(w2, h2, w3 * x)));
         qkv_conv[ulong(row) * Q4_GDN_CONV_DIM + c] = q4_silu(y);
+        if (!p.commit_direct) qkv_raw_tape[(ulong(lane_idx) * p.max_spec_rows + t) * Q4_GDN_CONV_DIM + c] = x;
         h0 = h1;
         h1 = h2;
         h2 = x;
@@ -298,25 +300,6 @@ kernel void gdn_commit_conv_spec(
     cs[0u * Q4_GDN_CONV_DIM + c] = h0;
     cs[1u * Q4_GDN_CONV_DIM + c] = h1;
     cs[2u * Q4_GDN_CONV_DIM + c] = h2;
-}
-
-// Helper to snapshot raw QKV slice [0..8191] from qkv_gate into layer's spec tape
-kernel void gdn_save_conv_tape(
-    device const float *qkv_gate [[buffer(0)]],
-    device float *qkv_raw_tape [[buffer(1)]],
-    device const Q4LaneDesc *lanes [[buffer(2)]],
-    constant Q4GdnParams &p [[buffer(3)]],
-    uint3 tg_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    const uint c = tg_id.x * 256u + tid;
-    const uint t = tg_id.y;
-    const uint lane_idx = tg_id.z;
-    if (lane_idx >= p.n_lanes || c >= Q4_GDN_CONV_DIM) return;
-    Q4LaneDesc ld = lanes[lane_idx];
-    if (t >= ld.n_tokens) return;
-    qkv_raw_tape[(ulong(lane_idx) * p.max_spec_rows + t) * Q4_GDN_CONV_DIM + c] =
-        qkv_gate[ulong(ld.row_offset + t) * 12288u + c];
 }
 
 kernel void gdn_commit_ssm_spec(
@@ -573,4 +556,306 @@ kernel void gdn_prefill_post_gate(
     float y_inv = rsqrt((red[0] + red[1] + red[2] + red[3]) * (1.0f / 128.0f) + p.rms_eps);
     float zv = qkv_gate[ulong(row) * 12288u + 8192u + vh * 128u + tid];
     out_hidden[out_idx] = (yv * y_inv * ssm_norm[tid]) * q4_sigmoid(zv);
+}
+
+// =====================================================================================================================
+// 5. The scan in blocks of 8 tokens
+//
+// With S the 128 x 128 state of a head before a block, every token of the block reads S k and S q, all in one matrix
+// product. What a token's update adds to the reads of later ones, delta_u (k_u . k_t) and delta_u (k_u . q_t), needs only
+// the products of the block's keys and queries with each other. At its end the block's updates go into S as one more
+// matrix product. The sums are those of the recurrence, token by token, but for their rounding.
+//
+// A simdgroup has 8 value rows: lane (fm, fn) holds row fm of S at keys 32 j + 0..31, j = fn / 2. Step s of a product over
+// keys takes key 32 j + 16 i + s as inner index 2 j + i. So each lane reads consecutive keys from every operand.
+//
+// Threadgroups of 16 simdgroups have a whole head and also norm and gate its output. Those of 4 have a quarter of a head,
+// for long runs, which share the GPU better; gdn_prefill_post_gate follows them.
+// =====================================================================================================================
+#define GDN_UNROLL _Pragma("clang loop unroll(full)")
+#define GDN_INLINE __attribute__((always_inline)) inline
+
+constant constexpr uint kGdnBlock = 8u;
+constant constexpr uint kGdnTapeRecord = 258u; // normed k [128], delta [128], beta, decay
+
+struct GdnLane {
+    ushort fm;
+    ushort fn;
+};
+GDN_INLINE GdnLane gdn_lane(ushort lane) {
+    return GdnLane{ushort(((lane >> 2) & 4) | ((lane >> 1) & 3)), ushort(((lane >> 1) & 4) | ((lane & 1) << 1))};
+}
+GDN_INLINE thread float2 &gdn_own(thread simdgroup_float8x8 &m) { return reinterpret_cast<thread float2 &>(m.thread_elements()); }
+GDN_INLINE float2 gdn_mac(float2 acc, float2 a, float2 b) {
+    simdgroup_float8x8 ma, mb, mc, md;
+    gdn_own(ma) = a;
+    gdn_own(mb) = b;
+    gdn_own(mc) = acc;
+    simdgroup_multiply_accumulate(md, ma, mb, mc);
+    return gdn_own(md);
+}
+// Sum over the 8 lanes that differ in fm.
+template <class T> GDN_INLINE T gdn_sum_rows(T v) {
+    v += simd_shuffle_xor(v, ushort(2));
+    v += simd_shuffle_xor(v, ushort(4));
+    v += simd_shuffle_xor(v, ushort(16));
+    return v;
+}
+GDN_INLINE float4 gdn_state_load(device const ushort4 *p) {
+    const ushort4 u = *p;
+    return float4(as_type<float>(ushort2(0, u.x)), as_type<float>(ushort2(0, u.y)), as_type<float>(ushort2(0, u.z)), as_type<float>(ushort2(0, u.w)));
+}
+GDN_INLINE void gdn_state_store(device ushort4 *p, float4 v) {
+    *p = ushort4(q4_f32_to_bf16(v.x), q4_f32_to_bf16(v.y), q4_f32_to_bf16(v.z), q4_f32_to_bf16(v.w));
+}
+
+// s = decay s + update k: the updates of tokens fn, fn + 1 to the lane's row, and the keys 32 j + 0..31 of token fm.
+GDN_INLINE void gdn_state_update(thread float4 (&s)[8], float decay, float2 update, device const float *k) {
+    float4 key[8];
+    GDN_UNROLL
+    for (uint c = 0u; c < 8u; ++c) key[c] = float4(*reinterpret_cast<device const packed_float4 *>(k + 4u * c));
+    GDN_UNROLL
+    for (uint i = 0u; i < 16u; ++i) {
+        const uint c = i >> 2, e = i & 3u;
+        const float2 v = gdn_mac(float2(s[c][e], s[4u + c][e]) * decay, update, float2(key[c][e], key[4u + c][e]));
+        s[c][e] = v.x;
+        s[4u + c][e] = v.y;
+    }
+}
+
+// Grid: (32 heads, 4 or 1 parts of a head, lanes) threadgroups of 4 or 16 simdgroups.
+[[max_total_threads_per_threadgroup(512)]]
+kernel void gdn_scan_blocks(
+    device const float *qkv_conv [[buffer(0)]],    // [total_rows, 8192]
+    device const float *qkv_gate [[buffer(1)]],    // [total_rows, 12288], z at 8192
+    device const float *beta_alpha [[buffer(2)]],  // [total_rows, 64]
+    device const float *ssm_a [[buffer(3)]],       // [32]
+    device const float *ssm_dt_bias [[buffer(4)]], // [32]
+    device const float *ssm_norm [[buffer(5)]],    // [128]
+    device ushort *ssm_state [[buffer(6)]],        // [max_slots, 30, 32, 128, 128] BF16
+    device float *out_hidden [[buffer(7)]],        // [total_rows, 4096]
+    device float *tape [[buffer(8)]],              // [lanes, 32, max_spec_rows, kGdnTapeRecord] without commit_direct
+    device const Q4LaneDesc *lanes [[buffer(9)]],
+    constant Q4GdnParams &p [[buffer(10)]],
+    threadgroup float *shared [[threadgroup(0)]],  // two times [simdgroups, 2, 8, 8]
+    uint3 tg [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sgs [[simdgroups_per_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    const uint vh = tg.x, kh = vh & 15u;
+    const Q4LaneDesc ld = lanes[tg.z];
+    if (ld.n_tokens == 0u) return;
+    const GdnLane at = gdn_lane(lane);
+    const uint j = at.fn >> 1, row = (tg.y * sgs + sg) * 8u + at.fm; // value row
+    const uint right = 32u * (at.fm >> 1) + 16u * (at.fm & 1u);      // first of a lane's 16 keys as right operand
+    const uint head = (p.layer_gdn_idx * Q4_GDN_V_HEADS + vh) * 128u * 128u, slot = Q4_GDN_LAYERS * Q4_GDN_V_HEADS * 128u * 128u;
+    device ushort4 *state = reinterpret_cast<device ushort4 *>(ssm_state + ulong(ld.slot_id) * slot + head + row * 128u + j * 32u);
+    device float *record = tape + (tg.z * Q4_GDN_V_HEADS + vh) * p.max_spec_rows * kGdnTapeRecord;
+
+    threadgroup float *parts = shared;                     // each simdgroup's share of the products below
+    threadgroup float *reads = shared + (sgs + sg) * 128u; // what the simdgroup's rows read: [k and q, row, token]
+    threadgroup float product[2][8][8]; // k_u . k_t and k_u . q_t
+    threadgroup float scale[2][8];      // of k and q
+    threadgroup float beta[8], decay[8];
+    threadgroup float2 squares[16][4];
+
+    float4 s[8];
+    GDN_UNROLL
+    for (uint c = 0u; c < 8u; ++c) s[c] = gdn_state_load(state + c);
+
+    uint count = 0u;
+    for (uint t0 = 0u; t0 < ld.n_tokens; t0 += count) {
+        count = min(kGdnBlock, ld.n_tokens - t0);
+        if (p.cp_offset > t0) count = min(count, p.cp_offset - t0);
+        const uint r0 = ld.row_offset + t0;
+        // Places past the block's last token repeat it, and are given no weight below.
+        const uint2 own = r0 + min(uint2(at.fn, at.fn + 1u), uint2(count - 1u));
+        device const float *kq0 = qkv_conv + own.x * Q4_GDN_CONV_DIM + kh * 128u, *kq1 = qkv_conv + own.y * Q4_GDN_CONV_DIM + kh * 128u;
+
+        // What each token reads of the state before the block.
+        float2 read[2], norm[2];
+        GDN_UNROLL
+        for (uint q = 0u; q < 2u; ++q) { // k, then q
+            const uint from = (q == 0u ? 2048u : 0u) + right;
+            float4 x0[4], x1[4];
+            GDN_UNROLL
+            for (uint c = 0u; c < 4u; ++c) {
+                x0[c] = *reinterpret_cast<device const float4 *>(kq0 + from + 4u * c);
+                x1[c] = *reinterpret_cast<device const float4 *>(kq1 + from + 4u * c);
+            }
+            float2 acc = float2(0.0f), sum = float2(0.0f);
+            GDN_UNROLL
+            for (uint i = 0u; i < 16u; ++i) {
+                const uint c = i >> 2, e = i & 3u;
+                const float2 x = float2(x0[c][e], x1[c][e]);
+                acc = gdn_mac(acc, float2(s[c][e], s[4u + c][e]), x);
+                sum = fma(x, x, sum);
+            }
+            sum = gdn_sum_rows(sum);
+            norm[q] = rsqrt(sum * (1.0f / 128.0f) + p.rms_eps) * (q == 0u ? 0.08838834765f : 0.0078125f);
+            read[q] = acc * norm[q];
+        }
+        if (sg == 0 && at.fm == 0) {
+            GDN_UNROLL
+            for (uint q = 0u; q < 2u; ++q)
+                GDN_UNROLL
+                for (uint i = 0u; i < 2u; ++i) scale[q][at.fn + i] = norm[q][i];
+        }
+        if (tid < 8) {
+            device const float *ba = beta_alpha + (r0 + min(uint(tid), count - 1u)) * 64u;
+            const bool real = tid < count;
+            beta[tid] = real ? q4_sigmoid(ba[vh]) : 0.0f;
+            decay[tid] = real ? fast::exp(ssm_a[vh] * q4_softplus(ba[32u + vh] + ssm_dt_bias[vh])) : 1.0f;
+        }
+
+        // The products of the block's keys and queries, each simdgroup over some of the 16 steps.
+        device const float *k_row = qkv_conv + (r0 + min(uint(at.fm), count - 1u)) * Q4_GDN_CONV_DIM + 2048u + kh * 128u + 32u * j;
+        float2 kk = float2(0.0f), kq = float2(0.0f);
+        for (uint i = sg; i < 16u; i += sgs) {
+            const float2 a = float2(k_row[i], k_row[16u + i]);
+            kk = gdn_mac(kk, a, float2(kq0[2048u + right + i], kq1[2048u + right + i]));
+            kq = gdn_mac(kq, a, float2(kq0[right + i], kq1[right + i]));
+        }
+        GDN_UNROLL
+        for (uint i = 0u; i < 2u; ++i) {
+            const uint place = at.fm * 8u + at.fn + i;
+            parts[sg * 128u + place] = kk[i];
+            parts[sg * 128u + 64u + place] = kq[i];
+            reads[place] = read[0][i];
+            reads[64u + place] = read[1][i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 128) {
+            const uint q = tid >> 6, u = (tid >> 3) & 7u, t = tid & 7u;
+            float v = 0.0f;
+            for (uint i = 0u; i < sgs; ++i) v += parts[i * 128u + tid];
+            product[q][u][t] = v * scale[0][u] * scale[q][t];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // All 8 tokens of the lane's row, and the recurrence on what they read.
+        float a[8], b[8];
+        GDN_UNROLL
+        for (uint t = 0u; t < 8u; ++t) {
+            a[t] = reads[at.fm * 8u + t];
+            b[t] = reads[64u + at.fm * 8u + t];
+        }
+        float delta[8], y[8];
+        device const float *value = qkv_conv + r0 * Q4_GDN_CONV_DIM + 4096u + vh * 128u + row;
+        GDN_UNROLL
+        for (uint u = 0u; u < 8u; ++u) {
+            const float d = decay[u];
+            const float v = u < count ? value[u * Q4_GDN_CONV_DIM] : 0.0f;
+            delta[u] = fma(-d, a[u], v) * beta[u];
+            GDN_UNROLL
+            for (uint t = 0u; t < 8u; ++t) {
+                if (t > u) a[t] = fma(a[t], d, delta[u] * product[0][u][t]);
+                if (t >= u) b[t] = fma(b[t], d, delta[u] * product[1][u][t]);
+            }
+            y[u] = b[u];
+        }
+
+        const float2 out = float2(y[at.fn], y[at.fn + 1u]);
+        if (sgs == 16) {
+            const float2 sum = gdn_sum_rows(out * out);
+            if (at.fm == 0) squares[sg][j] = sum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float2 total = float2(0.0f);
+            GDN_UNROLL
+            for (uint i = 0u; i < 16u; ++i) total += squares[i][j];
+            const float2 normed = out * rsqrt(total * (1.0f / 128.0f) + p.rms_eps) * ssm_norm[row];
+            GDN_UNROLL
+            for (uint i = 0u; i < 2u; ++i) {
+                if (at.fn + i >= count) continue;
+                const uint r = r0 + at.fn + i;
+                out_hidden[r * 4096u + vh * 128u + row] = normed[i] * q4_sigmoid(qkv_gate[r * 12288u + 8192u + vh * 128u + row]);
+            }
+        } else {
+            GDN_UNROLL
+            for (uint i = 0u; i < 2u; ++i)
+                if (at.fn + i < count) out_hidden[(r0 + at.fn + i) * 4096u + vh * 128u + row] = out[i];
+        }
+
+        if (!p.commit_direct) {
+            GDN_UNROLL
+            for (uint i = 0u; i < 2u; ++i) {
+                if (at.fn + i >= count) continue;
+                device float *rec = record + (t0 + at.fn + i) * kGdnTapeRecord;
+                rec[128u + row] = delta[at.fn + i];
+                if (sg != 0) continue;
+                device const float4 *k = reinterpret_cast<device const float4 *>((i == 0u ? kq0 : kq1) + 2048u + right);
+                GDN_UNROLL
+                for (uint c = 0u; c < 4u; ++c) *reinterpret_cast<device packed_float4 *>(rec + right + 4u * c) = packed_float4(k[c] * norm[0][i]);
+                if (at.fm == 0) {
+                    rec[256] = beta[at.fn + i];
+                    rec[257] = decay[at.fn + i];
+                }
+            }
+        }
+
+        if (p.commit_direct || t0 + count < ld.n_tokens) {
+            float rest[8]; // what the later tokens leave of an update
+            float all = 1.0f;
+            GDN_UNROLL
+            for (uint u = 8u; u-- > 0u;) {
+                rest[u] = all;
+                all *= decay[u];
+            }
+            const float2 update = float2(delta[at.fn] * rest[at.fn], delta[at.fn + 1u] * rest[at.fn + 1u]);
+            gdn_state_update(s, all, update * norm[0], k_row);
+            if (p.cp_offset > 0u && t0 + count == p.cp_offset) {
+                device ushort4 *to = reinterpret_cast<device ushort4 *>(ssm_state + ulong(p.cp_slot_id) * slot + head + row * 128u + j * 32u);
+                GDN_UNROLL
+                for (uint c = 0u; c < 8u; ++c) gdn_state_store(to + c, s[c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (p.commit_direct) {
+        GDN_UNROLL
+        for (uint c = 0u; c < 8u; ++c) gdn_state_store(state + c, s[c]);
+    }
+}
+
+// The state after a step's accepted tokens, from the updates gdn_scan_blocks left on the tape.
+// Grid: (32 heads, 4, lanes) threadgroups of 4 simdgroups.
+kernel void gdn_commit_scan_blocks(
+    device const float *tape [[buffer(0)]],
+    device ushort *ssm_state [[buffer(1)]],
+    device const Q4LaneDesc *lanes [[buffer(2)]],
+    constant Q4GdnParams &p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    const uint vh = tg.x;
+    const Q4LaneDesc ld = lanes[tg.z];
+    if (ld.accepted == 0u || ld.n_tokens == 0u) return;
+    const GdnLane at = gdn_lane(lane);
+    const uint j = at.fn >> 1, row = (tg.y * 4u + sg) * 8u + at.fm;
+    const ulong head = (ulong(ld.slot_id) * Q4_GDN_LAYERS + p.layer_gdn_idx) * Q4_GDN_V_HEADS + vh;
+    device ushort4 *state = reinterpret_cast<device ushort4 *>(ssm_state + head * 128u * 128u + row * 128u + j * 32u);
+    device const float *record = tape + (tg.z * Q4_GDN_V_HEADS + vh) * p.max_spec_rows * kGdnTapeRecord;
+    float4 s[8];
+    GDN_UNROLL
+    for (uint c = 0u; c < 8u; ++c) s[c] = gdn_state_load(state + c);
+    for (uint t0 = 0u; t0 < ld.accepted; t0 += kGdnBlock) {
+        const uint count = min(kGdnBlock, ld.accepted - t0);
+        float all = 1.0f;
+        float2 update = float2(0.0f);
+        GDN_UNROLL
+        for (uint u = 8u; u-- > 0u;) {
+            if (u >= count) continue;
+            device const float *rec = record + (t0 + u) * kGdnTapeRecord;
+            if (u == at.fn) update.x = rec[128u + row] * all;
+            if (u == at.fn + 1u) update.y = rec[128u + row] * all;
+            all *= rec[257];
+        }
+        device const float *k = record + (t0 + min(uint(at.fm), count - 1u)) * kGdnTapeRecord + 32u * j;
+        gdn_state_update(s, all, update, k);
+    }
+    GDN_UNROLL
+    for (uint c = 0u; c < 8u; ++c) gdn_state_store(state + c, s[c]);
 }

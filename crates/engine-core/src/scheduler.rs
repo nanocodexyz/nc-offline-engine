@@ -1,14 +1,18 @@
 use crate::CanaryFlags;
 use crate::ane_policy::{AnePolicy, AnePolicyConfig, AnePolicyStats};
 use crate::budget::{BudgetSnapshot, MemoryGovernor};
+use crate::drafting::{CostTable, DraftLattice, millis};
 use crate::gdn_bank::{GdnBank, GdnBankStats, SlotCopyOp};
 use crate::radix_kv::{KvPoolStats, RadixKvPool};
 use crate::reasoning::{ReasoningGuard, ReasoningLimit, ReasoningStop};
-use crate::speculator::{DEFAULT_SUFFIX_CAPACITY, DraftStrategy, SpecController, SuffixCache};
+use crate::speculator::{
+    DEFAULT_SUFFIX_CAPACITY, DraftPlan, DraftStrategy, LaneDraft, LaneStep, LaneView,
+    MAX_SPEC_LANES, SpecController, SuffixCache,
+};
 use crate::types::{
     CoreError, EngineConfig, FNV1A_OFFSET_BASIS, FinishReason, KV_PAGE_TOKENS, LaneId,
-    MAX_BATCH_LANES, MAX_PLD_DRAFT_TOKENS, MAX_QUEUE_DEPTH, MAX_SPEC_TOKENS, PageId, RequestId,
-    RequestPhase, SamplingParams, SlotId, WeightPhase, fnv1a_u32_slice,
+    MAX_BATCH_LANES, MAX_QUEUE_DEPTH, MAX_SPEC_TOKENS, PageId, RequestId, RequestPhase,
+    SamplingParams, SlotId, WeightPhase, fnv1a_u32_slice,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -22,6 +26,12 @@ const MIN_SPLIT_PREFILL_TOKENS: u32 = KV_PAGE_TOKENS * 2;
 const QUEUE_SHORT_SUFFIX_SCAN_LIMIT: usize = 8;
 /// How many later requests may take a waiting request's turn, in the queue or while prefilling.
 pub const MAX_REQUEST_BYPASS: u32 = 8;
+const NO_DRAFT: DraftPlan = DraftPlan {
+    strategy: DraftStrategy::None,
+    draft_tokens: Vec::new(),
+    horizon: 0,
+};
+
 /// KV pages kept within reach for each running lane: one full draft and the token after it.
 const LANE_HEADROOM_PAGES: u32 = MAX_SPEC_TOKENS / KV_PAGE_TOKENS + 1;
 /// How many ended requests are remembered, so their cached state can be saved before it is evicted.
@@ -330,6 +340,11 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
+    /// The step times to start from, for another model than Qwen4. Call it before the first request.
+    pub fn set_step_costs(&mut self, table: CostTable) {
+        self.speculator.set_costs(table);
+    }
+
     pub fn new(
         config: EngineConfig,
         ane_config: AnePolicyConfig,
@@ -918,6 +933,7 @@ impl Scheduler {
         }
         self.decode_in_flight = false;
         let mut events = Vec::new();
+        self.finish_speculation(&result);
         for lane_res in result.lanes {
             self.apply_single_decode_lane(&lane_res, now_ms, &mut events)?;
         }
@@ -1614,17 +1630,10 @@ impl Scheduler {
                 .count(),
         )
         .unwrap_or(0);
-        // For multi-stream batches (B=2..4), keep total_M <= 8 to stay below the M>=9 prefill cliff
-        // and use zero-cost PLD only (serial per-lane DFlash2 drafts exceed the B>=2 breakeven).
-        // B>=5 disables speculation so no speculator state or KV pages are wasted.
-        let mut batch_draft_budget = match decoding_count {
-            0 => return None,
-            1 => MAX_PLD_DRAFT_TOKENS,
-            2..=4 => 8u32.saturating_sub(decoding_count),
-            _ => 0,
-        };
-        let allow_dflash = decoding_count == 1;
-        let mut remaining_decoding = decoding_count;
+        if decoding_count == 0 {
+            return None;
+        }
+        let mut drafts = self.plan_drafts(&by_age, decoding_count);
         let mut decode_lanes = Vec::new();
         // Oldest first: it may preempt a younger lane, which must not be in the batch by then.
         for lane_idx in by_age {
@@ -1634,25 +1643,10 @@ impl Scheduler {
             if !is_decoding {
                 continue;
             }
-            let lane_cap = if decoding_count == 1 {
-                batch_draft_budget
-            } else if batch_draft_budget == 0 || remaining_decoding == 0 {
-                0
-            } else {
-                // Fair share for DFlash2, while allowing PLD to use remaining budget on the last lane.
-                let share = batch_draft_budget / remaining_decoding;
-                if share > 0 { share } else { batch_draft_budget }
-            };
-            remaining_decoding = remaining_decoding.saturating_sub(1);
-            let Some(plan) =
-                self.build_single_decode_lane(lane_idx, lane_cap, allow_dflash, now_ms)
-            else {
-                continue;
-            };
-            if decoding_count > 1 {
-                batch_draft_budget = batch_draft_budget.saturating_sub(plan.draft_horizon);
+            let draft = drafts.remove(&lane_idx).unwrap_or(NO_DRAFT);
+            if let Some(plan) = self.build_single_decode_lane(lane_idx, draft, now_ms) {
+                decode_lanes.push(plan);
             }
-            decode_lanes.push(plan);
         }
         assert!(decode_lanes.len() <= usize::try_from(self.config.max_lanes).unwrap_or(8));
         if decode_lanes.is_empty() {
@@ -1662,6 +1656,35 @@ impl Scheduler {
         Some(DecodeBatchPlan {
             lanes: decode_lanes,
         })
+    }
+
+    /// What the lanes of the next step propose, by lane index. Steps with many lanes propose nothing.
+    fn plan_drafts(&mut self, lanes: &[usize], decoding: u32) -> BTreeMap<usize, DraftPlan> {
+        if usize::try_from(decoding).unwrap_or(usize::MAX) > MAX_SPEC_LANES {
+            return BTreeMap::new();
+        }
+        let mut planned = Vec::new();
+        let mut views = Vec::new();
+        for &lane_idx in lanes {
+            let Some(lane) = self.lanes[lane_idx].as_ref() else {
+                continue;
+            };
+            let RequestPhase::Decoding { generated } = lane.phase else {
+                continue;
+            };
+            let remaining = lane.max_tokens.saturating_sub(generated);
+            if remaining > 0 {
+                planned.push(lane_idx);
+                views.push(LaneView {
+                    req_id: lane.request_id,
+                    cache: &lane.suffix_cache,
+                    history: &lane.history,
+                    most: remaining - 1,
+                });
+            }
+        }
+        let plans = self.speculator.plan_step(&views);
+        planned.into_iter().zip(plans).collect()
     }
 
     fn lanes_by_age(&self) -> Vec<usize> {
@@ -1783,41 +1806,27 @@ impl Scheduler {
     fn build_single_decode_lane(
         &mut self,
         lane_idx: usize,
-        draft_budget: u32,
-        allow_dflash: bool,
+        mut draft: DraftPlan,
         now_ms: u64,
     ) -> Option<DecodeLanePlan> {
-        let (req_id, pos, remaining) = {
+        let (pos, remaining) = {
             let lane = self.lanes[lane_idx].as_ref()?;
             let RequestPhase::Decoding { generated } = lane.phase else {
                 return None;
             };
             let remaining = lane.max_tokens.saturating_sub(generated);
-            (lane.request_id, lane.kv_pos, remaining)
+            (lane.kv_pos, remaining)
         };
         if remaining == 0 {
             return None;
         }
-        let mut draft = {
-            let lane = self.lanes[lane_idx].as_ref()?;
-            self.speculator.plan_draft_with_budget(
-                req_id,
-                &lane.suffix_cache,
-                &lane.history,
-                remaining,
-                draft_budget,
-                allow_dflash,
-            )
-        };
-        let spec_end = pos.saturating_add(1).saturating_add(draft.horizon);
+        let spec_end = pos.saturating_add(1).saturating_add(draft.most());
         let needed_pages = self.config.pages_for_tokens(spec_end);
         if self
             .ensure_lane_kv_pages(lane_idx, needed_pages, Eviction::SpareQueued, now_ms)
             .is_err()
         {
-            draft.strategy = DraftStrategy::None;
-            draft.draft_tokens.clear();
-            draft.horizon = 0;
+            draft = NO_DRAFT;
             let base_pages = self.config.pages_for_tokens(pos.saturating_add(1));
             if self
                 .ensure_pages_or_preempt(lane_idx, base_pages, now_ms)
@@ -1855,6 +1864,64 @@ impl Scheduler {
             kv_pages: lane.kv_pages.clone(),
             sampling: lane.sampling,
         })
+    }
+
+    /// The tokens that each lane of a planned step verifies, now that the drafter ran for the lanes that asked for it:
+    /// `lattices` holds its candidates by lane.
+    pub fn choose_drafts(
+        &mut self,
+        batch: &DecodeBatchPlan,
+        lattices: &[Option<DraftLattice>],
+    ) -> Vec<Vec<u32>> {
+        assert_eq!(batch.lanes.len(), lattices.len());
+        if lattices.iter().all(Option::is_none) {
+            let copies = batch.lanes.iter();
+            return copies.map(|plan| plan.draft_tokens.clone()).collect();
+        }
+        let stops: Vec<Vec<u32>> = batch
+            .lanes
+            .iter()
+            .map(|plan| {
+                let lane = self
+                    .find_lane_index(plan.request_id)
+                    .and_then(|at| self.lanes[at].as_ref());
+                let mut stops = lane.map_or_else(Vec::new, |lane| lane.stop_tokens.clone());
+                stops.push(self.config.eos_token_id);
+                stops
+            })
+            .collect();
+        let drafts: Vec<LaneDraft<'_>> = batch
+            .lanes
+            .iter()
+            .zip(lattices)
+            .zip(&stops)
+            .map(|((plan, lattice), stops)| LaneDraft {
+                req_id: plan.request_id,
+                lattice: lattice.as_ref(),
+                pos: plan.pos,
+                most: match plan.draft_strategy {
+                    DraftStrategy::DFlash2 { horizon } => horizon,
+                    _ => plan.draft_horizon,
+                },
+                stops,
+            })
+            .collect();
+        self.speculator.choose_step(&drafts)
+    }
+
+    fn finish_speculation(&mut self, result: &DecodeBatchResult) {
+        let lanes = result.lanes.iter();
+        let steps: Vec<LaneStep> = lanes
+            .map(|lane| LaneStep {
+                req_id: lane.request_id,
+                proposals: lane.draft_len,
+                tokens: u32::try_from(lane.emitted_tokens.len()).unwrap_or(u32::MAX),
+            })
+            .collect();
+        let pos = steps.iter().filter_map(|s| self.request_kv_pos(s.req_id));
+        let pos = pos.max().unwrap_or(0);
+        self.speculator
+            .finish_step(&steps, pos, millis(result.gpu_us));
     }
 
     fn record_ane_outcome(&mut self, result: PrefillResult, now_ms: u64) {
@@ -2179,6 +2246,8 @@ impl Scheduler {
             Some(lane) => lane.kv_pos,
             None => return Ok(()),
         };
+        self.speculator
+            .observe_tokens(lane_res.request_id, &lane_res.emitted_tokens);
         let outcome = self.speculator.verify_and_update(
             lane_res.request_id,
             start_pos,
@@ -2669,6 +2738,11 @@ impl Scheduler {
             usize::try_from(self.config.max_lanes).unwrap_or(0)
         );
         count
+    }
+
+    fn request_kv_pos(&self, req_id: RequestId) -> Option<u32> {
+        let lane = self.lanes[self.find_lane_index(req_id)?].as_ref()?;
+        Some(lane.kv_pos)
     }
 
     fn find_lane_index(&self, req_id: RequestId) -> Option<usize> {

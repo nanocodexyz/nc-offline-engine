@@ -1612,6 +1612,12 @@ bool load_dflash_into_metal(id<MTLDevice> device, const std::string &draft_dir_p
 
 } // namespace
 
+bool load_dflash_weights(void *mtl_device, const std::string &dir, DFlashConfig &cfg,
+                         std::unordered_map<std::string, DFlashTensorView> &tensors, MappedFile &map_out, void *&buf_out,
+                         std::string &err) {
+    return load_dflash_into_metal((__bridge id<MTLDevice>)mtl_device, dir, cfg, tensors, map_out, buf_out, err);
+}
+
 GgufStore::GgufStore() = default;
 
 GgufStore::~GgufStore() {

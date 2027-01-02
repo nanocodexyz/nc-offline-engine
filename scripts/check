@@ -38,6 +38,8 @@ if [[ $(uname) == Darwin ]]; then
   step gpu-top64 make -C hal test-topk
   step gpu-residency make -C hal test-residency
   step gpu-decode make -C hal test-decode
+  step gpu-draft make -C hal test-draft
+  step gpu-rows make -C hal test-rows
   step gpu-inkling make -C hal test-inkling
 fi
 if ((model)); then

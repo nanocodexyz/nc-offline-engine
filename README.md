@@ -4,7 +4,7 @@ Custom Rust + Metal inference server (nc-offline-server) for nc --model offline 
 
 ## Architecture
 
-- crates/engine-core: lock-free, #![forbid(unsafe_code)] continuous-batching scheduler, 32-token aligned GDN/KV prefix cache with semantic checkpoint hints, persistent SSD prefix cache hooks, memory governor, and bimodal DFlash2 speculative decoding controller.
+- crates/engine-core: lock-free, #![forbid(unsafe_code)] continuous-batching scheduler, 32-token aligned GDN/KV prefix cache with semantic checkpoint hints, persistent SSD prefix cache hooks, memory governor, and speculative decoding (DFlash2 drafts and copies from the context) that verifies as many rows as their expected tokens are worth in step time.
 - crates/engine-sim: deterministic simulation testing harness (8 invariant canaries, multi-thousand-seed sweep).
 - crates/engine-codec: GGUF BPE tokenizer, Qwen4 chat template, OpenAI /v1/chat/completions and /v1/responses streaming codec.
 - crates/engine-server: HTTP server with decoupled tokenization, zero-copy mmap weight startup, and persistent SSD prefix KV+GDN caching.
@@ -15,7 +15,7 @@ Custom Rust + Metal inference server (nc-offline-server) for nc --model offline 
 The HAL picks a backend from general.architecture in the GGUF:
 
 - anything but the next one: the Qwen4 backend (hal/src/qwen4_engine.mm).
-- inkling2_loop, such as Inkling 2 Mini: the Inkling backend (hal/src/inkling_engine.mm, hal/kernels/inkling.metal). It maps the GGUF as it is, without a repacked copy, and reads F32, Q8_0 and IQ4_NL tensors. Every pass over the core layers has its own KV and convolution state. Sliding-window layers keep a ring of 1,024 tokens per slot; only the full-attention layers use KV pages. --loop-count sets the number of passes (1 to 6), for models trained with a variable loop. DFlash and the ANE do not apply to it, and it refuses --expert-memory-gb.
+- inkling2_loop, such as Inkling 2 Mini: the Inkling backend (hal/src/inkling_engine.mm, hal/kernels/inkling.metal). It maps the GGUF as it is, without a repacked copy, and reads F32, Q8_0 and IQ4_NL tensors. Every pass over the core layers has its own KV and convolution state. Sliding-window layers keep a ring of 1,024 tokens per slot; only the full-attention layers use KV pages. --loop-count sets the number of passes (1 to 6), for models trained with a variable loop. The ANE does not apply to it, and it refuses --expert-memory-gb. Its DFlash 2 drafter (incoai/Inkling-2-Mini-DFlash2: config.json and model.safetensors) is read from the folder draft beside the GGUF or from --draft-dir; without one, or with another number of passes than the drafter was trained for, only copies of earlier text are drafted. The drafter adds 0.5 GB and 42 MB per slot.
 
 ## Build & Install (macOS Apple Silicon)
 
@@ -67,7 +67,7 @@ Without "seed" every request gets a random one. Without a token limit a reply ma
     scripts/check            # formatting, lints, tests, simulator; on macOS also the GPU kernel and residency tests
     scripts/check --model    # also the real model: isolation between requests, sampled speed, first request after a pause
 
-The Inkling kernels have a test without a model (make -C hal test-inkling, part of scripts/check). With the model, hal/tests/test_inkling_parity compares greedy output with a reference run, test_inkling_state checks slot reuse, checkpoints, the prefix cache file, batches and drafts, and test_inkling_bench measures speed. Build them with make -C hal build/test_inkling_parity and so on. INK_DUMP, INK_PROFILE and INK_TIMING print what the backend does.
+The Inkling kernels have a test without a model (make -C hal test-inkling, part of scripts/check). With the model, hal/tests/test_inkling_parity compares greedy output with a reference run, test_inkling_state checks slot reuse, checkpoints, the prefix cache file, batches and drafts, and test_inkling_bench measures speed. test_inkling_draft runs the drafter in the loop and times steps of several rows, and test_inkling_draft_taps runs it alone on recorded hidden states. Build them with make -C hal build/test_inkling_parity and so on. INK_DUMP, INK_PROFILE and INK_TIMING print what the backend does.
 
 crates/engine-sim also runs agents that take turns with long contexts: engine-sim --agents 4,35000,12,2048 prints the tokens each step computes again, without and with the prefix cache on disk.
 

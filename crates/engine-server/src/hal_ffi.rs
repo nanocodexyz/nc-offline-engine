@@ -3,9 +3,18 @@ use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use engine_core::drafting::{DRAFT_CANDIDATES, DRAFT_POSITIONS, DraftLattice};
+
 pub(crate) const Q4_MAX_BATCH_LANES: usize = 8;
 pub(crate) const Q4_MAX_SPEC_TOKENS: usize = 64;
 pub(crate) const Q4_DFLASH_BLOCK_SIZE: u32 = 8;
+
+#[repr(C)]
+struct Q4DraftLattice {
+    n_positions: u32,
+    token: [[u32; DRAFT_CANDIDATES]; DRAFT_POSITIONS],
+    score: [[[f32; DRAFT_CANDIDATES]; DRAFT_CANDIDATES]; DRAFT_POSITIONS],
+}
 
 const ERR_BUF_CAP: usize = 512;
 const SIGINT_NUM: c_int = 2;
@@ -236,14 +245,13 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: u32,
     ) -> Q4Status;
-    fn q4_hal_dflash_draft(
+    fn q4_hal_draft_lattice(
         hal: *mut Q4HalOpaque,
         slot_id: u32,
         last_token: u32,
         pos: u32,
         block_size: u32,
-        draft_out: *mut u32,
-        n_draft_out: *mut u32,
+        out: *mut Q4DraftLattice,
         err_buf: *mut c_char,
         err_cap: u32,
     ) -> Q4Status;
@@ -562,39 +570,45 @@ impl HalHandle {
         Ok(out)
     }
 
-    pub(crate) fn dflash_draft(
+    /// The drafter's candidates for the positions after `last_token`, which sits at `pos`.
+    pub(crate) fn draft_lattice(
         &mut self,
         slot_id: u32,
         last_token: u32,
         pos: u32,
         block_size: u32,
-    ) -> Result<Vec<u32>, String> {
+    ) -> Result<DraftLattice, String> {
         assert!(!self.ptr.is_null());
-        let clamped = block_size.clamp(2, Q4_DFLASH_BLOCK_SIZE);
-        let mut buf = [0u32; Q4_MAX_SPEC_TOKENS];
-        let mut n_draft: u32 = 0;
+        let mut out = Q4DraftLattice {
+            n_positions: 0,
+            token: [[0; DRAFT_CANDIDATES]; DRAFT_POSITIONS],
+            score: [[[0.0; DRAFT_CANDIDATES]; DRAFT_CANDIDATES]; DRAFT_POSITIONS],
+        };
         let mut err_buf = [0 as c_char; ERR_BUF_CAP];
         let cap = u32::try_from(ERR_BUF_CAP).unwrap_or(512);
         #[expect(unsafe_code, reason = "C FFI boundary to libqwen4_hal")]
         let status = unsafe {
-            q4_hal_dflash_draft(
+            q4_hal_draft_lattice(
                 self.ptr,
                 slot_id,
                 last_token,
                 pos,
-                clamped,
-                buf.as_mut_ptr(),
-                &raw mut n_draft,
+                block_size.clamp(2, Q4_DFLASH_BLOCK_SIZE),
+                &raw mut out,
                 err_buf.as_mut_ptr(),
                 cap,
             )
         };
         if status != Q4_OK {
-            return Err(format_hal_err("q4_hal_dflash_draft", status, &err_buf));
+            return Err(format_hal_err("q4_hal_draft_lattice", status, &err_buf));
         }
-        let max_out = usize::try_from(clamped.saturating_sub(1)).unwrap_or(0);
-        let count = usize::try_from(n_draft).unwrap_or(0).min(max_out);
-        Ok(buf[..count].to_vec())
+        let positions = usize::try_from(out.n_positions)
+            .unwrap_or(0)
+            .min(DRAFT_POSITIONS);
+        Ok(DraftLattice {
+            tokens: out.token[..positions].to_vec(),
+            scores: out.score[..positions].to_vec(),
+        })
     }
 
     pub(crate) fn save_prefix_cache(

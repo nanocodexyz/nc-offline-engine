@@ -1,6 +1,7 @@
 use engine_core::CanaryFlags;
 use engine_core::ane_policy::{AnePolicy, AnePolicyConfig, CircuitState};
 use engine_core::budget::{MemoryGovernor, PressureLevel};
+use engine_core::drafting::CostTable;
 use engine_core::gdn_bank::GdnBank;
 use engine_core::radix_kv::{DiskPrefixMeta, RadixKvPool};
 use engine_core::scheduler::{
@@ -11,6 +12,27 @@ use engine_core::speculator::{DraftStrategy, SpecController, SuffixCache};
 use engine_core::types::{
     CoreError, EngineConfig, FinishReason, KV_PAGE_TOKENS, RequestId, RequestPhase, SamplingParams,
     WeightPhase,
+};
+
+/// Step times with a cliff behind the eighth row, as measured on an M1 Max with older kernels.
+const CLIFF: CostTable = CostTable {
+    steps: [
+        (1, 14.5, 16.4),
+        (2, 24.0, 25.7),
+        (3, 33.2, 35.5),
+        (4, 35.3, 37.8),
+        (5, 39.1, 42.7),
+        (6, 41.6, 45.0),
+        (7, 44.0, 47.8),
+        (8, 46.2, 50.4),
+        (12, 118.0, 123.0),
+        (16, 136.0, 141.0),
+        (24, 151.0, 160.0),
+        (32, 171.0, 183.0),
+        (64, 250.0, 265.0),
+    ],
+    draft: (7.5, 8.5),
+    batch_rows: 8,
 };
 
 fn test_config() -> EngineConfig {
@@ -245,10 +267,15 @@ fn speculator_pld_dflash_and_rollback_canary() -> Result<(), CoreError> {
     let draft = cache.draft_pld(&prompt, 7);
     assert_eq!(draft, vec![50, 60, 70, 80, 10, 20, 30]);
 
-    let mut ctrl = SpecController::new(true, CanaryFlags::none());
+    let mut ctrl = SpecController::with_costs(true, CanaryFlags::none(), CLIFF);
     let req_id = RequestId(1);
     ctrl.register_lane(req_id);
-    let plan = ctrl.plan_draft(req_id, &cache, &prompt, 10);
+    // Only a longer match is worth a step of its own: the same text again after eight more tokens.
+    let mut longer = prompt.clone();
+    longer.extend_from_slice(&prompt[4..]);
+    let mut longer_cache = SuffixCache::new(64);
+    longer_cache.ingest(&longer);
+    let plan = ctrl.plan_draft(req_id, &longer_cache, &longer, 10);
     assert_eq!(plan.strategy, DraftStrategy::Pld);
     assert_eq!(plan.horizon, 7);
     let outcome = ctrl.verify_and_update(req_id, 12, 4, 2, 3)?;
@@ -702,102 +729,6 @@ fn scheduler_prioritizes_short_suffix_prefills_for_batched_decode() -> Result<()
 }
 
 #[test]
-fn speculator_dflash_cooldown_and_cheap_probe() -> Result<(), CoreError> {
-    let cache = SuffixCache::new(64);
-    let history = vec![1, 2, 3, 4, 5, 6];
-    let mut ctrl = SpecController::new(true, CanaryFlags::none());
-    let req_id = RequestId(9);
-    ctrl.register_lane(req_id);
-    let initial = ctrl.plan_draft(req_id, &cache, &history, 32);
-    assert_eq!(initial.strategy, DraftStrategy::DFlash2 { horizon: 7 });
-    let _ = ctrl.verify_and_update(req_id, 6, 7, 0, 1)?;
-    for _ in 0..12 {
-        let plan = ctrl.plan_draft(req_id, &cache, &history, 32);
-        assert_eq!(plan.strategy, DraftStrategy::None);
-    }
-    let probe = ctrl.plan_draft(req_id, &cache, &history, 32);
-    assert_eq!(probe.strategy, DraftStrategy::DFlash2 { horizon: 1 });
-    Ok(())
-}
-
-fn assert_dflash_probe_after_cooldown(
-    ctrl: &mut SpecController,
-    req_id: RequestId,
-    cache: &SuffixCache,
-    history: &[u32],
-    expected_steps: u32,
-) {
-    assert!(expected_steps > 0);
-    for _ in 0..expected_steps {
-        let plan = ctrl.plan_draft(req_id, cache, history, 32);
-        assert_eq!(plan.strategy, DraftStrategy::None);
-    }
-    let probe = ctrl.plan_draft(req_id, cache, history, 32);
-    assert_eq!(probe.strategy, DraftStrategy::DFlash2 { horizon: 1 });
-}
-
-#[test]
-fn speculator_dflash_probe_backoff_promotion_and_marginal_tolerance() -> Result<(), CoreError> {
-    let cache = SuffixCache::new(64);
-    let history = vec![1, 2, 3, 4, 5, 6];
-    let mut ctrl = SpecController::new(true, CanaryFlags::none());
-    let req_id = RequestId(10);
-    ctrl.register_lane(req_id);
-
-    let first = ctrl.plan_draft(req_id, &cache, &history, 32);
-    assert_eq!(first.strategy, DraftStrategy::DFlash2 { horizon: 7 });
-
-    let _ = ctrl.verify_and_update(req_id, 8, 7, 1, 2)?;
-    let state1 = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
-    assert_eq!(state1.low_accept_streak, 1);
-    assert_eq!(state1.cooldown_steps, 12);
-    assert!(state1.probe_next);
-    assert_dflash_probe_after_cooldown(&mut ctrl, req_id, &cache, &history, 12);
-
-    // Failed cheap probe backs off to 36 steps.
-    let _ = ctrl.verify_and_update(req_id, 21, 1, 0, 1)?;
-    let state2 = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
-    assert_eq!(state2.low_accept_streak, 2);
-    assert_eq!(state2.cooldown_steps, 36);
-    assert_dflash_probe_after_cooldown(&mut ctrl, req_id, &cache, &history, 36);
-
-    // Another failed probe backs off to 108 steps (cap).
-    let _ = ctrl.verify_and_update(req_id, 58, 1, 0, 1)?;
-    let state3 = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
-    assert_eq!(state3.low_accept_streak, 3);
-    assert_eq!(state3.cooldown_steps, 108);
-    assert_dflash_probe_after_cooldown(&mut ctrl, req_id, &cache, &history, 108);
-
-    // At streak >= 2, promotion requires two consecutive K=1 probe hits.
-    let _ = ctrl.verify_and_update(req_id, 167, 1, 1, 2)?;
-    let confirm = ctrl.plan_draft(req_id, &cache, &history, 32);
-    assert_eq!(confirm.strategy, DraftStrategy::DFlash2 { horizon: 1 });
-    let _ = ctrl.verify_and_update(req_id, 169, 1, 1, 2)?;
-    let promoted = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
-    assert!(!promoted.probe_next);
-    assert_eq!(promoted.cooldown_steps, 0);
-    let full = ctrl.plan_draft(req_id, &cache, &history, 32);
-    assert_eq!(full.strategy, DraftStrategy::DFlash2 { horizon: 7 });
-
-    // Hot streak tolerates a single marginal (accepted=3) without cooling down.
-    let _ = ctrl.verify_and_update(req_id, 171, 7, 7, 8)?;
-    let _ = ctrl.verify_and_update(req_id, 179, 7, 7, 8)?;
-    let _ = ctrl.verify_and_update(req_id, 187, 7, 3, 4)?;
-    let after_marginal = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
-    assert_eq!(after_marginal.cooldown_steps, 0);
-    assert_eq!(after_marginal.marginal_streak, 1);
-    let stay_hot = ctrl.plan_draft(req_id, &cache, &history, 32);
-    assert_eq!(stay_hot.strategy, DraftStrategy::DFlash2 { horizon: 7 });
-
-    // A second consecutive marginal step triggers cooldown.
-    let _ = ctrl.verify_and_update(req_id, 191, 7, 3, 4)?;
-    let cooled = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
-    assert_eq!(cooled.cooldown_steps, 12);
-    assert!(cooled.probe_next);
-    Ok(())
-}
-
-#[test]
 fn speculator_pld_longest_match_and_cooldown_bypass() -> Result<(), CoreError> {
     let mut cache = SuffixCache::new(128);
     // Earlier occurrence matches 7 tokens (1..=7) -> continuation [901, 902, 903, 904];
@@ -811,20 +742,22 @@ fn speculator_pld_longest_match_and_cooldown_bypass() -> Result<(), CoreError> {
     assert_eq!(match_len, 7);
     assert_eq!(draft, vec![901, 902, 903, 904]);
 
-    // Strong >=8-token context match bypasses PLD cooldown.
+    // A failed copy after a short match says nothing about a match of 8 tokens.
     let mut cache2 = SuffixCache::new(128);
     let p2 = vec![
         10, 11, 12, 13, 14, 15, 16, 17, 500, 501, 502, 503, 10, 11, 12, 13, 14, 15, 16, 17,
     ];
     cache2.ingest(&p2);
-    let mut ctrl = SpecController::new(true, CanaryFlags::none());
+    let mut ctrl = SpecController::with_costs(true, CanaryFlags::none(), CLIFF);
     let req_id = RequestId(12);
     ctrl.register_lane(req_id);
-    // Put PLD in cooldown via a failed PLD step.
-    let _ = ctrl.plan_draft(req_id, &cache, &prompt, 32);
-    let _ = ctrl.verify_and_update(req_id, 28, 4, 0, 1)?;
-    let cooled = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
-    assert_eq!(cooled.pld_cooldown_steps, 4);
+    // Copies after the 7-token match fail until it is no longer used.
+    for _ in 0..8 {
+        let plan = ctrl.plan_draft(req_id, &cache, &prompt, 32);
+        let _ = ctrl.verify_and_update(req_id, 28, plan.horizon, 0, 1)?;
+    }
+    let refused = ctrl.plan_draft(req_id, &cache, &prompt, 32);
+    assert_ne!(refused.strategy, DraftStrategy::Pld);
     // Strong 8-token match still drafts immediately.
     let plan = ctrl.plan_draft(req_id, &cache2, &p2, 32);
     assert_eq!(plan.strategy, DraftStrategy::Pld);
@@ -839,7 +772,7 @@ fn speculator_pld_escalates_on_long_copies_and_skips_cliff() -> Result<(), CoreE
     let mut prompt: Vec<u32> = (1000..1100).collect();
     prompt.extend(1000..1014);
     cache.ingest(&prompt);
-    let mut ctrl = SpecController::new(true, CanaryFlags::none());
+    let mut ctrl = SpecController::with_costs(true, CanaryFlags::none(), CLIFF);
     let req_id = RequestId(13);
     ctrl.register_lane(req_id);
 
@@ -847,25 +780,35 @@ fn speculator_pld_escalates_on_long_copies_and_skips_cliff() -> Result<(), CoreE
     let p1 = ctrl.plan_draft(req_id, &cache, &prompt, 128);
     assert_eq!(p1.strategy, DraftStrategy::Pld);
     assert_eq!(p1.horizon, 7);
-    let _ = ctrl.verify_and_update(req_id, 114, 7, 7, 8)?;
 
-    // Step 2 escalates to 31 (M=32).
-    let p2 = ctrl.plan_draft(req_id, &cache, &prompt, 128);
-    assert_eq!(p2.strategy, DraftStrategy::Pld);
-    assert_eq!(p2.horizon, 31);
+    // While everything is accepted, copies grow to 63 tokens, and never to the 8..=30 whose steps cost more than they
+    // bring.
+    let mut longest = 0;
+    for _ in 0..12 {
+        let plan = ctrl.plan_draft(req_id, &cache, &prompt, 128);
+        assert_eq!(plan.strategy, DraftStrategy::Pld);
+        assert!(
+            !(8..=30).contains(&plan.horizon),
+            "horizon {}",
+            plan.horizon
+        );
+        assert!(
+            plan.horizon >= longest,
+            "horizon {} after {longest}",
+            plan.horizon
+        );
+        longest = plan.horizon;
+        let _ = ctrl.verify_and_update(req_id, 114, longest, longest, longest + 1)?;
+    }
+    assert_eq!(longest, 63);
 
-    // When remaining tokens fall inside the 8..=23 cliff, stay at 7 instead of 15.
+    // When only 16 tokens remain, stay at 7 instead of 15.
     let p_cliff = ctrl.plan_draft(req_id, &cache, &prompt, 16);
     assert_eq!(p_cliff.strategy, DraftStrategy::Pld);
     assert_eq!(p_cliff.horizon, 7);
 
-    // After accepting >=22 of 31, escalate to 63 (M=64).
-    let _ = ctrl.verify_and_update(req_id, 122, 31, 31, 32)?;
-    let p3 = ctrl.plan_draft(req_id, &cache, &prompt, 128);
-    assert_eq!(p3.strategy, DraftStrategy::Pld);
-    assert_eq!(p3.horizon, 63);
-
-    // Partial acceptance drops back to horizon 7.
+    // A rejection drops back to horizon 7.
+    let _ = ctrl.plan_draft(req_id, &cache, &prompt, 128);
     let _ = ctrl.verify_and_update(req_id, 154, 63, 10, 11)?;
     let p4 = ctrl.plan_draft(req_id, &cache, &prompt, 128);
     assert_eq!(p4.strategy, DraftStrategy::Pld);
@@ -948,26 +891,6 @@ fn scheduler_multistream_spec_budget_stays_within_eight_rows() -> Result<(), Cor
         batch2.lanes.iter().any(|l| l.draft_horizon > 0),
         "expected speculation at B=2"
     );
-    Ok(())
-}
-
-#[test]
-fn speculator_pld_unaffected_by_dflash_backoff() -> Result<(), CoreError> {
-    let mut cache = SuffixCache::new(64);
-    let prompt = vec![10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30, 40];
-    cache.ingest(&prompt);
-    let mut ctrl = SpecController::new(true, CanaryFlags::none());
-    let req_id = RequestId(11);
-    ctrl.register_lane(req_id);
-    let _ = ctrl.verify_and_update(req_id, 12, 7, 0, 1)?;
-    let state = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
-    assert_eq!(state.cooldown_steps, 12);
-    let plan = ctrl.plan_draft(req_id, &cache, &prompt, 32);
-    assert_eq!(plan.strategy, DraftStrategy::Pld);
-    let _ = ctrl.verify_and_update(req_id, 12, 4, 3, 4)?;
-    let after = ctrl.lane_state(req_id).ok_or(CoreError::UnknownRequest)?;
-    assert_eq!(after.low_accept_streak, 1);
-    assert_eq!(after.cooldown_steps, 12);
     Ok(())
 }
 

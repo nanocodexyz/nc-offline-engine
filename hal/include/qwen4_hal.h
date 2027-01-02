@@ -139,6 +139,18 @@ typedef struct {
     uint64_t elapsed_us;
 } q4_residency_t;
 
+#define Q4_DRAFT_POSITIONS 7u
+#define Q4_DRAFT_CANDIDATES 16u
+
+// The drafter's most likely tokens for each position after the anchor, best first by its head alone.
+// score[p][i][j] rates candidate j at position p after candidate i at position p - 1 (after the anchor for p = 0, where
+// only i = 0 is set). A softmax over j gives the drafter's probabilities.
+typedef struct {
+    uint32_t n_positions;
+    uint32_t token[Q4_DRAFT_POSITIONS][Q4_DRAFT_CANDIDATES];
+    float score[Q4_DRAFT_POSITIONS][Q4_DRAFT_CANDIDATES][Q4_DRAFT_CANDIDATES];
+} q4_draft_lattice_t;
+
 typedef struct q4_hal q4_hal_t;
 
 q4_status_t q4_hal_create(const q4_hal_config_t *cfg, q4_hal_t **out, q4_model_info_t *info,
@@ -169,6 +181,9 @@ q4_status_t q4_hal_decode_batch(q4_hal_t *hal, const q4_decode_lane_t *lanes, ui
 q4_status_t q4_hal_dflash_draft(q4_hal_t *hal, uint32_t slot_id, uint32_t last_token, uint32_t pos,
                                 uint32_t block_size, uint32_t *draft_out, uint32_t *n_draft_out,
                                 char *err_buf, uint32_t err_cap);
+// Drafts block_size - 1 positions after last_token, which sits at pos.
+q4_status_t q4_hal_draft_lattice(q4_hal_t *hal, uint32_t slot_id, uint32_t last_token, uint32_t pos,
+                                 uint32_t block_size, q4_draft_lattice_t *out, char *err_buf, uint32_t err_cap);
 q4_status_t q4_hal_stats(const q4_hal_t *hal, q4_hal_stats_t *out);
 
 #ifdef __cplusplus

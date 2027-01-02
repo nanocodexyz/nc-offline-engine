@@ -1325,3 +1325,181 @@ kernel void qsa_decode_split_reduce(
     float gate_v = q_raw_gates[ulong(row) * 8192u + qh * 512u + 256u + tid];
     attn_out[ulong(row) * 4096u + qh * 256u + tid] = res * q4_sigmoid(gate_v);
 }
+
+// ----------------------------------------------------------------------------
+// 8. qsa_attention_tiles: attention of one row and one KV head, its 8 query heads over tiles of 16 tokens
+//
+// Keys and values go from the KV pages straight into registers: keys as the left operand of keys x queries, values as the
+// right one of weights x values. Only the four simdgroups' shares of the scores (64 dimensions each) meet in threadgroup
+// memory, with one barrier a tile. Sums are in fp32.
+//
+// Lane (fm, fn) has token fm and dimensions 16 j + 2 s + i, j = fn / 2, in step s: a byte of codes and its scale.
+// Grid: (2 KV heads, num_splits, rows) threadgroups of 4 simdgroups. With one split the gated output is written at once,
+// else qsa_decode_split_reduce puts the splits together.
+// ----------------------------------------------------------------------------
+#define QSA_UNROLL _Pragma("clang loop unroll(full)")
+
+inline float2 qsa_mac(float2 acc, float2 a, float2 b) {
+    simdgroup_float8x8 ma, mb, mc, md;
+    reinterpret_cast<thread float2 &>(ma.thread_elements()) = a;
+    reinterpret_cast<thread float2 &>(mb.thread_elements()) = b;
+    reinterpret_cast<thread float2 &>(mc.thread_elements()) = acc;
+    simdgroup_multiply_accumulate(md, ma, mb, mc);
+    return reinterpret_cast<thread float2 &>(md.thread_elements());
+}
+
+// A lane's 16 values of a stored vector.
+struct QsaCodes {
+    ushort4 c[2];
+    float scale;
+    static QsaCodes load(device const uchar *vec, uint group) {
+        device const packed_uchar4 *c = reinterpret_cast<device const packed_uchar4 *>(vec) + group * 2u;
+        return QsaCodes{{ushort4(c[0]), ushort4(c[1])}, q4_nvfp4_scale_from_byte(vec[Q4_NVFP4_CODE_BYTES + group])};
+    }
+    float2 value(threadgroup const half2 *table, uint s) const thread { return float2(table[c[s >> 2][s & 3u]]) * scale; }
+};
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qsa_attention_tiles(
+    device const float *q_normed [[buffer(0)]],    // [M, 16, 256]
+    device const uchar *kv_pool [[buffer(1)]],
+    device const uint32_t *page_tables [[buffer(2)]],
+    device const Q4LaneDesc *lanes [[buffer(3)]],
+    device const uint32_t *sel_blocks [[buffer(4)]],
+    device const uint32_t *sel_counts [[buffer(5)]],
+    device float *split_o [[buffer(6)]],           // [M, num_splits, 16, 256]
+    device float2 *split_ml [[buffer(7)]],         // [M, num_splits, 16]: largest score, sum of exp(score - largest)
+    constant Q4QsaParams &p [[buffer(8)]],
+    constant uint32_t &num_splits [[buffer(9)]],
+    device const float *q_raw_gates [[buffer(10)]], // [M, 16, 512], gates at 256
+    device float *attn_out [[buffer(11)]],          // [M, 16, 256]
+    uint3 tg [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    const uint kvh = tg.x, split = tg.y, row = tg.z;
+    const Q4LaneDesc ld = lanes[find_lane_for_row(lanes, p.n_lanes, row)];
+    const uint pos = ld.start_pos + (row - ld.row_offset), kv_len = pos + 1u;
+    const uint sparse = p.use_sparse ? sel_counts[row] : 0u;
+    // The selected blocks come first, then the tokens of the block that is not complete.
+    const uint tail0 = (pos / Q4_INDEXER_BLK_TOKS) * Q4_INDEXER_BLK_TOKS, sparse_tiles = (sparse + 3u) / 4u;
+    const uint total = sparse == 0u ? (kv_len + 15u) >> 4 : sparse_tiles + 1u;
+    const uint each = (total + num_splits - 1u) / num_splits, begin = split * each, end = min(total, begin + each);
+
+    const uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u), fn = ((lane >> 1) & 4u) | ((lane & 1u) << 1), group = sg * 4u + (fn >> 1);
+    const uint ml = (row * num_splits + split) * Q4_QSA_Q_HEADS + kvh * 8u;
+    if (begin >= end) {
+        if (tid < 8) split_ml[ml + tid] = float2(-INFINITY, 0.0f);
+        return;
+    }
+
+    threadgroup half2 table[256]; // both values of a byte of codes
+    threadgroup float parts[2][4][2][8][8]; // [tile parity, simdgroup, half of the tile, token, head]
+    for (uint c = tid; c < 256u; c += 128u) table[c] = half2(half(kNvfp4Table[c & 15u]), half(kNvfp4Table[c >> 4]));
+
+    // Queries fn and fn + 1 at the dimensions of inner index fm.
+    float2 q[8];
+    device const float *own = q_normed + row * 4096u + (kvh * 8u + fn) * 256u + sg * 64u + 16u * (fm >> 1) + (fm & 1u);
+    QSA_UNROLL
+    for (uint s = 0u; s < 8u; ++s) q[s] = float2(own[2u * s], own[256u + 2u * s]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 out[8];
+    QSA_UNROLL
+    for (uint s = 0u; s < 8u; ++s) out[s] = float2(0.0f);
+    float top = -1e30f, sum = 0.0f; // of head fm
+    for (uint tile = begin; tile < end; ++tile) {
+        // The lane's token in each half of the tile; past the last one it reads the last one, without weight.
+        uint count, token[2];
+        if (sparse == 0u) {
+            count = min(16u, kv_len - tile * 16u);
+            QSA_UNROLL
+            for (uint u = 0u; u < 2u; ++u) token[u] = tile * 16u + min(u * 8u + fm, count - 1u);
+        } else if (tile < sparse_tiles) {
+            const uint blocks = min(4u, sparse - tile * 4u);
+            count = blocks * 4u;
+            QSA_UNROLL
+            for (uint u = 0u; u < 2u; ++u)
+                token[u] = sel_blocks[row * p.top_blocks + tile * 4u + min(u * 2u + (fm >> 2), blocks - 1u)] * 4u + (fm & 3u);
+        } else {
+            count = kv_len - tail0;
+            QSA_UNROLL
+            for (uint u = 0u; u < 2u; ++u) token[u] = tail0 + min(u * 8u + fm, count - 1u);
+        }
+        device const uchar *vec[2];
+        QSA_UNROLL
+        for (uint u = 0u; u < 2u; ++u)
+            vec[u] = kv_pool + kv_vec_byte_offset(page_tables[ld.page_offset + token[u] / Q4_KV_PAGE_TOKS], p.qsa_layer_idx,
+                                                  token[u] % Q4_KV_PAGE_TOKS, kvh, 0u);
+
+        threadgroup float (&mine)[2][8][8] = parts[tile & 1u][sg];
+        QsaCodes k[2];
+        QSA_UNROLL
+        for (uint u = 0u; u < 2u; ++u) k[u] = QsaCodes::load(vec[u], group);
+        QSA_UNROLL
+        for (uint u = 0u; u < 2u; ++u) {
+            float2 acc = float2(0.0f);
+            QSA_UNROLL
+            for (uint s = 0u; s < 8u; ++s) acc = qsa_mac(acc, k[u].value(table, s), q[s]);
+            mine[u][fm][fn] = acc.x;
+            mine[u][fm][fn + 1u] = acc.y;
+        }
+        QSA_UNROLL
+        for (uint u = 0u; u < 2u; ++u) k[u] = QsaCodes::load(vec[u] + Q4_NVFP4_VEC_BYTES, group); // the values
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Scores of head fm and tokens fn, fn + 1 of each half.
+        threadgroup const float (&all)[4][2][8][8] = parts[tile & 1u];
+        float2 score[2];
+        QSA_UNROLL
+        for (uint u = 0u; u < 2u; ++u)
+            QSA_UNROLL
+            for (uint i = 0u; i < 2u; ++i) {
+                const uint t = fn + i;
+                const float v = (all[0][u][t][fm] + all[1][u][t][fm]) + (all[2][u][t][fm] + all[3][u][t][fm]);
+                score[u][i] = u * 8u + t < count ? v * p.attn_scale : -1e30f;
+            }
+        float most = max(max(score[0].x, score[0].y), max(score[1].x, score[1].y));
+        most = max(most, simd_shuffle_xor(most, ushort(1)));
+        most = max(most, simd_shuffle_xor(most, ushort(8)));
+        most = max(most, top);
+        const float keep = top > -1e29f ? fast::exp(top - most) : 0.0f;
+        float2 weight[2];
+        QSA_UNROLL
+        for (uint u = 0u; u < 2u; ++u)
+            QSA_UNROLL
+            for (uint i = 0u; i < 2u; ++i) weight[u][i] = score[u][i] > -1e29f ? fast::exp(score[u][i] - most) : 0.0f;
+        float added = (weight[0].x + weight[0].y) + (weight[1].x + weight[1].y);
+        added += simd_shuffle_xor(added, ushort(1));
+        added += simd_shuffle_xor(added, ushort(8));
+        sum = fma(sum, keep, added);
+        top = most;
+
+        QSA_UNROLL
+        for (uint s = 0u; s < 8u; ++s) {
+            float2 acc = out[s] * keep;
+            QSA_UNROLL
+            for (uint u = 0u; u < 2u; ++u) acc = qsa_mac(acc, weight[u], k[u].value(table, s));
+            out[s] = acc;
+        }
+    }
+
+    const uint at = fm * 256u + group * 16u;
+    if (num_splits == 1u) {
+        device const float *gate = q_raw_gates + row * 8192u + (kvh * 8u + fm) * 512u + 256u + group * 16u;
+        device float *to = attn_out + row * 4096u + kvh * 8u * 256u + at;
+        const float scale = 1.0f / sum;
+        QSA_UNROLL
+        for (uint s = 0u; s < 8u; ++s)
+            QSA_UNROLL
+            for (uint i = 0u; i < 2u; ++i) to[2u * s + i] = out[s][i] * scale * q4_sigmoid(gate[2u * s + i]);
+        return;
+    }
+    if (sg == 0 && fn == 0u) split_ml[ml + fm] = float2(top, sum);
+    device float *to = split_o + ml * 256u + at;
+    QSA_UNROLL
+    for (uint s = 0u; s < 8u; ++s)
+        QSA_UNROLL
+        for (uint i = 0u; i < 2u; ++i) to[2u * s + i] = out[s][i];
+}

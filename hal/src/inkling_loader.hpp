@@ -40,7 +40,8 @@ struct InkTensor {
     uint64_t buf_off = 0;
 };
 
-// The GGUF mapped straight into Metal buffers: one for the tensors outside the layers, one per layer.
+// The GGUF mapped straight into Metal buffers: one for the tensors outside the layers, one per layer. Layers that share
+// bytes of the file share a buffer.
 class InkStore {
 public:
     InkStore() = default;

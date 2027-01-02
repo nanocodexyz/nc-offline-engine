@@ -19,6 +19,8 @@ pub(crate) struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub model_dir: Option<PathBuf>,
+    /// The drafter's folder; the folder `draft` beside the model without it.
+    pub draft_dir: Option<PathBuf>,
     pub metallib: Option<PathBuf>,
     pub prefix_cache_dir: Option<PathBuf>,
     /// Most disk space for the files in `prefix_cache_dir`.
@@ -56,6 +58,7 @@ impl Default for ServerConfig {
             host: DEFAULT_HOST.to_owned(),
             port: DEFAULT_PORT,
             model_dir: None,
+            draft_dir: None,
             metallib: None,
             prefix_cache_dir: None,
             prefix_cache_gb: DEFAULT_PREFIX_CACHE_GB,
@@ -122,12 +125,21 @@ impl ServerConfig {
         {
             return Err("--prefix-cache-dir must not be empty".to_owned());
         }
+        if let Some(dir) = &self.draft_dir
+            && !dir.join("model.safetensors").is_file()
+        {
+            return Err(format!(
+                "--draft-dir has no model.safetensors: {}",
+                dir.display()
+            ));
+        }
         Ok(())
     }
 
     pub(crate) fn resolve_paths(&self) -> Result<ResolvedModelPaths, String> {
-        let (shard1, shard2, draft_dir, has_real_gguf) =
+        let (shard1, shard2, beside_model, has_real_gguf) =
             resolve_model_dir(self.model_dir.as_deref())?;
+        let draft_dir = self.draft_dir.clone().or(beside_model);
         let metallib = resolve_metallib(self.metallib.as_deref())?;
         Ok(ResolvedModelPaths {
             shard1,
@@ -177,6 +189,7 @@ fn apply_flag(cfg: &mut ServerConfig, flag: &str, value: &str) -> Result<(), Str
         "--host" => value.clone_into(&mut cfg.host),
         "--port" => cfg.port = parse_u16(flag, value)?,
         "--model-dir" => cfg.model_dir = Some(PathBuf::from(value)),
+        "--draft-dir" => cfg.draft_dir = Some(PathBuf::from(value)),
         "--metallib" => cfg.metallib = Some(PathBuf::from(value)),
         "--prefix-cache-dir" => cfg.prefix_cache_dir = Some(PathBuf::from(value)),
         "--prefix-cache-gb" => cfg.prefix_cache_gb = parse_u64(flag, value)?,
@@ -328,6 +341,7 @@ fn usage_text() -> String {
         "  --host <addr>                 (default 127.0.0.1)",
         "  --port <u16>                  (default 8080)",
         "  --model-dir <path>",
+        "  --draft-dir <path>            (default: the folder draft beside the model, if there is one)",
         "  --metallib <path>",
         "  --prefix-cache-dir <path>     (default disabled)",
         "  --prefix-cache-gb <u64>       (default 16: most disk space for it)",
@@ -374,6 +388,14 @@ mod tests {
             Ok(4 << 30)
         );
         assert!(usage_text().contains("--prefix-cache-gb"));
+    }
+
+    #[test]
+    fn a_draft_folder_without_weights_is_refused() {
+        assert_eq!(parse(&[]).map(|c| c.draft_dir), Ok(None));
+        let refused = parse(&["--draft-dir", "/nowhere/draft"]);
+        assert!(refused.is_err_and(|e| e.contains("/nowhere/draft")));
+        assert!(usage_text().contains("--draft-dir"));
     }
 
     #[test]

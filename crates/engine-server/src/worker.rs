@@ -19,23 +19,23 @@ use engine_codec::tool_args::ToolSchemas;
 use engine_core::CanaryFlags;
 use engine_core::ane_policy::AnePolicyConfig;
 use engine_core::disk_index::MIN_SPILL_TOKENS;
+use engine_core::drafting::CostTable;
 use engine_core::reasoning::{ReasoningLimit, ReasoningStop};
 use engine_core::scheduler::{
-    DecodeBatchPlan, DecodeBatchResult, DecodeLanePlan, DecodeLaneResult, HalOp,
-    MIN_SSD_PREFIX_TOKENS, PrefillPlan, PrefillResult, RequestEvent, Scheduler, SchedulerAction,
-    SubmitRequest,
+    DecodeBatchPlan, DecodeBatchResult, DecodeLaneResult, HalOp, MIN_SSD_PREFIX_TOKENS,
+    PrefillPlan, PrefillResult, RequestEvent, Scheduler, SchedulerAction, SubmitRequest,
 };
 use engine_core::speculator::DraftStrategy;
 use engine_core::types::{
     EngineConfig, FNV1A_OFFSET_BASIS, FinishReason as CoreFinishReason, KV_PAGE_TOKENS,
-    MAX_DRAFT_TOKENS, MAX_PLD_DRAFT_TOKENS, RequestId, SamplingParams, fnv1a_u32_slice,
+    MAX_PLD_DRAFT_TOKENS, RequestId, SamplingParams, fnv1a_u32_slice,
 };
 use serde::Serialize;
 
 use crate::cli::{ResolvedModelPaths, ServerConfig};
 use crate::hal_ffi::{
-    DecodeLaneArgs, HalHandle, HalInitConfig, PrefillArgs, Q4_MAX_SPEC_TOKENS, Q4ModelInfo,
-    shutdown_requested,
+    DecodeLaneArgs, HalHandle, HalInitConfig, PrefillArgs, Q4_DFLASH_BLOCK_SIZE,
+    Q4_MAX_SPEC_TOKENS, Q4ModelInfo, shutdown_requested,
 };
 use crate::prefix_cache::PrefixCache;
 
@@ -555,8 +555,12 @@ impl HardwareWorker {
             ..AnePolicyConfig::default()
         };
         let started_at = Instant::now();
-        let scheduler = Scheduler::new(engine_cfg, ane_cfg, dflash_ready, CanaryFlags::none(), 0)
-            .map_err(|e| format!("scheduler init failed: {e}"))?;
+        let mut scheduler =
+            Scheduler::new(engine_cfg, ane_cfg, dflash_ready, CanaryFlags::none(), 0)
+                .map_err(|e| format!("scheduler init failed: {e}"))?;
+        if info.hidden_size == 2304 && info.num_layers == 48 {
+            scheduler.set_step_costs(CostTable::INKLING2);
+        }
         let trace_tx = spawn_trace_logger(Arc::clone(&tokenizer));
 
         Ok(Self {
@@ -1086,7 +1090,8 @@ impl HardwareWorker {
     }
 
     fn handle_decode_batch(&mut self, batch: &DecodeBatchPlan) {
-        let prepared = self.prepare_decode_lanes(&batch.lanes);
+        let started = Instant::now();
+        let prepared = self.prepare_decode_lanes(batch);
         let lane_args: Vec<DecodeLaneArgs<'_>> = batch
             .lanes
             .iter()
@@ -1107,7 +1112,9 @@ impl HardwareWorker {
 
         let _ = self.ensure_resident();
         let now = self.now_ms();
-        match self.hal.decode_batch(&lane_args) {
+        let decoded = self.hal.decode_batch(&lane_args);
+        let step_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
+        match decoded {
             Ok(out) => {
                 let mut results = Vec::with_capacity(batch.lanes.len());
                 for (idx, (plan, prep)) in batch.lanes.iter().zip(prepared.iter()).enumerate() {
@@ -1127,7 +1134,9 @@ impl HardwareWorker {
                         stream.trace.decode_gpu_us =
                             stream.trace.decode_gpu_us.saturating_add(out.gpu_us);
                         stream.trace.max_batch = stream.trace.max_batch.max(b_sz);
-                        if draft_len > 0 {
+                        if draft_len > 0
+                            || matches!(plan.draft_strategy, DraftStrategy::DFlash2 { .. })
+                        {
                             match plan.draft_strategy {
                                 DraftStrategy::DFlash2 { .. } => {
                                     stream.trace.dflash_steps =
@@ -1156,7 +1165,7 @@ impl HardwareWorker {
                 }
                 let batch_res = DecodeBatchResult {
                     lanes: results,
-                    gpu_us: out.gpu_us,
+                    gpu_us: step_us,
                 };
                 if let Ok(events) = self.scheduler.apply_decode_result(batch_res, now) {
                     self.process_request_events(&events);
@@ -1175,55 +1184,39 @@ impl HardwareWorker {
         }
     }
 
-    fn prepare_decode_lanes(&mut self, lanes: &[DecodeLanePlan]) -> Vec<PreparedDecodeLane> {
-        let mut prepared = Vec::with_capacity(lanes.len());
-        let allow_spec = lanes.len() <= 4;
-        let mut multi_budget = if lanes.len() >= 2 && lanes.len() <= 4 {
-            8usize.saturating_sub(lanes.len())
-        } else {
-            usize::MAX
-        };
-        for plan in lanes {
-            let mut tokens = Vec::with_capacity(Q4_MAX_SPEC_TOKENS);
-            tokens.push(plan.anchor_token);
-            match plan.draft_strategy {
-                DraftStrategy::Pld if allow_spec => {
-                    let max_pld = usize::try_from(plan.draft_horizon.min(MAX_PLD_DRAFT_TOKENS))
-                        .unwrap_or(0)
-                        .min(multi_budget);
-                    let take = plan.draft_tokens.len().min(max_pld);
-                    tokens.extend_from_slice(&plan.draft_tokens[..take]);
-                }
-                DraftStrategy::None | DraftStrategy::Pld => {}
-                DraftStrategy::DFlash2 { horizon } => {
-                    let max_df = usize::try_from(plan.draft_horizon.min(MAX_DRAFT_TOKENS))
-                        .unwrap_or(0)
-                        .min(multi_budget);
-                    if allow_spec && self.dflash_ready && max_df > 0 {
-                        let effective = u32::try_from(max_df)
-                            .unwrap_or(0)
-                            .min(horizon)
-                            .min(MAX_DRAFT_TOKENS);
-                        let block_size = effective.saturating_add(1).clamp(2, 8);
-                        if let Ok(draft) = self.hal.dflash_draft(
-                            plan.slot_id.0,
-                            plan.anchor_token,
-                            plan.pos,
-                            block_size,
-                        ) {
-                            let take = draft.len().min(max_df);
-                            tokens.extend_from_slice(&draft[..take]);
-                        }
-                    }
-                }
-            }
-            if lanes.len() >= 2 {
-                multi_budget = multi_budget.saturating_sub(tokens.len().saturating_sub(1));
-            }
-            let kv_pages = plan.kv_pages.iter().map(|p| p.0).collect();
-            prepared.push(PreparedDecodeLane { tokens, kv_pages });
+    /// Runs the drafter for the lanes that ask for it, and puts together what each lane verifies.
+    fn prepare_decode_lanes(&mut self, batch: &DecodeBatchPlan) -> Vec<PreparedDecodeLane> {
+        let mut lattices = Vec::with_capacity(batch.lanes.len());
+        for plan in &batch.lanes {
+            let drafts = matches!(plan.draft_strategy, DraftStrategy::DFlash2 { .. });
+            // Without a draft, for whatever reason, the step goes on with the lane's last token alone.
+            lattices.push(if drafts && self.dflash_ready {
+                self.hal
+                    .draft_lattice(
+                        plan.slot_id.0,
+                        plan.anchor_token,
+                        plan.pos,
+                        Q4_DFLASH_BLOCK_SIZE,
+                    )
+                    .ok()
+            } else {
+                None
+            });
         }
-        prepared
+        let proposals = self.scheduler.choose_drafts(batch, &lattices);
+        batch
+            .lanes
+            .iter()
+            .zip(proposals)
+            .map(|(plan, proposals)| {
+                let mut tokens = Vec::with_capacity(proposals.len() + 1);
+                tokens.push(plan.anchor_token);
+                tokens.extend(proposals);
+                tokens.truncate(Q4_MAX_SPEC_TOKENS);
+                let kv_pages = plan.kv_pages.iter().map(|p| p.0).collect();
+                PreparedDecodeLane { tokens, kv_pages }
+            })
+            .collect()
     }
 
     fn process_request_events(&mut self, events: &[RequestEvent]) {

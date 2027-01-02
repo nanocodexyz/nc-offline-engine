@@ -35,6 +35,8 @@ public:
     q4_status_t decode_batch(const q4_decode_lane_t *lanes, uint32_t n_lanes, q4_decode_out_t *out, std::string &err);
     q4_status_t dflash_draft(uint32_t slot_id, uint32_t last_token, uint32_t pos, uint32_t block_size,
                              uint32_t *draft_out, uint32_t *n_draft_out, std::string &err);
+    q4_status_t draft_lattice(uint32_t slot_id, uint32_t last_token, uint32_t pos, uint32_t block_size,
+                              q4_draft_lattice_t *out, std::string &err);
     q4_status_t stats(q4_hal_stats_t *out) const;
 
 private:
